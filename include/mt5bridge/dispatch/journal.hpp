@@ -261,11 +261,13 @@ public:
     /// \param operation_kind Durable managed semantics, or `unspecified` for
     ///        legacy/generic callers that cannot perform semantic settlement.
     /// \param settlement_mode Recovery discriminator persisted before dispatch.
+    /// \param request_encoding Explicit interpretation; legacy defaults to opaque.
     /// \return Mutation status and the committed queued record.
     JournalMutationResult create(
         const OperationKey &key, std::vector<std::uint8_t> request_payload,
         OperationKind operation_kind = OperationKind::unspecified,
-        ManagedSettlementMode settlement_mode = ManagedSettlementMode::legacy) {
+        ManagedSettlementMode settlement_mode = ManagedSettlementMode::legacy,
+        RequestPayloadEncoding request_encoding = RequestPayloadEncoding::opaque) {
         if (!key.valid() || request_payload.empty() ||
             !valid_managed_settlement_mode_for_operation(operation_kind,
                                                          settlement_mode))
@@ -278,6 +280,7 @@ public:
         candidate.operation_kind = operation_kind;
         candidate.settlement_mode = settlement_mode;
         candidate.request_payload = std::move(request_payload);
+        candidate.request_encoding = request_encoding;
         candidate.operation_state = OperationState::queued;
         candidate.journal_state = JournalState::created;
         candidate.revision = 1;

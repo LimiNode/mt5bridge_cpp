@@ -43,7 +43,8 @@ add_library(mt5bridge_journal STATIC
             src/dispatch/file_managed_opening_fact_store.cpp
             src/dispatch/file_managed_opening_allocation_store.cpp
             src/dispatch/managed_opening_source_verifier.cpp
-            src/dispatch/managed_opening_provenance_producer.cpp)
+            src/dispatch/managed_opening_provenance_producer.cpp
+            src/dispatch/typed_managed_open_binding.cpp)
 target_include_directories(mt5bridge_journal PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
@@ -116,7 +117,7 @@ target_link_libraries(mt5bridge_private_trade_manager PRIVATE
                       mt5bridge::private_owner_loop)
 add_library(mt5bridge::private_trade_manager ALIAS mt5bridge_private_trade_manager)
 
-# Pure consistency checks only; intentionally not linked into the manager/runtime.
+# Pure checks; only the runtime-owned typed factory consumes them, not the manager.
 add_library(mt5bridge_typed_managed_open_validation STATIC
             src/dispatch/typed_managed_open_validation.cpp)
 target_include_directories(mt5bridge_typed_managed_open_validation PRIVATE
@@ -455,6 +456,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
     add_library(mt5_bridge SHARED
                 src/bridge/mt5_bridge.cpp
                 src/trade/managed_open_capability_collector.cpp
+                src/trade/typed_managed_open_request.cpp
                 src/trade/python_dispatch_transport.cpp)
     target_include_directories(mt5_bridge PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
@@ -464,9 +466,18 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                                ${PROJECT_SOURCE_DIR}/src/trade)
     target_compile_definitions(mt5_bridge PRIVATE MT5BRIDGE_BUILD_DLL)
     target_link_libraries(mt5_bridge PRIVATE Python3::Python mt5bridge::runtime_lane
-                                            mt5bridge::journal)
+                                            mt5bridge::journal
+                                            mt5bridge_typed_managed_open_validation)
     if(MSVC)
         set_source_files_properties(src/trade/managed_open_capability_collector.cpp
+                                    src/trade/typed_managed_open_request.cpp
+                                    src/trade/python_dispatch_transport.cpp
+                                    src/dispatch/typed_managed_open_binding.cpp
+                                    src/dispatch/file_journal_store.cpp
+                                    src/dispatch/managed_trade_owner.cpp
+                                    src/dispatch/private_trade_manager.cpp
+                                    tests/file_journal_store_test.cpp
+                                    tests/managed_trade_python_integration_test.cpp
                                     PROPERTIES COMPILE_OPTIONS "/W4;/WX")
     endif()
     set(MT5BRIDGE_PYTHON_RUNTIME_RELEASE
@@ -489,6 +500,27 @@ if(MT5BRIDGE_BUILD_RUNTIME)
 
     if(BUILD_TESTING)
         target_compile_definitions(mt5_bridge PRIVATE MT5BRIDGE_INTERNAL_TESTING)
+        add_executable(mt5bridge_typed_managed_open_request_test
+                       tests/typed_managed_open_request_test.cpp)
+        target_compile_definitions(mt5bridge_typed_managed_open_request_test PRIVATE
+                                   MT5BRIDGE_INTERNAL_TESTING)
+        target_include_directories(mt5bridge_typed_managed_open_request_test PRIVATE
+                                   ${PROJECT_SOURCE_DIR}/src/trade
+                                   ${PROJECT_SOURCE_DIR}/src/dispatch
+                                   ${PROJECT_SOURCE_DIR}/src/runtime)
+        target_link_libraries(mt5bridge_typed_managed_open_request_test PRIVATE
+                              mt5_bridge mt5bridge::journal mt5bridge::private_owner_loop Python3::Python)
+        if(MSVC)
+            target_compile_options(mt5bridge_typed_managed_open_request_test PRIVATE /W4 /WX)
+        endif()
+        add_test(NAME mt5bridge_typed_managed_open_request
+                 COMMAND ${CMAKE_COMMAND} -E env
+                         "PYTHONPATH=${PROJECT_SOURCE_DIR}/tests/fake_capability_mt5_module"
+                         "PYTHONHOME=${MT5BRIDGE_PYTHON_HOME}"
+                         "PATH=${MT5BRIDGE_PYTHON_HOME};$<TARGET_FILE_DIR:mt5_bridge>;$ENV{PATH}"
+                         "$<TARGET_FILE:mt5bridge_typed_managed_open_request_test>")
+        set_tests_properties(mt5bridge_typed_managed_open_request PROPERTIES
+                             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
         add_executable(mt5bridge_managed_open_capability_collector_test
                        tests/managed_open_capability_collector_test.cpp)
         target_compile_definitions(mt5bridge_managed_open_capability_collector_test PRIVATE

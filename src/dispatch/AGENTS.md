@@ -18,7 +18,17 @@ acquiring another account's capability.
 
 `typed_managed_open_validation` is a pure numeric/policy check of explicitly
 supplied, unauthenticated metadata. Its candidate is not sealed source evidence,
-ownership, a journal binding, or dispatch permission. Keep it disconnected from
-the manager/runtime until the runtime-owned collector and versioned immutable
-binding have independent review. Its quantity adapter retains whole-lot logical
+ownership, a journal binding, or dispatch permission. The runtime-owned factory
+supplies sealed collector observations; the pure candidate alone must never
+enter manager admission. Its quantity adapter retains whole-lot logical
 units and reuses B2 exact conversion; a B2 step count must not enter owner state.
+
+`typed_managed_open_binding` is a bounded private historical codec inside the
+existing journal payload, not source authority. Preserve exact typed bytes
+from creation, reject typed/legacy CAS upgrades/downgrades and unknown versions,
+and retain the existing legal baseline-only descriptor rebase before dispatch.
+Journal v7 stores explicit request encoding; v1-v6 bytes always remain opaque.
+Do not classify durable encoding by payload prefix. The legacy manager rejects
+typed raw input and recovery before admission until separate typed integration.
+All interacting managers for an account must share one stable journal directory;
+fencing tokens from independent directories are not comparable authority.

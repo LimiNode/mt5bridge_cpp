@@ -47,6 +47,8 @@ PrivateTradeManagerResult PrivateTradeManager::start() {
     }
     auto restored = initial_;
     if (own_record) {
+        if (own_record->request_encoding == RequestPayloadEncoding::typed_managed_open)
+            return {PrivateTradeManagerStatus::recovery_failed, std::nullopt};
         if (own_record->key.operation_id != 1 || !own_record->valid() ||
             own_record->operation_kind != OperationKind::open ||
             own_record->settlement_mode != ManagedSettlementMode::legacy ||

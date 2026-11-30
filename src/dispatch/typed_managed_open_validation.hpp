@@ -72,7 +72,9 @@ struct ManagedOpenValidationResult {
 /// \param supplied Unauthenticated account/symbol/aggregate values.
 /// \return Consistent candidate or rejection; no durable or broker side effects.
 /// \warning Does not check lease/freshness, netting exposure, sessions, source
-/// authority or Python decoding. No production component consumes the result.
+/// authority or Python decoding. The separate runtime-owned factory supplies
+/// sealed observations and performs those additional checks; this helper alone
+/// never constructs an authoritative request.
 ManagedOpenValidationResult validate_typed_managed_open(
     const TypedManagedOpenIntent &intent,
     const SuppliedManagedOpenMetadata &supplied);

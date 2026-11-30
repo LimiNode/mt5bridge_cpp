@@ -1,0 +1,69 @@
+#pragma once
+
+/// \file typed_managed_open_binding.hpp
+/// \brief Defines historical typed OPEN bindings, never restored source authority.
+
+#include <mt5bridge/dispatch/journal_types.hpp>
+#include <mt5bridge/dispatch/broker_reversal_reconciliation.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace mt5bridge::dispatch {
+
+/// \brief Historical immutable tuple; constructing this POD grants no authority.
+struct TypedManagedOpenBinding {
+    OperationKey key; ///< Account and operation scope.
+    std::string symbol; ///< Exact validated UTF-8 symbol.
+    std::uint32_t side = 0; ///< ORDER_TYPE_BUY/SELL only.
+    std::uint64_t logical_volume = 0; ///< Whole lots, not broker step count.
+    BrokerVolume broker_volume; ///< Canonical numerator, scale and step.
+    std::uint32_t execution_mode = 2; ///< Market only in binding v1.
+    std::uint32_t filling = 0; ///< Explicit ORDER_FILLING_FOK/IOC.
+    std::uint32_t account_margin_mode = 0; ///< Observed account policy.
+    std::uint32_t account_trade_mode = 0; ///< Observed account type.
+    std::uint32_t symbol_trade_mode = 0; ///< Observed allowed side policy.
+    std::uint32_t order_modes = 0; ///< Observed SYMBOL_ORDER mask.
+    std::uint32_t filling_modes = 0; ///< Observed SYMBOL_FILLING mask.
+    std::uint64_t minimum_units = 0; ///< Canonical symbol minimum.
+    std::uint64_t maximum_units = 0; ///< Canonical symbol maximum.
+    std::uint64_t directional_limit_units = 0; ///< Zero is no numeric cap.
+    std::string source_directory; ///< Historical anchored namespace; never opened by replay.
+    std::uint64_t source_fencing_token = 0; ///< Historical epoch, not current authority.
+    std::uint64_t source_runtime_generation = 0; ///< Historical process lifecycle.
+    std::vector<std::uint8_t> request_json; ///< Canonical JSON retained inside payload.
+};
+
+/// \brief Recognizes typed-looking bytes only for blocking the raw manager seam.
+/// \return True for complete/partial reserved magic; never classifies disk encoding.
+bool is_typed_managed_open_payload(const std::vector<std::uint8_t> &payload);
+
+/// \brief Formats only v1 DEAL fields deterministically, without caller overlays.
+/// \param binding Valid whole-lot tuple; request_json is not consumed.
+/// \return Canonical JSON bytes or empty for invalid fields.
+std::optional<std::vector<std::uint8_t>> canonical_managed_open_json(
+    const TypedManagedOpenBinding &binding);
+
+/// \brief Encodes a bounded valid historical tuple, not a factory value.
+/// \param binding Complete tuple whose JSON must already be canonical.
+/// \return Exact envelope or empty on validation failure.
+std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
+    const TypedManagedOpenBinding &binding);
+
+/// \brief Strictly decodes v1 and rejects unknown tags/noncanonical/trailing bytes.
+/// \return Historical data only; no snapshot, factory request or dispatch permit.
+std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
+    const std::vector<std::uint8_t> &payload);
+
+/// \brief Validates explicitly typed outer key/kind/descriptor agreement.
+/// \return False for malformed typed records; opaque bytes remain uninterpreted.
+bool typed_managed_open_record_valid(const OperationRecord &record);
+
+/// \brief Forbids typed byte replacement and legacy upgrade/downgrade from creation.
+/// \return False when either payload is typed but the exact immutable bytes differ.
+bool typed_managed_open_payload_cas_compatible(
+    const OperationRecord &previous, const OperationRecord &next);
+
+} // namespace mt5bridge::dispatch

@@ -61,6 +61,10 @@ def configure(scenario):
         _symbol["trade_exemode"] = int(scenario[5:])
     elif scenario == "zero-filling":
         _symbol["filling_mode"] = 0
+    elif scenario == "escaped-symbol":
+        _symbol["name"] = 'FX\\"\u20ac'
+    elif scenario == "changed-maximum":
+        _symbol["volume_max"] = 50.0
     elif scenario in ("quarter", "integer"):
         step = 0.25 if scenario == "quarter" else 1.0
         _symbol.update(volume_min=step, volume_max=100.0, volume_step=step,
@@ -210,7 +214,8 @@ def terminal_info():
 
 def symbol_info(symbol):
     """Enforce the exact requested symbol and optionally change its policy."""
-    if symbol != "EURUSD":
+    expected = 'FX\\"\u20ac' if _scenario == "escaped-symbol" else "EURUSD"
+    if symbol != expected:
         raise ValueError("unexpected or truncated symbol request")
     count = _count("symbol_info")
     result = dict(_symbol)

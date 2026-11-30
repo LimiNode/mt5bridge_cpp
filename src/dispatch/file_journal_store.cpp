@@ -16,8 +16,10 @@
 
 #include <mt5bridge/dispatch/file_journal_store.hpp>
 #include <mt5bridge/dispatch/file_broker_reversal_store.hpp>
+#include <mt5bridge/dispatch/journal.hpp>
 
 #include "file_store_support.hpp"
+#include "typed_managed_open_binding.hpp"
 #if defined(MT5BRIDGE_LEASE_TEST_HOOKS)
 #include "file_journal_store_test_support.hpp"
 #endif
@@ -113,6 +115,54 @@ bool same_result_source_tuple(const OperationRecord &left,
            left.reconciliation_bindings == right.reconciliation_bindings &&
            left.result_source_revision == right.result_source_revision &&
            left.fencing_token == right.fencing_token;
+}
+
+/// \brief Keeps typed state/fencing monotonic even when a writer bypasses OperationJournal.
+bool typed_state_cas_compatible(const OperationRecord &previous,
+                                const OperationRecord &next) {
+    if (!dispatch::is_typed_managed_open_payload(previous.request_payload))
+        return true;
+    if (previous.journal_state != next.journal_state &&
+        !OperationJournal::can_transition_journal(previous.journal_state, next.journal_state))
+        return false;
+    if (previous.operation_state != next.operation_state &&
+        !OperationJournal::can_transition_operation(previous.operation_state, next.operation_state))
+        return false;
+    if (journal_at_least_dispatching(previous.journal_state) &&
+        previous.fencing_token != next.fencing_token)
+        return false;
+    // Normal partial -> reconciling clears the transient volume; a same-state
+    // incremental settlement must never reduce the previously proved amount.
+    return previous.operation_state != OperationState::partially_filled ||
+           next.operation_state != previous.operation_state ||
+           next.settled_volume >= previous.settled_volume;
+}
+
+/// \brief Preserves typed evidence contract with the existing pre-barrier baseline rebase.
+bool typed_descriptor_cas_compatible(const OperationRecord &previous,
+                                     const OperationRecord &next) {
+    if (!dispatch::is_typed_managed_open_payload(previous.request_payload))
+        return true;
+    if (!previous.reconciliation_descriptor) {
+        return !next.reconciliation_descriptor ||
+            (previous.journal_state == JournalState::dispatch_intent_persisted &&
+             next.journal_state == previous.journal_state &&
+             previous.operation_state == OperationState::prechecking &&
+             next.operation_state == previous.operation_state);
+    }
+    if (!next.reconciliation_descriptor)
+        return false;
+    if (same_reconciliation_descriptor(previous.reconciliation_descriptor,
+                                       next.reconciliation_descriptor))
+        return true;
+    if (previous.journal_state != JournalState::dispatch_intent_persisted ||
+        next.journal_state != previous.journal_state ||
+        previous.operation_state != OperationState::prechecking ||
+        next.operation_state != previous.operation_state)
+        return false;
+    auto rebased = previous.reconciliation_descriptor;
+    rebased->baseline = next.reconciliation_descriptor->baseline;
+    return same_reconciliation_descriptor(rebased, next.reconciliation_descriptor);
 }
 
 bool append_reconciliation_descriptor(
@@ -400,7 +450,8 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
         record.reconciliation_descriptor &&
         record.reconciliation_descriptor->requested_volume != 0)
         record.operation_kind = OperationKind::open;
-    return record.valid() ? std::optional<OperationRecord>(std::move(record)) : std::nullopt;
+    return record.valid() && dispatch::typed_managed_open_record_valid(record)
+        ? std::optional<OperationRecord>(std::move(record)) : std::nullopt;
 }
 
 void append_broker_volume(std::vector<std::uint8_t> &bytes,
@@ -876,7 +927,7 @@ StoreCommitStatus WindowsFileJournalStore::commit(
     const OperationRecord &record, std::optional<std::uint64_t> expected_revision) {
 #if defined(_WIN32)
     last_error_.clear();
-    if (!ready_ || !record.valid()) {
+    if (!ready_ || !record.valid() || !dispatch::typed_managed_open_record_valid(record)) {
         set_error(last_error_, ready_ ? "invalid operation record" : "journal store is unavailable");
         return StoreCommitStatus::io_error;
     }
@@ -917,6 +968,12 @@ StoreCommitStatus WindowsFileJournalStore::commit(
         return StoreCommitStatus::conflict;
     }
     if (status == ReadStatus::valid && existing) {
+        if (!dispatch::typed_managed_open_payload_cas_compatible(*existing, record) ||
+            !typed_state_cas_compatible(*existing, record) ||
+            !typed_descriptor_cas_compatible(*existing, record)) {
+            set_error(last_error_, "typed OPEN request/descriptor or state/fencing invariant changed");
+            return StoreCommitStatus::conflict;
+        }
         if (existing->operation_kind != record.operation_kind ||
             existing->settlement_mode != record.settlement_mode) {
             set_error(last_error_, "operation kind and settlement mode are immutable");

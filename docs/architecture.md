@@ -490,6 +490,12 @@ worker process.
    unencumbered OPEN on any existing symbol exposure. Collection success and
    empty observed books are not dispatch permission or an external-trading lock.
    No request serializer, journal binding or manager integration is added here.
+   The following private [canonical typed request/binding slice](typed-managed-open-request-binding.md)
+   now creates source-checked Market FOK/IOC values, checks actual shared Python
+   decoding and stores an immutable versioned inner payload in the existing v6
+   journal. It creates only queued intent, not a dispatch permit or typed manager
+   path. [Campaign evidence and remaining gates](trade-manager-campaign-progress.md)
+   separate this no-send slice from the next fake-MT5 end-to-end milestone.
    The next public-facing layer is the high-level asynchronous `TradeManager`;
    its side-effecting methods must follow [ADR-0004](adr/0004-trade-reconciliation.md).
 9. Add timed close obligations, then a separate execution planner for sliced

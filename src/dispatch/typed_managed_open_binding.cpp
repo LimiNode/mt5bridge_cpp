@@ -1,0 +1,290 @@
+/// \file typed_managed_open_binding.cpp
+/// \brief Encodes bounded canonical OPEN tuples without recreating source authority.
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "typed_managed_open_binding.hpp"
+#include "file_store_support.hpp"
+#include "managed_opening_quantity_contract.hpp"
+
+#include <mt5bridge/dispatch/managed_broker_volume_mapping.hpp>
+#include <mt5bridge/trade/account.h>
+#include <mt5bridge/trade/symbol.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <string_view>
+#include <utility>
+
+namespace mt5bridge::dispatch {
+namespace {
+
+using namespace file_store_support;
+
+/// \brief Reserves one typed OPEN discriminator inside the existing opaque payload.
+constexpr std::array<std::uint8_t, 8> kMagic{{'M', 'T', '5', 'T', 'O', 'P', 'E', 'N'}};
+/// \brief Recognizes malformed reserved envelopes without reinterpreting them as legacy.
+constexpr std::size_t kReservedPrefixBytes = 6;
+/// \brief Bounds all inner lengths before field allocation.
+constexpr std::size_t kMaxBindingBytes = 8192;
+/// \brief Bounds the historical namespace string; replay never opens it.
+constexpr std::size_t kMaxSourceDirectoryBytes = 2048;
+/// \brief Identifies the first whole-lot Market execution binding contract.
+constexpr std::uint32_t kBindingVersion = 1;
+/// \brief Retains the legacy one-logical-unit-per-lot quantity interpretation.
+constexpr std::uint32_t kWholeLotDomainVersion = 1;
+
+/// \brief Checks exact bounded UTF-8 without NUL, controls, overlong forms or surrogates.
+bool valid_text(std::string_view text, std::size_t max_bytes) {
+    if (text.empty() || text.size() > max_bytes)
+        return false;
+    for (std::size_t offset = 0; offset < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[offset++]);
+        std::uint32_t point = lead;
+        std::uint32_t minimum = 0;
+        unsigned tails = 0;
+        if (lead >= 0xc2 && lead <= 0xdf) {
+            point = lead & 0x1fU;
+            minimum = 0x80;
+            tails = 1;
+        } else if (lead >= 0xe0 && lead <= 0xef) {
+            point = lead & 0x0fU;
+            minimum = 0x800;
+            tails = 2;
+        } else if (lead >= 0xf0 && lead <= 0xf4) {
+            point = lead & 0x07U;
+            minimum = 0x10000;
+            tails = 3;
+        } else if (lead >= 0x80) {
+            return false;
+        }
+        if (text.size() - offset < tails)
+            return false;
+        for (unsigned index = 0; index < tails; ++index) {
+            const auto next = static_cast<unsigned char>(text[offset++]);
+            if ((next & 0xc0U) != 0x80U)
+                return false;
+            point = (point << 6U) | (next & 0x3fU);
+        }
+        if (point < minimum || point < 0x20 || (point >= 0x7f && point <= 0x9f) ||
+            (point >= 0xd800 && point <= 0xdfff) || point > 0x10ffff)
+            return false;
+    }
+    return true;
+}
+
+/// \brief Validates immutable policy, source metadata and exact whole-lot quantities.
+bool valid_fields(const TypedManagedOpenBinding &binding) {
+    const auto &volume = binding.broker_volume;
+    if (!binding.key.valid() ||
+        !valid_text(binding.key.account.server, sizeof(Mt5AccountInfo{}.server) - 1) ||
+        !valid_text(binding.symbol, sizeof(Mt5SymbolCapabilities{}.symbol) - 1) ||
+        !valid_text(binding.source_directory, kMaxSourceDirectoryBytes) ||
+        binding.source_fencing_token == 0 || binding.source_runtime_generation == 0 ||
+        binding.side > 1 || binding.filling > 1 || binding.execution_mode != 2 ||
+        binding.account_margin_mode > 2 || binding.account_trade_mode > 2 ||
+        (binding.order_modes & ~0x7fU) != 0 || (binding.order_modes & 1U) == 0 ||
+        (binding.filling_modes & ~0x07U) != 0 ||
+        (binding.filling_modes & (binding.filling == 0 ? 1U : 2U)) == 0 ||
+        !volume.valid() || (volume.scale != 0 && volume.step_units % 10 == 0))
+        return false;
+    const bool side_allowed = binding.symbol_trade_mode == 4 ||
+        (binding.symbol_trade_mode == 1 && binding.side == 0) ||
+        (binding.symbol_trade_mode == 2 && binding.side == 1);
+    if (!side_allowed || binding.minimum_units == 0 ||
+        binding.minimum_units > binding.maximum_units ||
+        binding.minimum_units % volume.step_units != 0 ||
+        binding.maximum_units % volume.step_units != 0 ||
+        volume.units < binding.minimum_units || volume.units > binding.maximum_units ||
+        (binding.directional_limit_units != 0 &&
+         (binding.directional_limit_units % volume.step_units != 0 ||
+          volume.units > binding.directional_limit_units)))
+        return false;
+    const auto mapped = map_managed_logical_units_to_broker_volume(
+        binding.logical_volume, {volume.scale, volume.step_units});
+    if (!mapped || !(*mapped == volume))
+        return false;
+    const auto quantity = ManagedOpeningQuantity::from_canonical_fields(
+        volume.scale, volume.step_units, volume.units, volume.units / volume.step_units,
+        binding.logical_volume);
+    return quantity && matches_managed_opening_quantity(
+                           static_cast<double>(binding.logical_volume), *quantity);
+}
+
+/// \brief Escapes the only JSON-sensitive bytes allowed in a validated UTF-8 identity.
+std::string json_identity(const std::string &value) {
+    std::string escaped;
+    escaped.reserve(value.size() + 2);
+    escaped.push_back('"');
+    for (const char character : value) {
+        if (character == '"' || character == '\\')
+            escaped.push_back('\\');
+        escaped.push_back(character);
+    }
+    escaped.push_back('"');
+    return escaped;
+}
+
+/// \brief Renders canonical integer volume using an ASCII dot, never binary64 formatting.
+std::string decimal_volume(const BrokerVolume &volume) {
+    const auto divisor = *mt5bridge::detail::broker_volume_power10(volume.scale);
+    auto text = std::to_string(volume.units / divisor);
+    text.push_back('.');
+    if (volume.scale == 0) {
+        text.push_back('0');
+    } else {
+        const auto fraction = std::to_string(volume.units % divisor);
+        text.append(static_cast<std::size_t>(volume.scale) - fraction.size(), '0');
+        text.append(fraction);
+    }
+    return text;
+}
+
+} // namespace
+
+bool is_typed_managed_open_payload(const std::vector<std::uint8_t> &payload) {
+    if (payload.empty())
+        return false;
+    const auto compared = (std::min)(payload.size(), kReservedPrefixBytes);
+    return std::equal(payload.begin(), payload.begin() +
+                          static_cast<std::ptrdiff_t>(compared), kMagic.begin());
+}
+
+std::optional<std::vector<std::uint8_t>> canonical_managed_open_json(
+    const TypedManagedOpenBinding &binding) {
+    if (!valid_fields(binding))
+        return std::nullopt;
+    const auto json = std::string("{\"action\":1,\"type\":") + std::to_string(binding.side) +
+        ",\"symbol\":" + json_identity(binding.symbol) + ",\"volume\":" +
+        decimal_volume(binding.broker_volume) + ",\"type_filling\":" +
+        std::to_string(binding.filling) + "}";
+    return std::vector<std::uint8_t>(json.begin(), json.end());
+}
+
+std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
+    const TypedManagedOpenBinding &binding) {
+    const auto canonical = canonical_managed_open_json(binding);
+    if (!canonical || binding.request_json != *canonical)
+        return std::nullopt;
+    std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end());
+    append_u32(bytes, kBindingVersion);
+    append_u32(bytes, 0); // Reserved flags.
+    append_u32(bytes, kWholeLotDomainVersion);
+    append_u32(bytes, 0); // Price is not applicable to this Market contract.
+    append_u32(bytes, 0); // Deviation is not applicable to this Market contract.
+    if (!append_string(bytes, binding.key.account.server,
+                       sizeof(Mt5AccountInfo{}.server) - 1))
+        return std::nullopt;
+    append_u64(bytes, binding.key.account.login);
+    append_u64(bytes, binding.key.trade_id);
+    append_u64(bytes, binding.key.operation_id);
+    if (!append_string(bytes, binding.symbol, sizeof(Mt5SymbolCapabilities{}.symbol) - 1))
+        return std::nullopt;
+    append_u32(bytes, binding.side);
+    append_u64(bytes, binding.logical_volume);
+    append_u64(bytes, binding.broker_volume.units);
+    append_u32(bytes, binding.broker_volume.scale);
+    append_u64(bytes, binding.broker_volume.step_units);
+    append_u32(bytes, binding.execution_mode);
+    append_u32(bytes, binding.filling);
+    append_u32(bytes, binding.account_margin_mode);
+    append_u32(bytes, binding.account_trade_mode);
+    append_u32(bytes, binding.symbol_trade_mode);
+    append_u32(bytes, binding.order_modes);
+    append_u32(bytes, binding.filling_modes);
+    append_u64(bytes, binding.minimum_units);
+    append_u64(bytes, binding.maximum_units);
+    append_u64(bytes, binding.directional_limit_units);
+    if (!append_string(bytes, binding.source_directory, kMaxSourceDirectoryBytes))
+        return std::nullopt;
+    append_u64(bytes, binding.source_fencing_token);
+    append_u64(bytes, binding.source_runtime_generation);
+    if (!append_payload(bytes, binding.request_json, kMaxBindingBytes) ||
+        bytes.size() > kMaxBindingBytes)
+        return std::nullopt;
+    return bytes;
+}
+
+std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
+    const std::vector<std::uint8_t> &payload) {
+    if (payload.size() < kMagic.size() || payload.size() > kMaxBindingBytes ||
+        !std::equal(kMagic.begin(), kMagic.end(), payload.begin()))
+        return std::nullopt;
+    std::size_t offset = kMagic.size();
+    std::uint32_t version = 0;
+    std::uint32_t flags = 0;
+    std::uint32_t quantity_domain = 0;
+    std::uint32_t price_policy = 0;
+    std::uint32_t deviation_policy = 0;
+    TypedManagedOpenBinding binding;
+    if (!read_u32(payload, offset, version) || version != kBindingVersion ||
+        !read_u32(payload, offset, flags) || flags != 0 ||
+        !read_u32(payload, offset, quantity_domain) ||
+        quantity_domain != kWholeLotDomainVersion ||
+        !read_u32(payload, offset, price_policy) || price_policy != 0 ||
+        !read_u32(payload, offset, deviation_policy) || deviation_policy != 0 ||
+        !read_string(payload, offset, binding.key.account.server,
+                     sizeof(Mt5AccountInfo{}.server) - 1) ||
+        !read_u64(payload, offset, binding.key.account.login) ||
+        !read_u64(payload, offset, binding.key.trade_id) ||
+        !read_u64(payload, offset, binding.key.operation_id) ||
+        !read_string(payload, offset, binding.symbol,
+                     sizeof(Mt5SymbolCapabilities{}.symbol) - 1) ||
+        !read_u32(payload, offset, binding.side) ||
+        !read_u64(payload, offset, binding.logical_volume) ||
+        !read_u64(payload, offset, binding.broker_volume.units) ||
+        !read_u32(payload, offset, binding.broker_volume.scale) ||
+        !read_u64(payload, offset, binding.broker_volume.step_units) ||
+        !read_u32(payload, offset, binding.execution_mode) ||
+        !read_u32(payload, offset, binding.filling) ||
+        !read_u32(payload, offset, binding.account_margin_mode) ||
+        !read_u32(payload, offset, binding.account_trade_mode) ||
+        !read_u32(payload, offset, binding.symbol_trade_mode) ||
+        !read_u32(payload, offset, binding.order_modes) ||
+        !read_u32(payload, offset, binding.filling_modes) ||
+        !read_u64(payload, offset, binding.minimum_units) ||
+        !read_u64(payload, offset, binding.maximum_units) ||
+        !read_u64(payload, offset, binding.directional_limit_units) ||
+        !read_string(payload, offset, binding.source_directory, kMaxSourceDirectoryBytes) ||
+        !read_u64(payload, offset, binding.source_fencing_token) ||
+        !read_u64(payload, offset, binding.source_runtime_generation) ||
+        !read_payload(payload, offset, binding.request_json, kMaxBindingBytes) ||
+        offset != payload.size())
+        return std::nullopt;
+    const auto canonical = canonical_managed_open_json(binding);
+    return canonical && *canonical == binding.request_json
+               ? std::optional<TypedManagedOpenBinding>(std::move(binding))
+               : std::nullopt;
+}
+
+bool typed_managed_open_record_valid(const OperationRecord &record) {
+    if (!is_typed_managed_open_payload(record.request_payload))
+        return true;
+    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    if (!binding || !record.valid() || record.key != binding->key ||
+        record.operation_kind != OperationKind::open ||
+        record.settlement_mode != ManagedSettlementMode::legacy)
+        return false;
+    if (!record.reconciliation_descriptor)
+        return true;
+    const auto &descriptor = *record.reconciliation_descriptor;
+    return descriptor.account == binding->key.account &&
+           descriptor.trade_id == binding->key.trade_id &&
+           descriptor.operation_id == binding->key.operation_id &&
+           descriptor.requested_volume == binding->logical_volume;
+}
+
+bool typed_managed_open_payload_cas_compatible(
+    const OperationRecord &previous, const OperationRecord &next) {
+    const bool previous_typed = is_typed_managed_open_payload(previous.request_payload);
+    const bool next_typed = is_typed_managed_open_payload(next.request_payload);
+    if (!previous_typed && !next_typed)
+        return true;
+    return previous_typed && next_typed && previous.key == next.key &&
+           previous.request_payload == next.request_payload &&
+           typed_managed_open_record_valid(previous) && typed_managed_open_record_valid(next);
+}
+
+} // namespace mt5bridge::dispatch

@@ -8,6 +8,8 @@
 
 #include "python_dispatch_transport.hpp"
 #include "python_ref.hpp"
+#include "typed_managed_open_binding.hpp"
+#include "managed_opening_quantity_contract.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -414,6 +416,67 @@ std::optional<std::vector<std::uint8_t>> serialize_result(PyObject *result) {
 
 } // namespace
 
+PyObject *decode_dispatch_request(const OperationRecord &record) {
+    try {
+        const auto typed = dispatch::is_typed_managed_open_payload(record.request_payload);
+        const auto binding = typed
+            ? dispatch::decode_typed_managed_open_binding(record.request_payload)
+            : std::optional<dispatch::TypedManagedOpenBinding>{};
+        if (typed && (!binding || !record.valid() ||
+                      !dispatch::typed_managed_open_record_valid(record))) {
+            PyErr_Clear();
+            return nullptr;
+        }
+        const auto &bytes = typed ? binding->request_json : record.request_payload;
+        if (bytes.empty() || bytes.size() > static_cast<std::size_t>(PY_SSIZE_T_MAX))
+            return nullptr;
+        PyRef json(PyImport_ImportModule("json"));
+        PyRef loads(json ? PyObject_GetAttrString(json.get(), "loads") : nullptr);
+        PyRef request(loads && PyCallable_Check(loads.get())
+            ? PyObject_CallFunction(loads.get(), "s#",
+                  reinterpret_cast<const char *>(bytes.data()), static_cast<Py_ssize_t>(bytes.size()))
+            : nullptr);
+        if (!request || !validate_request_shape(request.get(), record)) {
+            PyErr_Clear();
+            return nullptr;
+        }
+        if (typed) {
+            // Canonical bytes already forbid duplicate/extraneous keys. Check the
+            // actual decoder result too: Python replacement/coercion is not proof.
+            const auto integer_equals = [&](const char *name, std::uint64_t expected) {
+                auto *value = PyDict_GetItemString(request.get(), name);
+                if (!value || !PyLong_CheckExact(value))
+                    return false;
+                const auto decoded = PyLong_AsUnsignedLongLong(value);
+                return !PyErr_Occurred() && decoded == expected;
+            };
+            auto *symbol = PyDict_GetItemString(request.get(), "symbol");
+            auto *volume = PyDict_GetItemString(request.get(), "volume");
+            Py_ssize_t length = 0;
+            const char *text = symbol && PyUnicode_CheckExact(symbol)
+                ? PyUnicode_AsUTF8AndSize(symbol, &length) : nullptr;
+            const auto quantity = dispatch::ManagedOpeningQuantity::from_canonical_fields(
+                binding->broker_volume.scale, binding->broker_volume.step_units,
+                binding->broker_volume.units,
+                binding->broker_volume.units / binding->broker_volume.step_units,
+                binding->logical_volume);
+            if (!PyDict_CheckExact(request.get()) || PyDict_Size(request.get()) != 5 ||
+                !integer_equals("action", 1) || !integer_equals("type", binding->side) ||
+                !integer_equals("type_filling", binding->filling) || !text || length < 0 ||
+                std::string(text, static_cast<std::size_t>(length)) != binding->symbol ||
+                !volume || !PyFloat_CheckExact(volume) || !quantity ||
+                !dispatch::matches_managed_opening_quantity(PyFloat_AS_DOUBLE(volume), *quantity)) {
+                PyErr_Clear();
+                return nullptr;
+            }
+        }
+        return request.release();
+    } catch (...) {
+        PyErr_Clear();
+        return nullptr;
+    }
+}
+
 std::optional<AccountKey> Mt5PythonAccountProbe::current_account() {
     if (!mt5_)
         return std::nullopt;
@@ -430,17 +493,8 @@ BackendCallResult Mt5PythonDispatchTransport::submit_once(const OperationRecord 
         return transport_failure();
 
     try {
-        PyRef json_module(PyImport_ImportModule("json"));
-        PyRef loads(json_module ? PyObject_GetAttrString(json_module.get(), "loads") : nullptr);
-        if (!json_module || !loads || !PyCallable_Check(loads.get()))
-            return transport_failure();
-        PyRef request(PyObject_CallFunction(
-            loads.get(), "s#",
-            reinterpret_cast<const char *>(record.request_payload.data()),
-            static_cast<Py_ssize_t>(record.request_payload.size())));
-        if (!request || !PyDict_Check(request.get()))
-            return transport_failure();
-        if (!validate_request_shape(request.get(), record))
+        PyRef request(decode_dispatch_request(record));
+        if (!request)
             return transport_failure();
 
         PyRef order_send(PyObject_GetAttrString(reinterpret_cast<PyObject *>(mt5_), "order_send"));

@@ -13,5 +13,13 @@ runtime-admitted wrapper constructs the immutable source snapshot. Never add
 caller-POD/module/normalization restoration as an authority path. Collection
 success is not OPEN admission: any existing symbol position/order blocks a new
 unencumbered OPEN, and age/runtime-generation/fencing checks do not exclude
-external trading. Keep this seam disconnected from manager/dispatch until its
-later immutable binding and pre-barrier revalidation are independently reviewed.
+external trading. The request factory may persist an immutable queued record,
+but manager dispatch requires separately reviewed pre-barrier recollection.
+
+The typed OPEN request factory consumes only the sealed collector snapshot and
+concrete lease, never caller JSON/PODs. Its canonical request is distinct from
+historical decoded binding data. Shared Python request decoding must validate
+the exact tuple before persistence and defensively before any later send.
+Factory persistence creates only a queued journal record; it is not manager
+preparation or a dispatch permit. Keep the typed path unwired to manager until
+the binding review and following pre-barrier recollection integration.

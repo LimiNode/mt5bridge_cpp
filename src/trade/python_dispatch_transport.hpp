@@ -11,6 +11,13 @@ struct _object;
 
 namespace mt5bridge::runtime {
 
+/// \brief Decodes legacy JSON or validates/extracts canonical typed request JSON.
+/// \param record Durable operation; typed envelope/key/policy must agree exactly.
+/// \return New Python mapping reference, or null with diagnostics cleared.
+/// \note Caller owns runtime admission/GIL and must DECREF the result. This is
+/// shared by factory round-trip checks and submit_once; it never submits.
+_object *decode_dispatch_request(const OperationRecord &record);
+
 /// \class Mt5PythonAccountProbe
 /// \brief Reads the selected account from an embedded MetaTrader5 module.
 class Mt5PythonAccountProbe final : public CurrentAccountProbe {

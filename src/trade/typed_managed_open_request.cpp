@@ -103,6 +103,7 @@ TypedManagedOpenRequestResult make_typed_managed_open_request(
         record.operation_kind = OperationKind::open;
         record.revision = 1;
         record.request_payload = *payload;
+        record.request_encoding = RequestPayloadEncoding::typed_managed_open;
         if (!detail::typed_managed_open_decodes_in_runtime(record, snapshot.runtime_generation())) {
             result.status = Status::python_decode_failed;
             return;
@@ -129,7 +130,8 @@ JournalMutationResult persist_typed_managed_open_request(
             // One handle to the existing journal, not another store/protocol. Only
             // queued creation is enabled; owner/descriptor/admission stay separate.
             OperationJournal journal(store);
-            result = journal.create(request.binding().key, request.payload(), OperationKind::open);
+            result = journal.create(request.binding().key, request.payload(), OperationKind::open,
+                ManagedSettlementMode::legacy, RequestPayloadEncoding::typed_managed_open);
         });
     return held ? result : JournalMutationResult{JournalMutationStatus::conflict, std::nullopt};
 }
@@ -137,7 +139,8 @@ JournalMutationResult persist_typed_managed_open_request(
 TypedManagedOpenRequestStatus revalidate_typed_managed_open_record(
     const OperationRecord &record, const ManagedOpenCapabilitySnapshot &snapshot,
     const WindowsSingleWriterLease &lease) {
-    if (!record.valid() || !dispatch::typed_managed_open_record_valid(record))
+    if (record.request_encoding != RequestPayloadEncoding::typed_managed_open ||
+        !record.valid() || !dispatch::typed_managed_open_record_valid(record))
         return Status::invalid_binding;
     const auto binding = dispatch::decode_typed_managed_open_binding(record.request_payload);
     if (!binding)

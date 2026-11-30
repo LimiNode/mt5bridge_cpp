@@ -474,6 +474,10 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                                     src/trade/python_dispatch_transport.cpp
                                     src/dispatch/typed_managed_open_binding.cpp
                                     src/dispatch/file_journal_store.cpp
+                                    src/dispatch/managed_trade_owner.cpp
+                                    src/dispatch/private_trade_manager.cpp
+                                    tests/file_journal_store_test.cpp
+                                    tests/managed_trade_python_integration_test.cpp
                                     PROPERTIES COMPILE_OPTIONS "/W4;/WX")
     endif()
     set(MT5BRIDGE_PYTHON_RUNTIME_RELEASE
@@ -505,7 +509,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                                    ${PROJECT_SOURCE_DIR}/src/dispatch
                                    ${PROJECT_SOURCE_DIR}/src/runtime)
         target_link_libraries(mt5bridge_typed_managed_open_request_test PRIVATE
-                              mt5_bridge mt5bridge::journal Python3::Python)
+                              mt5_bridge mt5bridge::journal mt5bridge::private_owner_loop Python3::Python)
         if(MSVC)
             target_compile_options(mt5bridge_typed_managed_open_request_test PRIVATE /W4 /WX)
         endif()

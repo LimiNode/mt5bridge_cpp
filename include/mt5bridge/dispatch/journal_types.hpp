@@ -38,6 +38,19 @@ enum class ManagedSettlementMode : std::uint32_t {
     allocation_gated = 1, ///< Settlement requires allocation-backed evidence.
 };
 
+/// \enum RequestPayloadEncoding
+/// \brief Identifies how durable request bytes must be interpreted.
+enum class RequestPayloadEncoding : std::uint32_t {
+    opaque = 0,             ///< Legacy bytes; never infer a newer authority contract.
+    typed_managed_open = 1, ///< Explicit v7 typed Market OPEN binding.
+};
+
+/// \brief Tests whether a request encoding discriminator is supported.
+inline constexpr bool valid_request_payload_encoding(RequestPayloadEncoding encoding) {
+    return encoding == RequestPayloadEncoding::opaque ||
+           encoding == RequestPayloadEncoding::typed_managed_open;
+}
+
 /// \enum OperationState
 /// \brief Durable lifecycle state of one managed operation.
 enum class OperationState {
@@ -340,7 +353,9 @@ struct OperationRecord {
     OperationKind operation_kind = OperationKind::unspecified; ///< Durable side-effect kind.
     ManagedSettlementMode settlement_mode = ManagedSettlementMode::legacy;
     ///< Immutable recovery discriminator; old records decode as `legacy`.
-    std::vector<std::uint8_t> request_payload; ///< Exact opaque request bytes.
+    std::vector<std::uint8_t> request_payload; ///< Exact bytes interpreted by request_encoding.
+    RequestPayloadEncoding request_encoding = RequestPayloadEncoding::opaque;
+    ///< Explicit durable encoding; v1-v6 records always decode as `opaque`.
     std::vector<std::uint8_t> result_payload; ///< Opaque backend result, when persisted.
     OperationState operation_state = OperationState::queued; ///< Managed lifecycle state.
     JournalState journal_state = JournalState::created; ///< Write-ahead state.
@@ -361,6 +376,10 @@ struct OperationRecord {
         if (!key.valid() || !valid_operation_kind(operation_kind) ||
             !valid_managed_settlement_mode_for_operation(operation_kind, settlement_mode) ||
             request_payload.empty() || revision == 0 ||
+            !valid_request_payload_encoding(request_encoding) ||
+            (request_encoding == RequestPayloadEncoding::typed_managed_open &&
+             (operation_kind != OperationKind::open ||
+              settlement_mode != ManagedSettlementMode::legacy)) ||
             !valid_operation_state(operation_state) || !valid_journal_state(journal_state))
             return false;
         if (!valid_state_pair(journal_state, operation_state))

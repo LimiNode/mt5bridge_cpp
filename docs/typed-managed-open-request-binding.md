@@ -30,13 +30,17 @@ an atomic broker snapshot or permanent pure-OPEN proof.
 
 ## Versioned inner encoding
 
-The outer `MT5JNL01` journal remains **v6**. Its existing bounded payload,
-checksum, CAS, temporary-file flush and atomic replacement are reused. Inside
-`request_payload`, typed requests use the following little-endian v1 envelope:
+The outer `MT5JNL01` journal is **v7**, adding an immutable u32 request encoding
+after the settlement mode: `0` for opaque bytes, `1` for typed managed OPEN.
+Versions v1-v6 always decode as opaque, even if their bytes begin with typed
+magic. No payload prefix can upgrade historical data to the typed contract.
+The existing bounded payload, checksum, CAS, temporary-file flush and atomic
+replacement are reused. Inside explicitly typed `request_payload`, requests
+use the following little-endian v1 envelope:
 
 | Field group, in wire order | Encoding / requirement |
 | --- | --- |
-| Magic | 8 bytes `MT5TOPEN`; matching partial/reserved `MT5TOP` prefixes cannot fall back to legacy |
+| Magic | 8 bytes `MT5TOPEN`; invalid/truncated magic in an explicitly typed record fails closed |
 | Binding version, flags | u32 `1`, u32 `0`; unknown values fail closed |
 | Quantity-domain version | u32 `1`: one logical unit is **one lot** |
 | Price policy, deviation policy | u32 `0`, u32 `0`: not applicable for this Market request; future modes need a reviewed version/tag, not ignored optional fields |
@@ -78,9 +82,13 @@ and the factory's admitted round-trip check. It validates/extracts the retained
 typed JSON, calls the existing Python `json.loads`, then requires exactly five
 keys, exact integer enum types/values, exact size-aware symbol text and an actual
 Python float whose B2 canonical quantity matches the retained broker numerator.
-It never submits. Legacy payloads retain the existing JSON/shape path; typed
-bytes never pass directly to `order_send`. The transport retains its existing
-final account check, defensive shape gate and no-retry behavior.
+It never submits. Legacy JSON payloads retain the existing JSON/shape path.
+The legacy private manager rejects typed-looking raw input before preparation,
+explicitly typed recovery at startup, and typed or typed-looking pending input
+before admission. The transport also rejects typed submission; only the shared
+decoder is available to the factory. No typed request can reach `order_send`
+through this older path. Typed manager wiring and fresh pre-barrier collection
+belong to the next PR.
 
 Lock order stays account capability -> runtime admission/trade-critical lane ->
 GIL. Runtime generation is checked inside admission. The factory checks source
@@ -89,7 +97,7 @@ the runtime lane/GIL; they are not a manager callback under an already-held lane
 
 ## Immutable CAS and replay
 
-- Native file-store commit/load/scan validate a recognized typed envelope and
+- Native file-store commit/load/scan validate an explicitly typed envelope and
   exact outer key, OPEN/legacy settlement discriminator and logical descriptor
   volume. Invalid entries invalidate the complete scan.
 - From the **first** durable revision, typed request bytes cannot change, even
@@ -98,7 +106,10 @@ the runtime lane/GIL; they are not a manager callback under an already-held lane
   the typed replay helper rejects them rather than inferring factory provenance.
 - Typed raw-store CAS must follow the existing journal/lifecycle transitions,
   retain committed fencing and never reactivate a terminal operation or rewind
-  a dispatch barrier. Legal result progression and same-state incremental partial
+  a dispatch barrier. Creation requires revision 1, `created/queued`, without
+  result, descriptor, bindings, fencing or settled volume. A `submitting` outcome
+  cannot become `rejected` without persisted result bytes. Legal result
+  progression and same-state incremental partial
   settlement remain possible; this is not a new source of settlement authority.
 - A typed descriptor can be attached once at the normal pre-dispatch edge.
   After attachment, its identity, quantity, predicates and settled-state target
@@ -126,6 +137,14 @@ truncation/trailing/oversize, native CAS conflicts, legacy replay, descriptor
 immutability/legal rebase, file-store recreation before/after the barrier,
 interrupted replacement and corruption with a recomputed outer checksum.
 Every new scenario must leave `order_send` count at zero.
+
+Corrective compatibility tests load four golden v6 files written by the
+unmodified pre-#87 production codec at `61e7cd906684ecee117bc2db76c0dc46fe65eeb2`
+with payloads `M`, `MT5`, `MT5TOPx` and `MT5TOPEN`. Load and reopened full scan
+retain their exact opaque bytes. Unknown v7 encodings and malformed explicitly
+typed payloads fail closed even with recomputed checksums. Actual private-manager
+fake-MT5 tests check fresh and recovered typed rejection before the barrier;
+the legacy positive integration suite remains enabled.
 
 This suite is not an end-to-end trade or process-kill fault campaign. Existing
 raw-path cross-process integration tests still run in full CTest, but do not

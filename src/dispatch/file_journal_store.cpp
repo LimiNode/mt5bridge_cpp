@@ -37,7 +37,9 @@ constexpr std::uint32_t kManagedVolumeFormatVersion = 3;
 constexpr std::uint32_t kOperationKindFormatVersion = 4;
 constexpr std::uint32_t kSettlementModeFormatVersion = 5;
 constexpr std::uint32_t kResultSourceAnchorFormatVersion = 6;
-constexpr std::uint32_t kFormatVersion = kResultSourceAnchorFormatVersion;
+/// \brief Adds an explicit request encoding; older payloads remain opaque.
+constexpr std::uint32_t kRequestEncodingFormatVersion = 7;
+constexpr std::uint32_t kFormatVersion = kRequestEncodingFormatVersion;
 constexpr std::array<char, 8> kEpochMagic{{'M', 'T', '5', 'E', 'P', 'C', '0', '1'}};
 constexpr std::uint32_t kEpochFormatVersion = 1;
 constexpr std::uint32_t kMaxReconciliationPredicates = 1U << 20;
@@ -108,6 +110,7 @@ bool same_result_source_tuple(const OperationRecord &left,
     return left.key == right.key &&
            left.operation_kind == right.operation_kind &&
            left.settlement_mode == right.settlement_mode &&
+           left.request_encoding == right.request_encoding &&
            left.request_payload == right.request_payload &&
            left.result_payload == right.result_payload &&
            same_reconciliation_descriptor(left.reconciliation_descriptor,
@@ -120,7 +123,7 @@ bool same_result_source_tuple(const OperationRecord &left,
 /// \brief Keeps typed state/fencing monotonic even when a writer bypasses OperationJournal.
 bool typed_state_cas_compatible(const OperationRecord &previous,
                                 const OperationRecord &next) {
-    if (!dispatch::is_typed_managed_open_payload(previous.request_payload))
+    if (previous.request_encoding != RequestPayloadEncoding::typed_managed_open)
         return true;
     if (previous.journal_state != next.journal_state &&
         !OperationJournal::can_transition_journal(previous.journal_state, next.journal_state))
@@ -130,6 +133,31 @@ bool typed_state_cas_compatible(const OperationRecord &previous,
         return false;
     if (journal_at_least_dispatching(previous.journal_state) &&
         previous.fencing_token != next.fencing_token)
+        return false;
+    if (previous.operation_state == OperationState::prechecking &&
+        (next.operation_state == OperationState::reconciling ||
+         next.operation_state == OperationState::ambiguous) &&
+        !journal_at_least_dispatching(previous.journal_state))
+        return false;
+    if (previous.operation_state != next.operation_state &&
+        next.operation_state == OperationState::submitting &&
+        next.journal_state != JournalState::dispatching)
+        return false;
+    if (next.operation_state == OperationState::accepted &&
+        (!journal_at_least_result_persisted(next.journal_state) ||
+         next.result_payload.empty()))
+        return false;
+    if (next.operation_state == OperationState::rejected &&
+        previous.operation_state == OperationState::submitting &&
+        (!journal_at_least_result_persisted(next.journal_state) ||
+         next.result_payload.empty()))
+        return false;
+    if (next.journal_state == JournalState::result_persisted &&
+        next.operation_state != OperationState::rejected &&
+        next.reconciliation_descriptor &&
+        descriptor_requires_result_bindings(*next.reconciliation_descriptor) &&
+        !descriptor_bindings_complete(*next.reconciliation_descriptor,
+                                      next.reconciliation_bindings))
         return false;
     // Normal partial -> reconciling clears the transient volume; a same-state
     // incremental settlement must never reduce the previously proved amount.
@@ -141,7 +169,7 @@ bool typed_state_cas_compatible(const OperationRecord &previous,
 /// \brief Preserves typed evidence contract with the existing pre-barrier baseline rebase.
 bool typed_descriptor_cas_compatible(const OperationRecord &previous,
                                      const OperationRecord &next) {
-    if (!dispatch::is_typed_managed_open_payload(previous.request_payload))
+    if (previous.request_encoding != RequestPayloadEncoding::typed_managed_open)
         return true;
     if (!previous.reconciliation_descriptor) {
         return !next.reconciliation_descriptor ||
@@ -346,6 +374,7 @@ std::optional<std::vector<std::uint8_t>> serialize_body(const OperationRecord &r
     append_u64(body, record.settled_volume);
     append_u32(body, static_cast<std::uint32_t>(record.operation_kind));
     append_u32(body, static_cast<std::uint32_t>(record.settlement_mode));
+    append_u32(body, static_cast<std::uint32_t>(record.request_encoding));
     if (!append_reconciliation_descriptor(body, record.reconciliation_descriptor))
         return std::nullopt;
     if (!append_reconciliation_bindings(body, record.reconciliation_bindings))
@@ -380,7 +409,8 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     std::uint64_t expected_checksum = 0;
     if (!read_u32(bytes, offset, version) || !read_u64(bytes, offset, body_size) ||
         !read_u64(bytes, offset, expected_checksum) ||
-        (version != kFormatVersion && version != kSettlementModeFormatVersion &&
+        (version != kFormatVersion && version != kResultSourceAnchorFormatVersion &&
+         version != kSettlementModeFormatVersion &&
          version != kOperationKindFormatVersion &&
          version != kManagedVolumeFormatVersion &&
          version != kCausalFormatVersion && version != kLegacyFormatVersion) ||
@@ -406,6 +436,7 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     std::uint32_t journal_state = 0;
     std::uint32_t operation_kind = 0;
     std::uint32_t settlement_mode = 0;
+    std::uint32_t request_encoding = 0;
     if (!read_u32(body, body_offset, operation_state) ||
         !read_u32(body, body_offset, journal_state) ||
         !read_u64(body, body_offset, record.revision) ||
@@ -418,6 +449,8 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
          !read_u32(body, body_offset, operation_kind)) ||
         (version >= kSettlementModeFormatVersion &&
          !read_u32(body, body_offset, settlement_mode)) ||
+        (version >= kRequestEncodingFormatVersion &&
+         !read_u32(body, body_offset, request_encoding)) ||
         !read_reconciliation_descriptor(body, body_offset,
                                         record.reconciliation_descriptor,
                                         version >= kCausalFormatVersion,
@@ -442,6 +475,7 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
         return std::nullopt;
     record.operation_state = static_cast<OperationState>(operation_state);
     record.journal_state = static_cast<JournalState>(journal_state);
+    record.request_encoding = static_cast<RequestPayloadEncoding>(request_encoding);
     if (version >= kOperationKindFormatVersion)
         record.operation_kind = static_cast<OperationKind>(operation_kind);
     if (version >= kSettlementModeFormatVersion)
@@ -937,6 +971,15 @@ StoreCommitStatus WindowsFileJournalStore::commit(
           record.revision != *expected_revision + 1))) {
         set_error(last_error_, "record revision does not follow compare-and-commit expectation");
         return StoreCommitStatus::io_error;
+    }
+    if (!expected_revision && record.request_encoding == RequestPayloadEncoding::typed_managed_open &&
+        (record.journal_state != JournalState::created ||
+         record.operation_state != OperationState::queued ||
+         record.result_source_revision != 0 || record.fencing_token != 0 ||
+         record.settled_volume != 0 || !record.result_payload.empty() ||
+         !record.reconciliation_bindings.empty() || record.reconciliation_descriptor)) {
+        set_error(last_error_, "typed OPEN must be created as an empty queued record");
+        return StoreCommitStatus::conflict;
     }
 
     const auto bytes = serialize_record(record);

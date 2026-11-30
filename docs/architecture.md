@@ -492,9 +492,11 @@ worker process.
    No request serializer, journal binding or manager integration is added here.
    The following private [canonical typed request/binding slice](typed-managed-open-request-binding.md)
    now creates source-checked Market FOK/IOC values, checks actual shared Python
-   decoding and stores an immutable versioned inner payload in the existing v6
-   journal. It creates only queued intent, not a dispatch permit or typed manager
-   path. [Campaign evidence and remaining gates](trade-manager-campaign-progress.md)
+   decoding and stores an immutable versioned inner payload in journal v7 with
+   explicit request encoding; v1-v6 remain opaque regardless of payload prefix.
+   It creates only queued intent, not a dispatch permit. The legacy manager and
+   transport reject typed submission until separately reviewed integration.
+   [Campaign evidence and remaining gates](trade-manager-campaign-progress.md)
    separate this no-send slice from the next fake-MT5 end-to-end milestone.
    The next public-facing layer is the high-level asynchronous `TradeManager`;
    its side-effecting methods must follow [ADR-0004](adr/0004-trade-reconciliation.md).

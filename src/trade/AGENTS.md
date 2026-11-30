@@ -23,3 +23,6 @@ the exact tuple before persistence and defensively before any later send.
 Factory persistence creates only a queued journal record; it is not manager
 preparation or a dispatch permit. Keep the typed path unwired to manager until
 the binding review and following pre-barrier recollection integration.
+The legacy transport must reject typed submission, while the shared decoder
+remains available for the factory's no-send round trip. Interpret typed bytes
+only when the journal record carries the explicit v7 encoding discriminator.

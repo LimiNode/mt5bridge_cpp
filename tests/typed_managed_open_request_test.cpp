@@ -6,7 +6,9 @@
 #include "typed_managed_open_request.hpp"
 #include "file_store_support.hpp"
 #include "python_ref.hpp"
+#include "private_owner_loop.hpp"
 #include <mt5bridge/abi.h>
+#include <mt5bridge/dispatch/managed_settlement_preparation.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -184,6 +186,11 @@ void test_tampering(WindowsFileJournalStore &store, const OperationRecord &recor
     require(!canonical_managed_open_json(bad), "one logical unit became .01 lots");
     bad = original; bad.logical_volume = (std::numeric_limits<std::uint64_t>::max)();
     require(!canonical_managed_open_json(bad), "overflow encoded");
+    auto downgrade = record;
+    ++downgrade.revision;
+    downgrade.request_encoding = RequestPayloadEncoding::opaque;
+    require(store.commit(downgrade, record.revision) == StoreCommitStatus::conflict,
+            "typed encoding was downgraded without changing bytes");
 }
 
 /// \brief Locates the exact existing journal file by its documented stable key encoding.
@@ -260,11 +267,95 @@ OperationRecord prepare(OperationJournal &journal, const OperationKey &key) {
     return *rebased.record;
 }
 
+/// \brief Exercises initial-state and unknown-outcome CAS rules with account-wide recovery.
+void test_cas_contract(const AccountKey &account) {
+    Directory directory;
+    WindowsFileJournalStore store(directory.path);
+    WindowsSingleWriterLease lease(directory.path, account);
+    const OperationKey key{account, 8, 1};
+    const auto snapshot = source(account, lease);
+    const auto value = request(key, snapshot, lease);
+    OperationRecord initial;
+    initial.key = key;
+    initial.operation_kind = OperationKind::open;
+    initial.revision = 1;
+    initial.request_payload = value.payload();
+    initial.request_encoding = RequestPayloadEncoding::typed_managed_open;
+    for (const auto state : {OperationState::prechecking, OperationState::rejected,
+                             OperationState::failed}) {
+        auto forged = initial;
+        forged.operation_state = state;
+        require(forged.valid() && store.commit(forged, std::nullopt) == StoreCommitStatus::conflict &&
+                store.load(key).status == StoreLoadStatus::not_found,
+                "typed initial insert bypassed created/queued");
+    }
+    auto forged = initial;
+    ObservationGraph graph(account);
+    forged.reconciliation_descriptor = ReconciliationDescriptor{account,
+        capture_reconciliation_baseline(graph), {require_active_order(123)},
+        OperationState::filled, key.trade_id, key.operation_id, 1};
+    require(forged.valid() && store.commit(forged, std::nullopt) == StoreCommitStatus::conflict,
+            "typed initial insert carried a premature descriptor");
+    require(persist_typed_managed_open_request(store, value, lease).accepted(),
+            "valid typed queued creation rejected");
+    OperationJournal journal(store);
+    require(journal.recover(key).accepted(), "CAS fixture recovery failed");
+    prepare(journal, key);
+    require(journal.transition_journal(key, JournalState::dispatching,
+                *lease.held_fencing_token(account)).accepted() &&
+            journal.transition_operation(key, OperationState::submitting).accepted(),
+            "CAS fixture dispatching failed");
+    const auto unresolved = journal.transition_journal(key, JournalState::reconciling);
+    require(unresolved.accepted() && unresolved.record->result_payload.empty(),
+            "unknown-outcome frontier was not reached");
+    PrivateOwnerLoop loop(journal, account, lease);
+    const OperationKey other{account, 9, 1};
+    require(loop.start().ready() &&
+            loop.intent_admission(other).status == PrivateOwnerLoopIntentStatus::unresolved_block,
+            "unknown broker outcome did not block another account intent");
+    require(journal.transition_operation(key, OperationState::rejected).status ==
+                JournalMutationStatus::invalid_transition,
+            "normal journal allowed rejection without broker result");
+    auto rejected = *unresolved.record;
+    ++rejected.revision;
+    rejected.operation_state = OperationState::rejected;
+    require(rejected.valid() && store.commit(rejected, unresolved.record->revision) ==
+                StoreCommitStatus::conflict, "raw CAS invented a broker rejection");
+    const auto retained = store.load(key);
+    require(retained.record && managed_settlement_preparation_detail::same_operation(
+                *retained.record, *unresolved.record) &&
+            loop.intent_admission(other).status == PrivateOwnerLoopIntentStatus::unresolved_block,
+            "rejected CAS changed durable content/revision or released account blocker");
+
+    // Positive control uses the normal journal result path, not manufactured
+    // terminal creation. The retained bytes represent a deterministic fake rejection.
+    Directory positive_directory;
+    WindowsFileJournalStore positive_store(positive_directory.path);
+    WindowsSingleWriterLease positive_lease(positive_directory.path, account);
+    const auto positive_source = source(account, positive_lease);
+    const auto positive_request = request(key, positive_source, positive_lease);
+    require(persist_typed_managed_open_request(positive_store, positive_request, positive_lease).accepted(),
+            "rejection positive fixture creation failed");
+    OperationJournal positive(positive_store);
+    require(positive.recover(key).accepted(), "positive fixture recovery failed");
+    prepare(positive, key);
+    require(positive.transition_journal(key, JournalState::dispatching,
+                *positive_lease.held_fencing_token(account)).accepted() &&
+            positive.transition_operation(key, OperationState::submitting).accepted() &&
+            positive.persist_result(key, {'r','e','j','e','c','t'}).accepted() &&
+            positive.transition_operation(key, OperationState::rejected).accepted(),
+            "normal result-backed rejection was rejected");
+    PrivateOwnerLoop positive_loop(positive, account, positive_lease);
+    require(positive_loop.start().ready() && positive_loop.intent_admission(other).accepted(),
+            "result-backed terminal rejection retained an account blocker");
+}
+
 /// \brief Exercises fresh source, actual Python decoding and no-restoration replay rules.
 void run() {
     Runtime runtime;
     Directory directory;
     const AccountKey account{"Collector-Demo", 424242};
+    test_cas_contract(account);
     WindowsFileJournalStore store(directory.path);
     WindowsSingleWriterLease lease(directory.path, account);
     require(store.ready() && lease.ready(), "real store/lease unavailable");

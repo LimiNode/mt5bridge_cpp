@@ -5,6 +5,7 @@
 #include "python_dispatch_transport.hpp"
 #include "private_owner_loop.hpp"
 #include "private_trade_manager.hpp"
+#include "typed_managed_open_binding.hpp"
 
 #include "python_ref.hpp"
 
@@ -750,6 +751,119 @@ int run_open_restart(const char *executable, const char *scenario = "immediate")
     return 0;
 }
 
+/// \brief Confirms the old manager cannot prepare or resume a typed request.
+void test_typed_manager_gate(PyObject *module, const std::filesystem::path &root) {
+    using namespace mt5bridge;
+    using namespace mt5bridge::dispatch;
+    const auto operation_account = account();
+    const OperationKey key{operation_account, 7, 1};
+    const ObservationWindow window{1000, 3000};
+    for (unsigned scenario = 0; scenario != 3; ++scenario) {
+        WindowsFileJournalStore store(root / ("typed-gate-" + std::to_string(scenario)));
+        WindowsSingleWriterLease lease(store.directory(), operation_account);
+        require(store.ready() && lease.ready(), "typed gate store/lease unavailable");
+        TypedManagedOpenBinding binding;
+        binding.key = key;
+        binding.symbol = "EURUSD";
+        binding.logical_volume = 1;
+        binding.broker_volume.units = 100;
+        binding.broker_volume.scale = 2;
+        binding.broker_volume.step_units = 1;
+        binding.account_margin_mode = 2;
+        binding.symbol_trade_mode = 4;
+        binding.order_modes = 1;
+        binding.filling_modes = 3;
+        binding.minimum_units = 1;
+        binding.maximum_units = 10000;
+        binding.source_directory = lease.directory().u8string();
+        binding.source_fencing_token = *lease.held_fencing_token(operation_account);
+        binding.source_runtime_generation = 1;
+        const auto json = canonical_managed_open_json(binding);
+        require(json.has_value(), "typed gate JSON fixture invalid");
+        binding.request_json = *json;
+        const auto payload = encode_typed_managed_open_binding(binding);
+        require(payload.has_value(), "typed gate envelope fixture invalid");
+
+        const auto observed = empty_batch(operation_account, window);
+        auto provider = std::make_unique<mt5bridge_test_support::FakeObservationProvider>(
+            std::vector<ObservationBatch>{observed, observed});
+        ObservationCoordinator coordinator(*provider, operation_account);
+        ObservationCollectionRequest collection;
+        collection.observe_active_orders = true;
+        collection.observe_positions = true;
+        collection.position_history_order = PositionHistoryOrder::positions_before_history_deals;
+        collection.history_orders_window = window;
+        collection.history_deals_window = window;
+        const auto first = coordinator.refresh(collection);
+        const auto second = coordinator.refresh(collection);
+        require(first.sample && second.sample, "typed gate observations rejected");
+        EnvironmentConsistencyRequest scope;
+        scope.require_active_orders = true;
+        scope.require_positions = true;
+        scope.history_orders_window = window;
+        scope.history_deals_window = window;
+        const auto consistency = EnvironmentConsistencyPolicy::evaluate(
+            {*first.sample, *second.sample}, scope);
+        require(consistency.consistent() && consistency.proof,
+                "typed gate environment proof rejected");
+        OperationJournal journal(store);
+        DispatchAdmissionBarrier admission(journal, coordinator.graph(), {});
+        runtime::OneShotDispatchBackend backend;
+        runtime::Mt5PythonAccountProbe account_probe(module);
+        runtime::Mt5PythonDispatchTransport transport(module, account_probe);
+        managed_trade::ManagedTradeState initial;
+        require(managed_trade::ManagedTradeState::initialize(
+                    &initial, managed_trade::TradeId{7}, 1, 1, 2), "typed gate initial state invalid");
+        auto contract = descriptor(operation_account, coordinator.capture_baseline(), window);
+        contract.requested_volume = 1;
+        if (scenario != 0) {
+            const auto encoding = scenario == 1 ? RequestPayloadEncoding::typed_managed_open
+                                                : RequestPayloadEncoding::opaque;
+            require(journal.create(key, *payload, OperationKind::open,
+                        ManagedSettlementMode::legacy, encoding).accepted() &&
+                    journal.transition_operation(key, OperationState::prechecking).accepted() &&
+                    journal.transition_journal(key, JournalState::prechecked).accepted() &&
+                    journal.transition_journal(key, JournalState::dispatch_intent_persisted).accepted() &&
+                    journal.persist_reconciliation_descriptor(key, contract).accepted(),
+                    "typed gate prepared recovery fixture failed");
+        }
+        const auto before_start = store.load(key);
+        PrivateTradeManager manager(initial, operation_account, journal, admission, backend,
+            account_probe, lease, transport, coordinator, collection);
+        const auto startup = manager.start();
+        if (scenario == 1) {
+            const auto after = store.load(key);
+            require(startup.status == PrivateTradeManagerStatus::recovery_failed &&
+                    before_start.record && after.record &&
+                    after.record->revision == before_start.record->revision &&
+                    after.record->journal_state == JournalState::dispatch_intent_persisted,
+                    "explicit typed recovery entered the legacy manager");
+        } else {
+            require(startup.status == PrivateTradeManagerStatus::ready,
+                    "legacy manager gate fixture did not start");
+            if (scenario == 0) {
+                const auto prepared = manager.prepare_open(1, {*payload, contract});
+                require(prepared.owner && prepared.owner->status == OwnerStepStatus::invalid_request &&
+                        store.load(key).status == StoreLoadStatus::not_found,
+                        "raw typed request entered legacy preparation");
+            } else {
+                const auto before = store.load(key);
+                DispatchAdmissionRequest ready;
+                ready.current_account = operation_account;
+                ready.environment_proof = consistency.proof;
+                const auto executed = manager.execute_pending(ready);
+                const auto after = store.load(key);
+                require(executed.owner && executed.owner->status == OwnerStepStatus::invalid_request &&
+                        before.record && after.record &&
+                        after.record->revision == before.record->revision &&
+                        after.record->journal_state == JournalState::dispatch_intent_persisted,
+                        "opaque typed-looking recovery crossed dispatch barrier");
+            }
+        }
+        require_order_calls(module, 0);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -807,6 +921,8 @@ int main(int argc, char **argv) {
         PyObject *module = PyImport_ImportModule("MetaTrader5");
         require(module != nullptr, "fake MetaTrader5 module import failed");
         {
+
+        test_typed_manager_gate(module, root);
 
         const auto operation_account = account();
         const mt5bridge::ObservationWindow window{1000, 3000};

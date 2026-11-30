@@ -27,5 +27,8 @@ units and reuses B2 exact conversion; a B2 step count must not enter owner state
 existing journal payload, not source authority. Preserve exact typed bytes
 from creation, reject typed/legacy CAS upgrades/downgrades and unknown versions,
 and retain the existing legal baseline-only descriptor rebase before dispatch.
+Journal v7 stores explicit request encoding; v1-v6 bytes always remain opaque.
+Do not classify durable encoding by payload prefix. The legacy manager rejects
+typed raw input and recovery before admission until separate typed integration.
 All interacting managers for an account must share one stable journal directory;
 fencing tokens from independent directories are not comparable authority.

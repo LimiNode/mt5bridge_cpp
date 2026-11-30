@@ -260,8 +260,10 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
 }
 
 bool typed_managed_open_record_valid(const OperationRecord &record) {
-    if (!is_typed_managed_open_payload(record.request_payload))
+    if (record.request_encoding == RequestPayloadEncoding::opaque)
         return true;
+    if (record.request_encoding != RequestPayloadEncoding::typed_managed_open)
+        return false;
     const auto binding = decode_typed_managed_open_binding(record.request_payload);
     if (!binding || !record.valid() || record.key != binding->key ||
         record.operation_kind != OperationKind::open ||
@@ -278,11 +280,12 @@ bool typed_managed_open_record_valid(const OperationRecord &record) {
 
 bool typed_managed_open_payload_cas_compatible(
     const OperationRecord &previous, const OperationRecord &next) {
-    const bool previous_typed = is_typed_managed_open_payload(previous.request_payload);
-    const bool next_typed = is_typed_managed_open_payload(next.request_payload);
-    if (!previous_typed && !next_typed)
+    if (previous.request_encoding != next.request_encoding)
+        return false;
+    if (previous.request_encoding == RequestPayloadEncoding::opaque)
         return true;
-    return previous_typed && next_typed && previous.key == next.key &&
+    return previous.request_encoding == RequestPayloadEncoding::typed_managed_open &&
+           previous.key == next.key &&
            previous.request_payload == next.request_payload &&
            typed_managed_open_record_valid(previous) && typed_managed_open_record_valid(next);
 }

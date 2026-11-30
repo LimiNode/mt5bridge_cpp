@@ -36,8 +36,8 @@ struct TypedManagedOpenBinding {
     std::vector<std::uint8_t> request_json; ///< Canonical JSON retained inside payload.
 };
 
-/// \brief Recognizes reserved typed prefixes, including truncated envelopes.
-/// \return True when malformed bytes must not fall back to legacy JSON.
+/// \brief Recognizes typed-looking bytes only for blocking the raw manager seam.
+/// \return True for complete/partial reserved magic; never classifies disk encoding.
 bool is_typed_managed_open_payload(const std::vector<std::uint8_t> &payload);
 
 /// \brief Formats only v1 DEAL fields deterministically, without caller overlays.
@@ -57,8 +57,8 @@ std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
 std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
     const std::vector<std::uint8_t> &payload);
 
-/// \brief Validates typed outer key/kind/descriptor agreement; legacy stays legacy.
-/// \return False for malformed or inconsistent reserved typed envelopes.
+/// \brief Validates explicitly typed outer key/kind/descriptor agreement.
+/// \return False for malformed typed records; opaque bytes remain uninterpreted.
 bool typed_managed_open_record_valid(const OperationRecord &record);
 
 /// \brief Forbids typed byte replacement and legacy upgrade/downgrade from creation.

@@ -418,7 +418,9 @@ std::optional<std::vector<std::uint8_t>> serialize_result(PyObject *result) {
 
 PyObject *decode_dispatch_request(const OperationRecord &record) {
     try {
-        const auto typed = dispatch::is_typed_managed_open_payload(record.request_payload);
+        const auto typed = record.request_encoding == RequestPayloadEncoding::typed_managed_open;
+        if (!valid_request_payload_encoding(record.request_encoding))
+            return nullptr;
         const auto binding = typed
             ? dispatch::decode_typed_managed_open_binding(record.request_payload)
             : std::optional<dispatch::TypedManagedOpenBinding>{};
@@ -489,6 +491,8 @@ std::optional<AccountKey> Mt5PythonAccountProbe::current_account() {
 
 BackendCallResult Mt5PythonDispatchTransport::submit_once(const OperationRecord &record) {
     if (!mt5_ || !record.key.valid() || record.request_payload.empty() ||
+        record.request_encoding != RequestPayloadEncoding::opaque ||
+        dispatch::is_typed_managed_open_payload(record.request_payload) ||
         record.request_payload.size() > static_cast<std::size_t>(PY_SSIZE_T_MAX))
         return transport_failure();
 

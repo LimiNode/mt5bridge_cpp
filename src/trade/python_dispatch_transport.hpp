@@ -9,6 +9,8 @@
 
 struct _object;
 
+namespace mt5bridge::trade { class ManagedOpenCapabilitySnapshot; }
+
 namespace mt5bridge::runtime {
 
 /// \brief Decodes legacy JSON or validates/extracts canonical typed request JSON.
@@ -65,7 +67,8 @@ private:
     friend class ManagedRuntime;
 
     /// \brief Common decoder and Python call after the applicable authority gate.
-    BackendCallResult submit_checked(const OperationRecord &record);
+    BackendCallResult submit_checked(const OperationRecord &record,
+                                     const trade::ManagedOpenCapabilitySnapshot *source);
 
     _object *mt5_ = nullptr;
     CurrentAccountProbe &account_probe_;

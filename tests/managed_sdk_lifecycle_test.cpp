@@ -57,6 +57,41 @@ void await(TradeManager &manager, std::uint64_t id) {
     });
 }
 
+/// \brief The local command outcome must not borrow a different operation's broker status.
+void command_outcomes(TradeManager &manager, const std::wstring &action) {
+    const DealPolicy entry{ExecutionMode::exchange, FillingPolicy::return_order, {}};
+    const DealPolicy exit{ExecutionMode::market, FillingPolicy::ioc, {}};
+    if (action == L"after-close") {
+        await(manager, manager.close(7, 4, 10000000, exit));
+        const auto replay = [&](std::uint64_t id, std::uint64_t operation, std::uint32_t expected) {
+            await(manager, id);
+            const auto state = manager.snapshot();
+            require(state.command_operation_id == operation && state.command_status == expected &&
+                    state.operation_id == 4 && state.status == MT5_MANAGER_CLOSED &&
+                    state.retcode == 10009 && !state.open_nanolots, "duplicate borrowed the last outcome");
+        };
+        replay(manager.open(7, "EURUSD", TradeSide::buy, 30000000, entry), 1, MT5_MANAGER_PARTIAL);
+        replay(manager.cancel(7, 2), 2, MT5_MANAGER_CANCELLED);
+        replay(manager.close(7, 3, 10000000, exit), 3, MT5_MANAGER_REJECTED);
+        return;
+    }
+    const bool removed = action == L"after-remove";
+    if (removed) {
+        await(manager, manager.open(7, "EURUSD", TradeSide::buy, 30000000, entry));
+        await(manager, manager.cancel(7, 2));
+    } else {
+        await(manager, manager.close(7, 3, 10000000, exit));
+    }
+    await(manager, manager.open(8, "EURUSD", TradeSide::buy, 10000000, removed ? entry : exit));
+    const auto state = manager.snapshot();
+    require(state.command_trade_id == 8 && state.command_operation_id == 1 &&
+            state.command_status == MT5_MANAGER_BLOCKED && state.trade_id == 7 &&
+            state.operation_id == (removed ? 2U : 3U) && state.open_nanolots == 10000000 &&
+            state.retcode == (removed ? 10009U : 10006U) &&
+            state.status == static_cast<std::uint32_t>(removed ? MT5_MANAGER_CANCELLED : MT5_MANAGER_REJECTED),
+            "blocked OPEN inherited an earlier order outcome");
+}
+
 /// \brief Callback re-entry, GAP, thread ownership and DLL lifetime.
 void events(Client &client, const TradeManagerOptions &options) {
     auto manager = client.start_trade_manager(options);
@@ -214,6 +249,9 @@ int wmain(int argc, wchar_t **argv) try {
         until([&] { return std::filesystem::exists(root / "release"); });
         await(manager, open_one(manager));
         require(manager.snapshot().status == MT5_MANAGER_FILLED, "winning manager could not send");
+    } else if (action == L"after-remove" || action == L"after-reject" || action == L"after-close") {
+        auto manager = client.start_trade_manager(options);
+        command_outcomes(manager, action);
     } else if (action == L"refused-remove") {
         auto manager = client.start_trade_manager(options);
         const DealPolicy policy{ExecutionMode::exchange, FillingPolicy::return_order, {}};

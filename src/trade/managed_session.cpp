@@ -357,6 +357,21 @@ SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord>
     return snapshot(status);
 }
 
+SessionSnapshot ManagedSession::duplicate(const OperationRecord &prior) const {
+    auto result = snapshot_;
+    if (prior.key.operation_id == result.operation_id)
+        return result;
+    // A verified chain cannot continue past a fully closed position.
+    switch (prior.operation_state) {
+    case OperationState::partially_filled: result.replay_status = Status::partial; break;
+    case OperationState::filled: result.replay_status = Status::filled; break;
+    case OperationState::cancelled: result.replay_status = Status::cancelled; break;
+    case OperationState::rejected: result.replay_status = Status::rejected; break;
+    default: result.replay_status = Status::blocked; break;
+    }
+    return result;
+}
+
 SessionSnapshot ManagedSession::close(
     std::uint64_t trade_id, std::uint64_t operation_id, std::uint64_t nanolots,
     dispatch::ManagedOpenFilling filling, dispatch::ManagedExecution execution,
@@ -369,14 +384,14 @@ SessionSnapshot ManagedSession::close(
     if (previous.status == Status::conflict || previous.status == Status::recovery_failed)
         return previous;
     if (operation_id <= previous.operation_id) {
-        const auto prior = dispatch::decode_typed_managed_open_binding(
-            chain_.at(static_cast<std::size_t>(operation_id - 1)).request_payload);
+        const auto &record = chain_.at(operation_id - 1);
+        const auto prior = dispatch::decode_typed_managed_open_binding(record.request_payload);
         if (!prior || !prior->close || prior->logical_volume != nanolots ||
             prior->filling != static_cast<std::uint32_t>(filling) ||
             prior->execution_mode != static_cast<std::uint32_t>(execution) ||
             prior->deviation_points != deviation_points)
             return snapshot(Status::conflict);
-        return previous;
+        return duplicate(record);
     }
     if (operation_id != previous.operation_id + 1 || operation_id > 128 ||
         !nanolots || nanolots > previous.open || previous.pending ||
@@ -415,9 +430,11 @@ SessionSnapshot ManagedSession::cancel(std::uint64_t trade_id, std::uint64_t ope
     if (!manager_ || !manager_->state() || chain_.empty() || !operation_id ||
         previous.trade_id != trade_id || previous.status == Status::conflict)
         return snapshot(Status::blocked);
-    if (operation_id <= previous.operation_id)
-        return chain_.at(operation_id - 1).operation_kind == OperationKind::cancel
-            ? previous : snapshot(Status::conflict);
+    if (operation_id <= previous.operation_id) {
+        const auto &record = chain_.at(operation_id - 1);
+        return record.operation_kind == OperationKind::cancel
+            ? duplicate(record) : snapshot(Status::conflict);
+    }
     const auto &parent = chain_.back();
     const auto binding = dispatch::decode_typed_managed_open_binding(parent.request_payload);
     if (previous.status != Status::partial || !previous.pending || !binding || binding->cancel ||
@@ -451,6 +468,9 @@ SessionSnapshot ManagedSession::cancel(std::uint64_t trade_id, std::uint64_t ope
 SessionSnapshot ManagedSession::open(
     std::uint64_t trade_id, const dispatch::TypedManagedOpenIntent &intent) {
     const auto previous = recover();
+    if (previous.status == Status::conflict || previous.status == Status::recovery_failed ||
+        previous.status == Status::unavailable)
+        return previous;
     const OperationKey key{account_, trade_id, 1};
     if (const auto stored = journal_.find(key)) {
         const auto bound = dispatch::decode_typed_managed_open_binding(stored->request_payload);
@@ -462,12 +482,11 @@ SessionSnapshot ManagedSession::open(
             bound->execution_mode != static_cast<std::uint32_t>(intent.execution) ||
             bound->deviation_points != intent.deviation_points)
             return snapshot(Status::conflict);
-        return previous.trade_id == trade_id ? previous : snapshot(Status::blocked);
+        return previous.trade_id == trade_id ? duplicate(*stored) : snapshot(Status::blocked);
     }
     if (previous.status != Status::idle && previous.status != Status::closed &&
         !(previous.status == Status::rejected && !previous.open))
-        return previous.status == Status::filled || previous.status == Status::partial ||
-               previous.status == Status::reconciling ? snapshot(Status::blocked) : previous;
+        return snapshot(Status::blocked);
     State initial;
     const auto window = current_window();
     if (intent.account != account_ || !key.valid() ||

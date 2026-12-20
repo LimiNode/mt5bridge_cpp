@@ -42,6 +42,7 @@ class ManagedRuntime final : public ObservationProvider, public CurrentAccountPr
 
     std::uint64_t generation_ = 0;
     _object *module_ = nullptr; ///< Borrowed only for the synchronous dispatch frame.
+    const trade::ManagedOpenCapabilitySnapshot *source_ = nullptr; ///< Same lifetime as module_.
     const OperationRecord *checked_ = nullptr;
     std::function<void()> entering_transport_; ///< Internal progress only, never application code.
 };
@@ -77,6 +78,7 @@ struct SessionSnapshot {
     std::uint64_t deal_ticket = 0;
     std::uint64_t position_identifier = 0;
     std::uint64_t position_ticket = 0;
+    std::optional<SessionStatus> replay_status; ///< Only for a duplicate older than the retained operation.
 };
 
 /// \brief Single-owner synchronous core. Only a fresh explicit command can dispatch.
@@ -127,6 +129,8 @@ private:
                             std::optional<dispatch::ManagedRemainderTarget> cancel = std::nullopt);
     /// \brief Reconstructs one chronological trade chain without issuing a permit.
     SessionSnapshot restore_trade(const std::vector<OperationRecord> &records);
+    /// \brief Returns a validated earlier outcome without rolling back the active snapshot.
+    SessionSnapshot duplicate(const OperationRecord &prior) const;
     /// \brief A rejected REMOVE is terminal only for itself, not for the underlying RETURN.
     bool reconcile_refused_removal();
     /// \brief Reconciles only the bound operation, never re-enters recovery.

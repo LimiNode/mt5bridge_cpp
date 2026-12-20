@@ -19,9 +19,10 @@ def check(ok, *info):
 
 
 def child(root, action="open", scenario="ok", revision=0, mutation="", crash=False,
-          mode=2, filling=1, deviation="-"):
+          mode=2, filling=1, deviation="-", trade_mode=4):
     env = dict(os.environ, PYTHONHOME=HOME_PATH, PYTHONPATH=str(FAKE_MODULE),
                MT5BRIDGE_FAKE_SESSION=root, MT5BRIDGE_FAKE_SCENARIO=scenario,
+               MT5BRIDGE_FAKE_TRADE_MODE=str(trade_mode),
                MT5BRIDGE_MUTATION=mutation, MT5BRIDGE_FAKE_MODE=str(mode), PYTHONDONTWRITEBYTECODE="1")
     env["PATH"] = os.pathsep.join((HOME_PATH, env["PATH"]))
     result = subprocess.run([EXE, root, action, str(revision), mutation,
@@ -278,6 +279,64 @@ def round_trip():
                 audit(root, 4)
 
 
+def delayed_probes():
+    """A slow account check must not outlive the sealed capabilities or confirmed quote."""
+    for scenario in ("slow-admission", "slow-transport", "aging-quote"):
+        with tempfile.TemporaryDirectory() as root:
+            command = "nano:30000000"
+            row = child(root, command, scenario, mode=3, filling=2)[0]
+            check(Path(root, "delayed").exists(), "did not reach the delayed probe", scenario, row)
+            before = scenario == "slow-admission"
+            expected = "blocked" if before else "reconciling"
+            check(row[0] == expected and row[-2:] == ["0", "0" if before else "1"], scenario, row)
+            for action in ("recover", command):
+                check(child(root, action, mode=3, filling=2)[-1][0] == expected)
+            audit(root, 0)
+
+
+def minimum_remainder():
+    """Do not strand less than the broker's minimum by a voluntary partial reduction."""
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "nano:30000000", "minimum")[-1][0] == "filled")
+        reduced = child(root, "close:2:20000000", "minimum")[0]
+        check(reduced[0] == "invalid" and reduced[5] == "30000000", reduced)
+        audit(root, 1)
+        check(child(root, "close:2:30000000", "minimum")[-1][0] == "closed")
+        audit(root, 2)
+
+
+def directional_permissions():
+    """A proved exit is not an opposite OPEN. REMOVE has no direction of its own."""
+    for mode, opening, wrong in ((1, "nano", "sell"), (2, "sell", "nano")):
+        with tempfile.TemporaryDirectory() as root:
+            for denied, side in ((mode, wrong), (3, opening), (0, opening)):
+                check(child(root, side + ":30000000", trade_mode=denied)[0][0] == "invalid")
+            audit(root, 0)
+            check(child(root, opening + ":30000000", trade_mode=mode)[-1][0] == "filled")
+            check(child(root, "close:2:10000000", trade_mode=0)[0][0] == "invalid")
+            check(child(root, "close:2:10000000", trade_mode=mode)[-1][5] == "20000000")
+            check(child(root, "close:3:20000000", trade_mode=3)[-1][0] == "closed")
+            check(child(root, "recover", trade_mode=3)[-1][0] == "closed")
+            audit(root, 3)
+        opts = dict(mode=3, filling=2, trade_mode=mode)
+        with tempfile.TemporaryDirectory() as root:
+            check(child(root, opening + ":30000000", **opts)[-1][0] == "filled")
+            partial = child(root, "close:2:30000000", "return-partial", **opts)[-1]
+            check(partial[0] == "partial" and partial[5] == "20000000", partial)
+            opts["trade_mode"] = 3
+            check(child(root, "cancel:3", **opts)[-1][0] == "cancelled")
+            check(child(root, "close:4:20000000", **opts)[-1][0] == "closed")
+            check(child(root, "recover", **opts)[-1][0] == "closed")
+            audit(root, 4)
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "nano:30000000", mutation="close-only")[0][0] == "blocked")
+        audit(root, 0)
+    with tempfile.TemporaryDirectory() as root:
+        child(root, "nano:30000000")
+        check(child(root, "close:2:30000000", mutation="disabled")[0][0] == "blocked")
+        audit(root, 1)
+
+
 def close_failures():
     with tempfile.TemporaryDirectory() as root:
         child(root, "nano:30000000")
@@ -524,6 +583,9 @@ if __name__ == "__main__":
         cancellation_matrix()
         sys.exit(0)
     if sys.argv[3:] == ["execution"]:
+        delayed_probes()
+        minimum_remainder()
+        directional_permissions()
         execution(1, 7)
         execution(0, 0)
         execution(3, "-")

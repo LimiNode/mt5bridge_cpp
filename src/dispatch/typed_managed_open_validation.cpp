@@ -52,7 +52,7 @@ std::string_view bounded_identity(const char (&text)[Capacity]) {
 
 /// \brief Keeps SYMBOL_FILLING flags distinct from ORDER_FILLING enum values.
 bool supported_policy(const TypedManagedOpenIntent &intent,
-                      const Mt5SymbolCapabilities &symbol) {
+                      const Mt5SymbolCapabilities &symbol, OperationKind kind) {
     constexpr auto required = MT5BRIDGE_SYMBOL_KNOWN_TRADE_MODE |
                               MT5BRIDGE_SYMBOL_KNOWN_ORDER_MODE |
                               MT5BRIDGE_SYMBOL_KNOWN_TRADE_EXEMODE |
@@ -63,17 +63,14 @@ bool supported_policy(const TypedManagedOpenIntent &intent,
         !valid_deal_policy(symbol.trade_exemode, static_cast<std::uint32_t>(intent.filling),
                            symbol.filling_mode, intent.deviation_points.has_value()))
         return false;
-    const bool side_allowed = symbol.trade_mode == 4 ||
-        (symbol.trade_mode == 1 && intent.side == ManagedOpenSide::buy) ||
-        (symbol.trade_mode == 2 && intent.side == ManagedOpenSide::sell);
-    return side_allowed;
+    return symbol_permits(symbol.trade_mode, static_cast<std::uint32_t>(intent.side), kind);
 }
 
 } // namespace
 
 ManagedOpenValidationResult validate_typed_managed_open(
     const TypedManagedOpenIntent &intent,
-    const SuppliedManagedOpenMetadata &supplied) {
+    const SuppliedManagedOpenMetadata &supplied, OperationKind kind) {
     using Status = ManagedOpenValidationStatus;
     const auto reject = [](Status status) {
         return ManagedOpenValidationResult{status, std::nullopt};
@@ -103,7 +100,7 @@ ManagedOpenValidationResult validate_typed_managed_open(
         !valid_identity(name, sizeof(symbol.symbol)) || name != intent.symbol)
         return reject(Status::invalid_symbol);
     const bool priced = intent.execution != ManagedExecution::market;
-    if (!supported_policy(intent, symbol) || supplied.quote.has_value() != priced ||
+    if (!supported_policy(intent, symbol, kind) || supplied.quote.has_value() != priced ||
         (priced && (intent.quantity_domain != ManagedQuantityDomain::nanolots ||
                     !supplied.quote->valid())))
         return reject(Status::unsupported_policy);

@@ -12,6 +12,8 @@ _root = Path(os.environ["MT5BRIDGE_FAKE_SESSION"])
 _file = _root / "broker.json"
 _scenario = os.environ.get("MT5BRIDGE_FAKE_SCENARIO", "ok")
 _mode = int(os.environ.get("MT5BRIDGE_FAKE_MODE", 2))
+_ticks = 0
+_probes = 0
 FAKE_SESSION_ONLY = True
 _book = (json.loads(_file.read_text(encoding="utf-8")) if _file.exists() else
          dict(requests=[], positions=[], orders=[], history=[], deals=[]))
@@ -43,6 +45,14 @@ def configure(name):
 
 
 def account_info():
+    global _probes
+    delayed = {"slow-admission": (2, 1.2), "slow-transport": (5, 2.2), "aging-quote": (5, 0.75)}
+    if _scenario in delayed and _ticks == 2:
+        _probes += 1
+        probe, delay = delayed[_scenario]
+        if _probes == probe:
+            (_root / "delayed").touch()
+            time.sleep(delay)
     return dict(server="Manager-Demo", login=111 if _scenario == "account" else 424242,
                 currency="USD", balance=1000.0, equity=1000.0,
                 margin_mode=0 if _scenario == "netting" else 2,
@@ -60,17 +70,21 @@ def symbol_info(symbol):
         return dict(name=symbol, trade_mode=4, trade_exemode=2, order_mode=127,
                     filling_mode=3, volume_min=0.25, volume_max=100.0,
                     volume_step=0.25, volume_limit=0.0)
-    return dict(name=symbol if _scenario != "wrong-symbol" else "OTHER", trade_mode=4,
+    trade_mode = {"disabled": 0, "close-only": 3}.get(
+        _scenario, int(os.environ.get("MT5BRIDGE_FAKE_TRADE_MODE", 4)))
+    return dict(name=symbol if _scenario != "wrong-symbol" else "OTHER", trade_mode=trade_mode,
                 trade_exemode=2 if _scenario == "market" else _mode, order_mode=127,
                 filling_mode=1 if _scenario == "filling" else (0 if _mode in (0, 1) else 3),
-                volume_min=0.01, volume_max=100.0,
+                volume_min=0.02 if _scenario == "minimum" else 0.01, volume_max=100.0,
                 volume_step=0.001 if _scenario == "step" else 0.01, volume_limit=0.0)
 
 
 def symbol_info_tick(symbol):
+    global _ticks
+    _ticks += 1
     if symbol != "EURUSD" or _scenario == "missing-tick":
         return None
-    offset = {"future": 60_000, "stale": -60_000}.get(_scenario, 0)
+    offset = {"future": 60_000, "stale": -60_000, "aging-quote": -1400}.get(_scenario, 0)
     bid = 1.21 if _scenario == "crossed" else 1.19
     ask = {"price": 1.201, "nan": float("nan")}.get(_scenario, 1.2)
     return dict(bid=bid, ask=ask, time_msc=time.time_ns() // 1_000_000 + offset)

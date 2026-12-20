@@ -107,6 +107,16 @@ MT5BRIDGE_COLLECTOR_TEST_API bool managed_open_capabilities_current(
 /// \brief Immutable process-local facts constructible only by runtime collection.
 class ManagedOpenCapabilitySnapshot {
 public:
+    /// \brief Maximum collection duration and retained local age, not broker atomicity.
+    static constexpr auto lifetime = std::chrono::milliseconds{1000};
+
+    /// \brief Lock-free deadline check, including the age of the last confirming tick.
+    bool within_deadlines() const {
+        const auto age = std::chrono::steady_clock::now() - captured_;
+        return age >= std::chrono::steady_clock::duration::zero() &&
+               age <= lifetime && data_.quote_current();
+    }
+
     /// \brief Returns immutable collected values; copying them does not copy authority.
     const ManagedOpenCapabilityData &data() const { return data_; }
     /// \brief Returns the account fencing epoch retained during collection.

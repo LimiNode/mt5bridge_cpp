@@ -115,10 +115,8 @@ bool valid_fields(const TypedManagedOpenBinding &binding) {
         (binding.order_modes & ~0x7fU) != 0 || (binding.order_modes & 1U) == 0 ||
         !volume.valid() || (volume.scale != 0 && volume.step_units % 10 == 0))
         return false;
-    const bool side_allowed = binding.symbol_trade_mode == 4 ||
-        (binding.symbol_trade_mode == 1 && binding.side == 0) ||
-        (binding.symbol_trade_mode == 2 && binding.side == 1);
-    if (!side_allowed || binding.minimum_units == 0 ||
+    if (!symbol_permits(binding.symbol_trade_mode, binding.side, binding.operation_kind()) ||
+        binding.minimum_units == 0 ||
         binding.minimum_units > binding.maximum_units ||
         binding.minimum_units % volume.step_units != 0 ||
         binding.maximum_units % volume.step_units != 0 ||

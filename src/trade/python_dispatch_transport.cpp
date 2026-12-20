@@ -7,6 +7,7 @@
 #include <Python.h>
 
 #include "python_dispatch_transport.hpp"
+#include "managed_open_capability_collector.hpp"
 #include "python_ref.hpp"
 #include "typed_managed_open_binding.hpp"
 #include "managed_opening_quantity_contract.hpp"
@@ -584,10 +585,11 @@ BackendCallResult Mt5PythonDispatchTransport::submit_once(const OperationRecord 
         dispatch::is_typed_managed_open_payload(record.request_payload) ||
         record.request_payload.size() > static_cast<std::size_t>(PY_SSIZE_T_MAX))
         return transport_failure();
-    return submit_checked(record);
+    return submit_checked(record, nullptr);
 }
 
-BackendCallResult Mt5PythonDispatchTransport::submit_checked(const OperationRecord &record) {
+BackendCallResult Mt5PythonDispatchTransport::submit_checked(
+    const OperationRecord &record, const trade::ManagedOpenCapabilitySnapshot *source) {
     try {
         PyRef request(decode_dispatch_request(record));
         if (!request)
@@ -604,6 +606,9 @@ BackendCallResult Mt5PythonDispatchTransport::submit_checked(const OperationReco
         const auto current = account_probe_.current_account();
         if (!current || *current != record.key.account)
             return account_mismatch();
+        // The probe itself can block. Expiry here is past the durable barrier.
+        if (typed && (!source || !source->within_deadlines()))
+            return transport_failure();
 
         PyRef result(PyObject_CallFunctionObjArgs(order_send.get(), request.get(), nullptr));
         if (!result || result.get() == Py_None)

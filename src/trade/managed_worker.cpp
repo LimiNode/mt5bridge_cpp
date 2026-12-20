@@ -265,12 +265,12 @@ void ManagedWorker::run() try {
         }
         if (command) {
             state = run_command(session, *command);
-            command->status = state.status;
+            command->status = state.replay_status.value_or(state.status);
             if (state.status == Status::blocked || state.status == Status::invalid_intent ||
                 state.status == Status::conflict) {
                 // Refusing a different intent must not stop observation of the durable one.
                 state = session.recover();
-            } else if (needs_observation(state)) {
+            } else if (!state.replay_status && needs_observation(state)) {
                 publish(state, false, &*command);
                 state = session.observe();
                 command->status = state.status;

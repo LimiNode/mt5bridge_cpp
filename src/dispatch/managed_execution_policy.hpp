@@ -3,6 +3,8 @@
 /// \file managed_execution_policy.hpp
 /// \brief Shared DEAL policy for desired values, canonical bytes and replay.
 
+#include <mt5bridge/dispatch/journal_types.hpp>
+
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -26,6 +28,17 @@ struct ManagedQuote {
         return time_msc && std::isfinite(bid) && std::isfinite(ask) && bid > 0 && ask >= bid;
     }
 };
+
+/// \brief LONGONLY/SHORTONLY constrain new exposure, not the offsetting side of an exit.
+/// \note The caller must independently prove the exact CLOSE or REMOVE target.
+inline bool symbol_permits(std::uint32_t mode, std::uint32_t side, OperationKind kind) {
+    if (mode == 0 || mode > 4 || side > 1)
+        return false;
+    if (kind == OperationKind::close || kind == OperationKind::cancel)
+        return true;
+    return kind == OperationKind::open &&
+           (mode == 4 || (mode == 1 && side == 0) || (mode == 2 && side == 1));
+}
 
 /// \brief Checks policies shared between the validator and the historical decoder.
 /// \note Do not infer ORDER_FILLING_RETURN from SYMBOL_FILLING_BOC (bit 2).

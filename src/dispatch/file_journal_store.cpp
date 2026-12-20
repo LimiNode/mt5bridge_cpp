@@ -39,7 +39,8 @@ constexpr std::uint32_t kSettlementModeFormatVersion = 5;
 constexpr std::uint32_t kResultSourceAnchorFormatVersion = 6;
 /// \brief Adds an explicit request encoding; older payloads remain opaque.
 constexpr std::uint32_t kRequestEncodingFormatVersion = 7;
-constexpr std::uint32_t kFormatVersion = kRequestEncodingFormatVersion;
+/// \brief Typed records preserve terminal partial execution separately from volume.
+constexpr std::uint32_t kFormatVersion = 8;
 constexpr std::array<char, 8> kEpochMagic{{'M', 'T', '5', 'E', 'P', 'C', '0', '1'}};
 constexpr std::uint32_t kEpochFormatVersion = 1;
 constexpr std::uint32_t kMaxReconciliationPredicates = 1U << 20;
@@ -125,6 +126,9 @@ bool typed_state_cas_compatible(const OperationRecord &previous,
                                 const OperationRecord &next) {
     if (previous.request_encoding != RequestPayloadEncoding::typed_managed_open)
         return true;
+    if (previous.remainder_final ||
+        (previous.settled_volume && next.settled_volume < previous.settled_volume))
+        return false;
     if (previous.journal_state != next.journal_state &&
         !OperationJournal::can_transition_journal(previous.journal_state, next.journal_state))
         return false;
@@ -159,11 +163,7 @@ bool typed_state_cas_compatible(const OperationRecord &previous,
         !descriptor_bindings_complete(*next.reconciliation_descriptor,
                                       next.reconciliation_bindings))
         return false;
-    // Normal partial -> reconciling clears the transient volume; a same-state
-    // incremental settlement must never reduce the previously proved amount.
-    return previous.operation_state != OperationState::partially_filled ||
-           next.operation_state != previous.operation_state ||
-           next.settled_volume >= previous.settled_volume;
+    return true;
 }
 
 /// \brief Preserves typed evidence contract with the existing pre-barrier baseline rebase.
@@ -379,6 +379,8 @@ std::optional<std::vector<std::uint8_t>> serialize_body(const OperationRecord &r
         return std::nullopt;
     if (!append_reconciliation_bindings(body, record.reconciliation_bindings))
         return std::nullopt;
+    if (record.request_encoding != RequestPayloadEncoding::opaque)
+        append_u32(body, record.remainder_final ? 1U : 0U);
     return body;
 }
 
@@ -391,7 +393,8 @@ std::optional<std::vector<std::uint8_t>> serialize_record(const OperationRecord 
     result.reserve(kMagic.size() + sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t) +
                    body->size());
     result.insert(result.end(), kMagic.begin(), kMagic.end());
-    append_u32(result, kFormatVersion);
+    append_u32(result, record.request_encoding == RequestPayloadEncoding::opaque
+                          ? kRequestEncodingFormatVersion : kFormatVersion);
     append_u64(result, static_cast<std::uint64_t>(body->size()));
     append_u64(result, checksum(*body));
     result.insert(result.end(), body->begin(), body->end());
@@ -409,7 +412,8 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     std::uint64_t expected_checksum = 0;
     if (!read_u32(bytes, offset, version) || !read_u64(bytes, offset, body_size) ||
         !read_u64(bytes, offset, expected_checksum) ||
-        (version != kFormatVersion && version != kResultSourceAnchorFormatVersion &&
+        (version != kFormatVersion && version != kRequestEncodingFormatVersion &&
+         version != kResultSourceAnchorFormatVersion &&
          version != kSettlementModeFormatVersion &&
          version != kOperationKindFormatVersion &&
          version != kManagedVolumeFormatVersion &&
@@ -470,6 +474,12 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
                 return std::nullopt;
             record.reconciliation_bindings.push_back(binding);
         }
+    }
+    if (version == kFormatVersion) {
+        std::uint32_t final = 0;
+        if (!read_u32(body, body_offset, final) || final > 1 || request_encoding == 0)
+            return std::nullopt;
+        record.remainder_final = final == 1;
     }
     if (body_offset != body.size())
         return std::nullopt;

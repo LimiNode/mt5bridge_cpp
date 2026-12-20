@@ -493,14 +493,17 @@ public:
 private:
     JournalMutationResult transition_operation(
         const OperationKey &key, OperationState next_state,
-        std::optional<std::uint64_t> settled_volume) {
+        std::optional<std::uint64_t> settled_volume, bool remainder_final = false) {
         const auto it = records_.find(key);
         if (it == records_.end())
             return {JournalMutationStatus::not_found, std::nullopt};
+        if (it->second.remainder_final)
+            return {JournalMutationStatus::invalid_transition, std::nullopt};
         const bool late_partial_settlement =
             it->second.operation_state == OperationState::partially_filled &&
             next_state == OperationState::partially_filled && settled_volume &&
-            *settled_volume > it->second.settled_volume;
+            (*settled_volume > it->second.settled_volume ||
+             (remainder_final && *settled_volume == it->second.settled_volume));
         if (!can_transition_operation(it->second.operation_state, next_state) &&
             !late_partial_settlement)
             return {JournalMutationStatus::invalid_transition, std::nullopt};
@@ -534,6 +537,7 @@ private:
 
         OperationRecord candidate = it->second;
         candidate.operation_state = next_state;
+        candidate.remainder_final = remainder_final;
         if (settled_volume)
             candidate.settled_volume = *settled_volume;
         else if (!fill_state)

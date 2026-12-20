@@ -2,7 +2,7 @@
 /// \brief Implements Python-free quantity/policy checks on unauthenticated inputs.
 
 #include "typed_managed_open_validation.hpp"
-#include "managed_opening_quantity_contract.hpp"
+#include "managed_quantity.hpp"
 
 #include <mt5bridge/dispatch/managed_broker_volume_mapping.hpp>
 
@@ -120,18 +120,22 @@ ManagedOpenValidationResult validate_typed_managed_open(
     };
     const auto minimum = convert(symbol.volume_min);
     const auto maximum = convert(symbol.volume_max);
-    const auto broker = map_managed_logical_units_to_broker_volume(
-        intent.logical_volume, normalization);
+    const auto broker = managed_broker_volume(
+        intent.quantity_domain, intent.logical_volume, normalization);
     if (!minimum || !maximum || !broker ||
         minimum->broker_units() > maximum->broker_units() ||
         broker->units < minimum->broker_units() || broker->units > maximum->broker_units())
         return reject(Status::invalid_quantity);
-    // B2's step-count logical map is temporary and never enters the owner state.
-    const auto round_trip = convert(static_cast<double>(intent.logical_volume));
-    if (!round_trip || round_trip->broker_units() != broker->units ||
-        !matches_managed_opening_quantity(
-            static_cast<double>(intent.logical_volume), *round_trip))
+    if (intent.quantity_domain == ManagedQuantityDomain::whole_lots) {
+        // A v1 lot count can be valid even when scaling it to nanolots would overflow.
+        const auto raw = static_cast<double>(intent.logical_volume);
+        const auto round_trip = convert(raw);
+        if (!round_trip || round_trip->broker_units() != broker->units ||
+            !matches_managed_opening_quantity(raw, *round_trip))
+            return reject(Status::invalid_quantity);
+    } else if (!exact_broker_round_trip(*broker)) {
         return reject(Status::invalid_quantity);
+    }
 
     if (!std::isfinite(symbol.volume_limit) || std::signbit(symbol.volume_limit))
         return reject(Status::invalid_quantity);

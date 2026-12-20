@@ -2,6 +2,7 @@
 /// \brief Implements the private managed-trade owner-loop bridge.
 
 #include "managed_trade_owner.hpp"
+#include "managed_quantity.hpp"
 #include "typed_managed_open_binding.hpp"
 
 #include <mt5bridge/reconciliation/graph.hpp>
@@ -52,6 +53,45 @@ bool is_result_pending(const OperationRecord &record) {
 /// \brief Rejects the factory-owned typed path at the legacy owner boundary.
 bool is_typed_managed_open_record(const OperationRecord &record) {
     return record.request_encoding == RequestPayloadEncoding::typed_managed_open;
+}
+
+/// \brief A partial IOC is terminal only after history accounts for the entire order.
+/// \note Do not infer completion from an absent active order or a result retcode alone.
+bool final_partial(const OperationRecord &record, const OperationReconciliationCycle &cycle,
+                   std::uint64_t executed) {
+    if (record.request_encoding == RequestPayloadEncoding::opaque ||
+        !cycle.observation || !cycle.observation->refresh.sample)
+        return false;
+    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    if (!binding || binding->quantity_domain != ManagedQuantityDomain::nanolots ||
+        binding->filling != 1 || executed == 0 || executed >= binding->logical_volume ||
+        record.reconciliation_bindings.size() != 2)
+        return false;
+    const auto &batch = cycle.observation->refresh.sample->batch();
+    if (!observes(batch.observed_domains, ObservationDomain::active_orders) ||
+        !observes(batch.observed_domains, ObservationDomain::history_orders))
+        return false;
+    const auto order_ticket = record.reconciliation_bindings.front().broker_ticket;
+    for (const auto &active : batch.active_orders)
+        if (active.ticket == order_ticket)
+            return false;
+    for (const auto &order : batch.history_orders) {
+        if (order.ticket != order_ticket)
+            continue;
+        constexpr auto fields = MT5BRIDGE_ORDER_KNOWN_TICKET | MT5BRIDGE_ORDER_KNOWN_STATE |
+            MT5BRIDGE_ORDER_KNOWN_VOLUME_INITIAL | MT5BRIDGE_ORDER_KNOWN_VOLUME_CURRENT |
+            MT5BRIDGE_ORDER_KNOWN_TYPE | MT5BRIDGE_ORDER_KNOWN_SYMBOL |
+            MT5BRIDGE_ORDER_KNOWN_TYPE_FILLING;
+        if ((order.known_fields & fields) != fields || order.state != 2 ||
+            order.type_filling != binding->filling || order.type != binding->side ||
+            order.symbol != binding->symbol)
+            return false;
+        const auto initial = exact_observed_quantity(order.volume_initial, binding->broker_volume);
+        const auto unfilled = exact_observed_quantity(order.volume_current, binding->broker_volume);
+        return initial && initial->managed_logical_units() == binding->logical_volume &&
+               unfilled && unfilled->managed_logical_units() == binding->logical_volume - executed;
+    }
+    return false;
 }
 
 } // namespace
@@ -793,8 +833,11 @@ OwnerStepResult ManagedTradeOwner::settle_reconciliation(
                     managed_trade::MutationStatus::applied ||
                 candidate.reconcile() != managed_trade::MutationStatus::applied)
                 break;
+            const auto final = final_partial(*cycle.record, cycle, *executed);
+            if (final)
+                candidate.pending_remainder_volume = 0;
             const auto transitioned =
-                fenced_settlement_transition(*key, target_state, *executed);
+                fenced_settlement_transition(*key, target_state, *executed, final);
             if (!transitioned || !transitioned->accepted())
                 break;
             state_ = std::move(candidate);
@@ -865,7 +908,7 @@ OwnerStepResult ManagedTradeOwner::settle_pending_remainder(
             cycle.record->settled_volume != state_.slice.result_volume)
             break;
         {
-            const auto cumulative = history_deal_cumulative_volume(
+            const auto cumulative = history_deal_volume(
                 cycle, worker, *cycle.record, DealDirection::entry);
             if (!cumulative || *cumulative == 0 ||
                 *cumulative < cycle.record->settled_volume ||
@@ -873,18 +916,21 @@ OwnerStepResult ManagedTradeOwner::settle_pending_remainder(
                 break;
 
             const auto delta = *cumulative - cycle.record->settled_volume;
-            if (delta == 0 || delta > state_.pending_remainder_volume)
+            const auto final = final_partial(*cycle.record, cycle, *cumulative);
+            if ((!delta && !final) || delta > state_.pending_remainder_volume)
                 break;
             auto candidate = state_;
-            if (candidate.observe_pending_remainder(delta) !=
+            if (delta && candidate.observe_pending_remainder(delta) !=
                 managed_trade::MutationStatus::applied)
                 break;
+            if (final)
+                candidate.pending_remainder_volume = 0;
             const auto target_state = candidate.slice.state ==
                                               managed_trade::OperationState::filled
                                           ? OperationState::filled
                                           : OperationState::partially_filled;
             const auto transitioned =
-                fenced_settlement_transition(*key, target_state, *cumulative);
+                fenced_settlement_transition(*key, target_state, *cumulative, final);
             if (!transitioned || !transitioned->accepted())
                 break;
             state_ = std::move(candidate);
@@ -996,7 +1042,7 @@ OwnerStepResult ManagedTradeOwner::settle_close_reconciliation(
             } else {
                 if (cycle.record->operation_state != OperationState::partially_filled)
                     break;
-                const auto cumulative = history_deal_cumulative_volume(
+                const auto cumulative = history_deal_volume(
                     cycle, worker, *cycle.record, DealDirection::exit);
                 if (!cumulative || *cumulative < cycle.record->settled_volume ||
                     *cumulative > state_.slice.requested_volume)
@@ -1205,7 +1251,7 @@ bool ManagedTradeOwner::lease_held() const {
 std::optional<JournalMutationResult>
 ManagedTradeOwner::fenced_settlement_transition(
     const OperationKey &key, OperationState target_state,
-    std::uint64_t settled_volume) const {
+    std::uint64_t settled_volume, bool remainder_final) const {
     if (!lease_held())
         return std::nullopt;
 
@@ -1213,7 +1259,7 @@ ManagedTradeOwner::fenced_settlement_transition(
     const bool fenced = lease_.with_fencing_capability(
         account_, session_fencing_token_, [&] {
             transitioned = journal_.transition_operation(key, target_state,
-                                                         settled_volume);
+                                                         settled_volume, remainder_final);
         });
     if (!fenced || !transitioned)
         return std::nullopt;
@@ -1348,93 +1394,65 @@ std::optional<managed_trade::Volume> ManagedTradeOwner::history_deal_volume(
     const OperationReconciliationCycle &cycle,
     const OperationReconciliationWorker &worker,
     const OperationRecord &record, DealDirection direction) const {
-    const auto context =
-        history_deal_attribution_context(cycle, worker, record, direction);
-    if (!context)
-        return std::nullopt;
-
+    const auto context = history_deal_attribution_context(cycle, worker, record, direction);
     const auto &baseline = worker.effective_baseline();
-    if (!baseline)
+    if (!context || !baseline)
         return std::nullopt;
-    constexpr std::uint64_t kRequiredDealFields =
+    constexpr std::uint64_t required =
         MT5BRIDGE_DEAL_KNOWN_TICKET | MT5BRIDGE_DEAL_KNOWN_ORDER_TICKET |
         MT5BRIDGE_DEAL_KNOWN_POSITION_ID | MT5BRIDGE_DEAL_KNOWN_ENTRY |
         MT5BRIDGE_DEAL_KNOWN_VOLUME | MT5BRIDGE_DEAL_KNOWN_TIME;
-
-    long double total = 0.0L;
-    bool attributed_entry = false;
+    const auto binding = record.request_encoding == RequestPayloadEncoding::opaque
+        ? std::optional<TypedManagedOpenBinding>{}
+        : decode_typed_managed_open_binding(record.request_payload);
+    if (!binding && record.request_encoding != RequestPayloadEncoding::opaque)
+        return std::nullopt;
+    std::uint64_t total = 0;
+    long double legacy_lots = 0;
+    // The graph is ticket-keyed. Each complete new history sample must repeat
+    // all contributing tickets; stale rows retained by the graph are not proof.
     for (const auto &deal : worker.graph().history_deals()) {
         if (deal.order_ticket != context->order_ticket ||
-            deal.position_id != context->position_id ||
-            worker.graph().history_deal_evidence_revision(deal.ticket) <=
-                baseline->history_deals_revision() ||
             deal.time_msc < context->requested_window.from_msc ||
             deal.time_msc > context->requested_window.to_msc)
             continue;
-        if ((deal.known_fields & kRequiredDealFields) != kRequiredDealFields)
+        const auto fresh = worker.graph().history_deal_evidence_revision(deal.ticket) >
+                           baseline->history_deals_revision();
+        if (binding && (!fresh || deal.position_id != context->position_id ||
+                        !(deal.known_fields & MT5BRIDGE_DEAL_KNOWN_TYPE) ||
+                        !(deal.known_fields & MT5BRIDGE_DEAL_KNOWN_SYMBOL) ||
+                        deal.type != binding->side || deal.symbol != binding->symbol))
+            return std::nullopt;
+        if (deal.position_id != context->position_id || (!fresh && record.settled_volume == 0))
+            continue;
+        if ((deal.known_fields & required) != required)
             return std::nullopt;
         const auto role = classify_history_deal(deal.entry);
         if (role == ManagedHistoryDealRole::inout)
             return std::nullopt;
-        if (!matches_history_deal_direction(
-                role, direction == DealDirection::entry))
+        if (!matches_history_deal_direction(role, direction == DealDirection::entry)) {
+            if (binding)
+                return std::nullopt;
             continue;
-        if (!std::isfinite(deal.volume) || deal.volume <= 0.0)
-            return std::nullopt;
-        total += static_cast<long double>(deal.volume);
-        if (!std::isfinite(total))
-            return std::nullopt;
-        attributed_entry = true;
+        }
+        if (binding && binding->quantity_domain == ManagedQuantityDomain::nanolots) {
+            const auto quantity = exact_observed_quantity(deal.volume, binding->broker_volume);
+            if (!quantity || quantity->managed_logical_units() > binding->logical_volume - total)
+                return std::nullopt;
+            total += quantity->managed_logical_units();
+        } else {
+            if (!std::isfinite(deal.volume) || deal.volume <= 0.0)
+                return std::nullopt;
+            legacy_lots += static_cast<long double>(deal.volume);
+        }
     }
-    if (!attributed_entry || total <= 0.0L ||
-        std::floor(total) != total ||
-        total > static_cast<long double>((std::numeric_limits<managed_trade::Volume>::max)()))
+    if (total)
+        return total;
+    // Preserve the original aggregate whole-lot contract for legacy requests.
+    if (!(legacy_lots > 0) || std::floor(legacy_lots) != legacy_lots ||
+        legacy_lots >= std::ldexp(1.0L, 64))
         return std::nullopt;
-    return static_cast<managed_trade::Volume>(total);
-}
-
-std::optional<managed_trade::Volume>
-ManagedTradeOwner::history_deal_cumulative_volume(
-    const OperationReconciliationCycle &cycle,
-    const OperationReconciliationWorker &worker,
-    const OperationRecord &record, DealDirection direction) const {
-    const auto context =
-        history_deal_attribution_context(cycle, worker, record, direction);
-    if (!context)
-        return std::nullopt;
-
-    constexpr std::uint64_t kRequiredDealFields =
-        MT5BRIDGE_DEAL_KNOWN_TICKET | MT5BRIDGE_DEAL_KNOWN_ORDER_TICKET |
-        MT5BRIDGE_DEAL_KNOWN_POSITION_ID | MT5BRIDGE_DEAL_KNOWN_ENTRY |
-        MT5BRIDGE_DEAL_KNOWN_VOLUME | MT5BRIDGE_DEAL_KNOWN_TIME;
-
-    long double total = 0.0L;
-    bool attributed_entry = false;
-    for (const auto &deal : worker.graph().history_deals()) {
-        if (deal.order_ticket != context->order_ticket ||
-            deal.position_id != context->position_id ||
-            deal.time_msc < context->requested_window.from_msc ||
-            deal.time_msc > context->requested_window.to_msc)
-            continue;
-        if ((deal.known_fields & kRequiredDealFields) != kRequiredDealFields)
-            return std::nullopt;
-        const auto role = classify_history_deal(deal.entry);
-        if (role == ManagedHistoryDealRole::inout)
-            return std::nullopt;
-        if (!matches_history_deal_direction(
-                role, direction == DealDirection::entry))
-            continue;
-        if (!std::isfinite(deal.volume) || deal.volume <= 0.0)
-            return std::nullopt;
-        total += static_cast<long double>(deal.volume);
-        if (!std::isfinite(total))
-            return std::nullopt;
-        attributed_entry = true;
-    }
-    if (!attributed_entry || total <= 0.0L || std::floor(total) != total ||
-        total > static_cast<long double>((std::numeric_limits<managed_trade::Volume>::max)()))
-        return std::nullopt;
-    return static_cast<managed_trade::Volume>(total);
+    return static_cast<managed_trade::Volume>(legacy_lots);
 }
 
 } // namespace mt5bridge::dispatch

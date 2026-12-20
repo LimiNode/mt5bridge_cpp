@@ -19,6 +19,7 @@ Binding bind_source(const OperationKey &key, const dispatch::ManagedOpenCandidat
     result.symbol = candidate.intent.symbol;
     result.side = static_cast<std::uint32_t>(candidate.intent.side);
     result.logical_volume = candidate.intent.logical_volume;
+    result.quantity_domain = candidate.intent.quantity_domain;
     result.broker_volume = candidate.broker_volume;
     result.execution_mode = data.symbol.trade_exemode;
     result.filling = static_cast<std::uint32_t>(candidate.intent.filling);
@@ -54,7 +55,7 @@ dispatch::ManagedOpenValidationResult validate_source(
 /// \brief Compares policy/domain facts, not historical runtime epochs or clocks.
 bool same_policy(const Binding &left, const Binding &right) {
     return left.key == right.key && left.symbol == right.symbol && left.side == right.side &&
-           left.logical_volume == right.logical_volume &&
+           left.logical_volume == right.logical_volume && left.quantity_domain == right.quantity_domain &&
            left.broker_volume == right.broker_volume &&
            left.execution_mode == right.execution_mode && left.filling == right.filling &&
            left.account_margin_mode == right.account_margin_mode &&
@@ -162,7 +163,7 @@ TypedManagedOpenRequestStatus revalidate_typed_managed_open_record(
         dispatch::TypedManagedOpenIntent intent{
             binding->key.account, binding->symbol,
             static_cast<dispatch::ManagedOpenSide>(binding->side), binding->logical_volume,
-            static_cast<dispatch::ManagedOpenFilling>(binding->filling)};
+            static_cast<dispatch::ManagedOpenFilling>(binding->filling), binding->quantity_domain};
         const auto validated = validate_source(intent, snapshot);
         if (!validated.candidate ||
             !same_policy(*binding, bind_source(record.key, *validated.candidate, snapshot, lease))) {

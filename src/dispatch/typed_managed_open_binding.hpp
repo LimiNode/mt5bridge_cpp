@@ -3,6 +3,7 @@
 /// \file typed_managed_open_binding.hpp
 /// \brief Defines historical typed OPEN bindings, never restored source authority.
 
+#include "managed_opening_quantity_contract.hpp"
 #include <mt5bridge/dispatch/journal_types.hpp>
 #include <mt5bridge/dispatch/broker_reversal_reconciliation.hpp>
 
@@ -18,7 +19,8 @@ struct TypedManagedOpenBinding {
     OperationKey key; ///< Account and operation scope.
     std::string symbol; ///< Exact validated UTF-8 symbol.
     std::uint32_t side = 0; ///< ORDER_TYPE_BUY/SELL only.
-    std::uint64_t logical_volume = 0; ///< Whole lots, not broker step count.
+    std::uint64_t logical_volume = 0; ///< Always interpreted with the immutable domain.
+    ManagedQuantityDomain quantity_domain = ManagedQuantityDomain::whole_lots;
     BrokerVolume broker_volume; ///< Canonical numerator, scale and step.
     std::uint32_t execution_mode = 2; ///< Market only in binding v1.
     std::uint32_t filling = 0; ///< Explicit ORDER_FILLING_FOK/IOC.

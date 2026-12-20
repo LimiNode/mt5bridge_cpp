@@ -369,6 +369,7 @@ struct OperationRecord {
     std::vector<ReconciliationBinding>
         reconciliation_bindings; ///< Durable broker identities derived from result evidence.
     std::uint64_t settled_volume = 0; ///< Authoritative managed volume proved by settlement.
+    bool remainder_final = false; ///< Terminal partial: unfilled quantity cannot execute.
 
     /// \brief Tests whether the record can be persisted or recovered safely.
     /// \return True when identity, payload, state pair, revision, and fencing agree.
@@ -383,6 +384,12 @@ struct OperationRecord {
             !valid_operation_state(operation_state) || !valid_journal_state(journal_state))
             return false;
         if (!valid_state_pair(journal_state, operation_state))
+            return false;
+        if (remainder_final &&
+            (request_encoding == RequestPayloadEncoding::opaque ||
+             operation_state != OperationState::partially_filled || !settled_volume ||
+             journal_state != JournalState::reconciling || result_payload.empty() ||
+             reconciliation_bindings.empty()))
             return false;
         if (reconciliation_descriptor &&
             (!reconciliation_descriptor->valid() ||

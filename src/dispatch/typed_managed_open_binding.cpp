@@ -6,7 +6,7 @@
 #endif
 #include "typed_managed_open_binding.hpp"
 #include "file_store_support.hpp"
-#include "managed_opening_quantity_contract.hpp"
+#include "managed_quantity.hpp"
 
 #include <mt5bridge/dispatch/managed_broker_volume_mapping.hpp>
 #include <mt5bridge/trade/account.h>
@@ -31,10 +31,10 @@ constexpr std::size_t kReservedPrefixBytes = 6;
 constexpr std::size_t kMaxBindingBytes = 8192;
 /// \brief Bounds the historical namespace string; replay never opens it.
 constexpr std::size_t kMaxSourceDirectoryBytes = 2048;
-/// \brief Identifies the first whole-lot Market execution binding contract.
-constexpr std::uint32_t kBindingVersion = 1;
-/// \brief Retains the legacy one-logical-unit-per-lot quantity interpretation.
-constexpr std::uint32_t kWholeLotDomainVersion = 1;
+/// \brief Only the matching version/domain pair is decodable.
+constexpr std::uint32_t kWholeLotVersion = 1;
+/// \brief Exact nanolot requests preserve broker scale and step separately.
+constexpr std::uint32_t kNanolotVersion = 2;
 
 /// \brief Checks exact bounded UTF-8 without NUL, controls, overlong forms or surrogates.
 bool valid_text(std::string_view text, std::size_t max_bytes) {
@@ -102,10 +102,12 @@ bool valid_fields(const TypedManagedOpenBinding &binding) {
          (binding.directional_limit_units % volume.step_units != 0 ||
           volume.units > binding.directional_limit_units)))
         return false;
-    const auto mapped = map_managed_logical_units_to_broker_volume(
-        binding.logical_volume, {volume.scale, volume.step_units});
+    const auto mapped = managed_broker_volume(
+        binding.quantity_domain, binding.logical_volume, {volume.scale, volume.step_units});
     if (!mapped || !(*mapped == volume))
         return false;
+    if (binding.quantity_domain == ManagedQuantityDomain::nanolots)
+        return exact_broker_round_trip(volume);
     const auto quantity = ManagedOpeningQuantity::from_canonical_fields(
         volume.scale, volume.step_units, volume.units, volume.units / volume.step_units,
         binding.logical_volume);
@@ -169,9 +171,10 @@ std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
     if (!canonical || binding.request_json != *canonical)
         return std::nullopt;
     std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end());
-    append_u32(bytes, kBindingVersion);
+    append_u32(bytes, binding.quantity_domain == ManagedQuantityDomain::whole_lots
+                          ? kWholeLotVersion : kNanolotVersion);
     append_u32(bytes, 0); // Reserved flags.
-    append_u32(bytes, kWholeLotDomainVersion);
+    append_u32(bytes, static_cast<std::uint32_t>(binding.quantity_domain));
     append_u32(bytes, 0); // Price is not applicable to this Market contract.
     append_u32(bytes, 0); // Deviation is not applicable to this Market contract.
     if (!append_string(bytes, binding.key.account.server,
@@ -219,10 +222,11 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
     std::uint32_t price_policy = 0;
     std::uint32_t deviation_policy = 0;
     TypedManagedOpenBinding binding;
-    if (!read_u32(payload, offset, version) || version != kBindingVersion ||
+    if (!read_u32(payload, offset, version) ||
+        (version != kWholeLotVersion && version != kNanolotVersion) ||
         !read_u32(payload, offset, flags) || flags != 0 ||
         !read_u32(payload, offset, quantity_domain) ||
-        quantity_domain != kWholeLotDomainVersion ||
+        quantity_domain != version ||
         !read_u32(payload, offset, price_policy) || price_policy != 0 ||
         !read_u32(payload, offset, deviation_policy) || deviation_policy != 0 ||
         !read_string(payload, offset, binding.key.account.server,
@@ -253,6 +257,7 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
         !read_payload(payload, offset, binding.request_json, kMaxBindingBytes) ||
         offset != payload.size())
         return std::nullopt;
+    binding.quantity_domain = static_cast<ManagedQuantityDomain>(quantity_domain);
     const auto canonical = canonical_managed_open_json(binding);
     return canonical && *canonical == binding.request_json
                ? std::optional<TypedManagedOpenBinding>(std::move(binding))
@@ -268,6 +273,9 @@ bool typed_managed_open_record_valid(const OperationRecord &record) {
     if (!binding || !record.valid() || record.key != binding->key ||
         record.operation_kind != OperationKind::open ||
         record.settlement_mode != ManagedSettlementMode::legacy)
+        return false;
+    if (record.remainder_final && (binding->quantity_domain != ManagedQuantityDomain::nanolots ||
+                                   binding->filling != 1))
         return false;
     if (!record.reconciliation_descriptor)
         return true;

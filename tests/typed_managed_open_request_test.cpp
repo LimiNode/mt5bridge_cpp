@@ -148,6 +148,19 @@ void test_tampering(WindowsFileJournalStore &store, const OperationRecord &recor
         immutable(store, record, encode(value));
     }
     auto domain = original;
+    domain.quantity_domain = ManagedQuantityDomain::nanolots;
+    require(!canonical_managed_open_json(domain), "legacy units silently reinterpreted");
+    domain.logical_volume = 1000000000;
+    auto encoded_nanos = encode(domain);
+    require(decode_typed_managed_open_binding(encoded_nanos).has_value(),
+            "same lot amount with exact units did not round-trip");
+    immutable(store, record, encoded_nanos);
+    for (const auto offset : {8U, 16U}) {
+        auto mixed = encoded_nanos;
+        mixed[offset] = 1;
+        require(!decode_typed_managed_open_binding(mixed), "mixed domain/version accepted");
+    }
+    domain = original;
     domain.broker_volume.step_units = 2;
     domain.minimum_units = 2;
     immutable(store, record, encode(domain));

@@ -12,6 +12,9 @@
 
 namespace mt5bridge::dispatch {
 
+/// \brief Immutable units for the managed fields of versioned requests.
+enum class ManagedQuantityDomain : std::uint32_t { whole_lots = 1, nanolots = 2 };
+
 static_assert(sizeof(double) == 8,
               "opening quantity contract requires 64-bit double");
 static_assert(std::numeric_limits<double>::is_iec559,
@@ -164,9 +167,9 @@ inline OpeningQuantityBinaryRational midpoint_opening_quantity(
     const bool right_fits = right_mantissa.shift_left(
         static_cast<std::size_t>(right.exponent - exponent));
     if (!left_fits || !right_fits)
-        return {OpeningQuantityBigUnsigned{}, std::numeric_limits<int>::max()};
+        return {OpeningQuantityBigUnsigned{}, (std::numeric_limits<int>::max)()};
     if (!left_mantissa.add(right_mantissa))
-        return {OpeningQuantityBigUnsigned{}, std::numeric_limits<int>::max()};
+        return {OpeningQuantityBigUnsigned{}, (std::numeric_limits<int>::max)()};
     return {left_mantissa, exponent - 1};
 }
 
@@ -209,8 +212,8 @@ opening_quantity_rounding_interval(double raw) {
     const auto upper = decode_opening_quantity_double(upper_value);
     const auto lower_midpoint = midpoint_opening_quantity(lower, value);
     const auto upper_midpoint = midpoint_opening_quantity(value, upper);
-    if (lower_midpoint.exponent == std::numeric_limits<int>::max() ||
-        upper_midpoint.exponent == std::numeric_limits<int>::max())
+    if (lower_midpoint.exponent == (std::numeric_limits<int>::max)() ||
+        upper_midpoint.exponent == (std::numeric_limits<int>::max)())
         return std::nullopt;
     const bool ties_to_observed = opening_quantity_significand_is_even(raw);
     return OpeningQuantityRoundingInterval{

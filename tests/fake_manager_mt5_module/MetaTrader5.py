@@ -97,6 +97,10 @@ def positions_total():
 
 
 def orders_get():
+    if _scenario == "wrong-order":
+        return [dict(row, ticket=row["ticket"] + 1) for row in _book["orders"]]
+    if _scenario == "wrong-rest":
+        return [dict(row, volume_current=0.01) for row in _book["orders"]]
     return _book["orders"]
 
 
@@ -149,6 +153,31 @@ def _fill(request, order, deal):
         commission=0.0, swap=0.0, fee=0.0, time_msc=now, comment=""))
 
 
+def _late_fill(amount):
+    """Execute a distinct deal of the same active order without another request."""
+    row, = _book["orders"]
+    position, = _book["positions"]
+    parent = _book["deals"][-1]
+    assert parent["order"] == row["ticket"]
+    now = time.time_ns() // 1_000_000
+    amount = Decimal(str(amount))
+    rest = Decimal(str(row["volume_current"])) - amount
+    assert rest >= 0
+    row["volume_current"] = float(rest)
+    if not rest:
+        _book["orders"].clear()
+        _book["history"].append(dict(row, state=4, time_done_msc=now))
+    volume = Decimal(str(position["volume"])) + (-amount if parent["entry"] else amount)
+    _book["positions"] = [dict(position, volume=float(volume), time_update_msc=now)] if volume else []
+    _book["deals"].append(dict(parent, ticket=parent["ticket"] + 1,
+                               time_msc=now, volume=float(amount)))
+    _save()
+
+
+if _scenario == "late-return" and _book["orders"]:
+    _late_fill(0.01)
+
+
 def order_send(request):
     """Count even malformed requests and failures; no retry is invisible to the audit."""
     _book["requests"].append(dict(request))
@@ -169,12 +198,19 @@ def order_send(request):
     deal = order + 1
     retcode = {"reject": 10006, "requote": 10004}.get(_scenario, 10009)
     if retcode == 10009:
-        fill = dict(request, volume=0.01) if _scenario == "ioc-close" else request
+        fill = (dict(request, volume=0.01)
+                if _scenario in ("ioc-close", "return-partial") else request)
         _fill(fill, order, deal)
         if _scenario in ("split", "first"):
             first = _book["deals"][-1]
             first["volume"] = 0.01
             _book["deals"].append(dict(first, ticket=deal + 1, volume=0.02))
+        elif _scenario == "return-partial":
+            retcode = 10010
+            row = _book["history"].pop()
+            row.update(state=3, volume_initial=request["volume"], time_done_msc=0,
+                       volume_current=float(Decimal(str(request["volume"])) - Decimal("0.01")))
+            _book["orders"].append(row)
         elif _scenario == "ioc-close":
             retcode = 10010
             _book["history"][-1].update(state=2, volume_initial=request["volume"],

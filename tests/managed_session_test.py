@@ -236,9 +236,32 @@ def missing_evidence():
         audit(root, 2)
 
 
+def returned(mode, deviation):
+    """Partial and full late execution on both sides of the isolated trade."""
+    opts = dict(mode=mode, deviation=deviation, filling=2)
+    for closing in (False, True):
+        with tempfile.TemporaryDirectory() as root:
+            if closing:
+                check(child(root, "nano:30000000", **opts)[-1][0] == "filled")
+            action = "close:2:30000000" if closing else "nano:30000000"
+            row = child(root, action, "return-partial", **opts)[-1]
+            check(row[0] == "partial" and row[4:7] == [
+                "10000000", "20000000" if closing else "10000000", "20000000"], row)
+            check(child(root, "recover", **opts)[-1][:7] == row[:7], row)
+            check(child(root, "close:3:10000000", **opts)[0][0] == "blocked")
+            increase = child(root, "recover", "late-return", **opts)[-1]
+            check(increase[0] == "partial" and increase[4:7] == [
+                "20000000", "10000000" if closing else "20000000", "10000000"], increase)
+            final = child(root, "recover", "late-return", **opts)[-1]
+            check(final[0] == ("closed" if closing else "filled") and
+                  final[4:7] == ["30000000", "0" if closing else "30000000", "0"], final)
+            check(child(root, "recover", **opts)[-1][:7] == final[:7], final)
+            audit(root, 2 if closing else 1)
+
+
 def execution(mode, deviation):
     """Audit the mapping at the broker and replay the same immutable identities."""
-    for filling in (0, 1):
+    for filling in (0, 1, 2):
         opts = dict(mode=mode, deviation=deviation, filling=filling)
         with tempfile.TemporaryDirectory() as root:
             row = child(root, "nano:30000000", **opts)[-1]
@@ -280,6 +303,8 @@ if __name__ == "__main__":
         execution(1, 7)
         execution(0, 0)
         execution(3, "-")
+        for mode, deviation in ((1, 7), (0, 0), (3, "-")):
+            returned(mode, deviation)
         sys.exit(0)
     round_trip()
     close_failures()

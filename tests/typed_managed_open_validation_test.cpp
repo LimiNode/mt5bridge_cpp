@@ -419,6 +419,12 @@ void priced_execution_modes() {
             rejects(value, Status::unsupported_policy, "priced request lacked quote");
             value.supplied.quote = ManagedQuote{1.19, 1.2, 1};
             require(candidate(value).broker_volume.units == 3, "priced nanolots lost");
+            auto rest = value;
+            rest.intent.filling = ManagedOpenFilling::return_order;
+            rest.supplied.symbol.filling_mode = 0;
+            require(candidate(rest).broker_volume.units == 3, "RETURN incorrectly needs a mask flag");
+            rest.supplied.symbol.filling_mode = 8;
+            rejects(rest, Status::unsupported_policy, "unknown symbol mask");
             auto invalid = value;
             invalid.supplied.quote->bid = 1.3;
             rejects(invalid, Status::unsupported_policy, "crossed quote");

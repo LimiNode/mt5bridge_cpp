@@ -31,15 +31,16 @@ struct ManagedQuote {
 /// \note Do not infer ORDER_FILLING_RETURN from SYMBOL_FILLING_BOC (bit 2).
 inline bool valid_deal_policy(std::uint32_t mode, std::uint32_t filling,
                               std::uint32_t mask, bool has_deviation) {
-    if ((mask & ~7U) || filling > 1)
+    if ((mask & ~7U) || filling > 2)
         return false;
     switch (static_cast<ManagedExecution>(mode)) {
     case ManagedExecution::instant:
     case ManagedExecution::request:
         return has_deviation;
     case ManagedExecution::market:
+        return filling != 2 && !has_deviation && (mask & (1U << filling)) != 0;
     case ManagedExecution::exchange:
-        return !has_deviation && (mask & (1U << filling)) != 0;
+        return !has_deviation && (filling == 2 || (mask & (1U << filling)) != 0);
     default:
         return false;
     }

@@ -83,7 +83,9 @@ ManagedOpenValidationResult validate_typed_managed_open(
         intent.logical_volume == 0 ||
         (intent.side != ManagedOpenSide::buy && intent.side != ManagedOpenSide::sell) ||
         (intent.filling != ManagedOpenFilling::fok &&
-         intent.filling != ManagedOpenFilling::ioc))
+         intent.filling != ManagedOpenFilling::ioc &&
+         (intent.filling != ManagedOpenFilling::return_order ||
+          intent.execution == ManagedExecution::market)))
         return reject(Status::invalid_intent);
     const auto server = bounded_identity(supplied.account.server);
     if (!valid_identity(server, sizeof(supplied.account.server)) ||

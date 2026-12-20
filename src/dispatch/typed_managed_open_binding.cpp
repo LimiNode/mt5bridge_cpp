@@ -363,11 +363,18 @@ bool typed_managed_open_record_valid(const OperationRecord &record) {
         record.settlement_mode != ManagedSettlementMode::legacy)
         return false;
     if (record.remainder_final && (binding->quantity_domain != ManagedQuantityDomain::nanolots ||
-                                   binding->filling != 1))
+                                   (binding->filling != 1 && binding->filling != 2)))
         return false;
     if (!record.reconciliation_descriptor)
         return true;
     const auto &descriptor = *record.reconciliation_descriptor;
+    const bool return_order = binding->filling == 2;
+    if (return_order != (descriptor.predicates.front().kind ==
+                         ReconciliationPredicateKind::broker_order_present))
+        return false;
+    for (std::size_t i = 1; i < descriptor.predicates.size(); ++i)
+        if (descriptor.predicates[i].kind == ReconciliationPredicateKind::broker_order_present)
+            return false;
     return descriptor.account == binding->key.account &&
            descriptor.trade_id == binding->key.trade_id &&
            descriptor.operation_id == binding->key.operation_id &&

@@ -335,6 +335,7 @@ std::vector<ReconciliationBinding> extract_bindings(
         std::uint64_t broker_ticket = 0;
         switch (predicate.kind) {
         case ReconciliationPredicateKind::active_order_present:
+        case ReconciliationPredicateKind::broker_order_present:
         case ReconciliationPredicateKind::history_order_present:
             broker_ticket = fields.order;
             break;

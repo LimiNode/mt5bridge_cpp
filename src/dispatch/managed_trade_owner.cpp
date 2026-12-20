@@ -56,7 +56,7 @@ bool is_typed_managed_open_record(const OperationRecord &record) {
     return record.request_encoding != RequestPayloadEncoding::opaque;
 }
 
-/// \brief A partial IOC is terminal only after history accounts for the entire order.
+/// \brief A partial execution is terminal only after history accounts for the entire order.
 /// \note Do not infer completion from an absent active order or a result retcode alone.
 bool final_partial(const OperationRecord &record, const OperationReconciliationCycle &cycle,
                    std::uint64_t executed) {
@@ -65,7 +65,8 @@ bool final_partial(const OperationRecord &record, const OperationReconciliationC
         return false;
     const auto binding = decode_typed_managed_open_binding(record.request_payload);
     if (!binding || binding->quantity_domain != ManagedQuantityDomain::nanolots ||
-        binding->filling != 1 || executed == 0 || executed >= binding->logical_volume ||
+        (binding->filling != 1 && binding->filling != 2) ||
+        executed == 0 || executed >= binding->logical_volume ||
         record.reconciliation_bindings.size() != 2)
         return false;
     const auto &batch = cycle.observation->refresh.sample->batch();
@@ -1070,9 +1071,8 @@ OwnerStepResult ManagedTradeOwner::settle_close_reconciliation(
                     *cumulative > state_.slice.requested_volume)
                     break;
                 applied_volume = *cumulative - cycle.record->settled_volume;
-                if (applied_volume == 0 ||
-                    candidate.observe_close_remainder(applied_volume) !=
-                        managed_trade::MutationStatus::applied)
+                if (applied_volume == 0 ? !final_partial(*cycle.record, cycle, *cumulative) :
+                    candidate.observe_close_remainder(applied_volume) != managed_trade::MutationStatus::applied)
                     break;
                 durable_volume = *cumulative;
                 target_state = candidate.slice.state ==
@@ -1370,6 +1370,7 @@ ManagedTradeOwner::history_deal_attribution_context(
     std::uint64_t bound_order_ticket = 0;
     for (const auto &predicate : record.reconciliation_descriptor->predicates) {
         if (predicate.kind != ReconciliationPredicateKind::active_order_present &&
+            predicate.kind != ReconciliationPredicateKind::broker_order_present &&
             predicate.kind != ReconciliationPredicateKind::history_order_present)
             continue;
         std::uint64_t resolved = predicate.ticket;
@@ -1495,6 +1496,11 @@ std::optional<managed_trade::Volume> ManagedTradeOwner::history_deal_volume(
             legacy_lots += static_cast<long double>(deal.volume);
         }
     }
+    if (binding && binding->filling == 2 &&
+        (!cycle.observation || !cycle.observation->refresh.sample ||
+         return_order_evidence(record, cycle.observation->refresh.sample->batch(),
+                               context->position_id, total) == ManagedOrderEvidence::inconsistent))
+        return std::nullopt;
     if (total)
         return total;
     // Preserve the original aggregate whole-lot contract for legacy requests.

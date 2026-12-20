@@ -106,6 +106,7 @@ struct ReconciliationDescriptor {
                 (predicate.ticket == 0 && predicate.correlation_id == 0))
                 return false;
             const bool history =
+                predicate.kind == ReconciliationPredicateKind::broker_order_present ||
                 predicate.kind == ReconciliationPredicateKind::history_order_present ||
                 predicate.kind == ReconciliationPredicateKind::history_order_absent ||
                 predicate.kind == ReconciliationPredicateKind::history_deal_present ||
@@ -128,6 +129,7 @@ struct ReconciliationDescriptor {
             case ReconciliationPredicateKind::active_order_absent:
             case ReconciliationPredicateKind::position_present:
             case ReconciliationPredicateKind::position_absent:
+            case ReconciliationPredicateKind::broker_order_present:
             case ReconciliationPredicateKind::history_order_present:
             case ReconciliationPredicateKind::history_order_absent:
             case ReconciliationPredicateKind::history_deal_present:
@@ -421,6 +423,11 @@ struct OperationRecord {
         }
         if (!valid_state_pair(journal_state, operation_state))
             return false;
+        if (request_encoding == RequestPayloadEncoding::opaque && reconciliation_descriptor) {
+            for (const auto &predicate : reconciliation_descriptor->predicates)
+                if (predicate.kind == ReconciliationPredicateKind::broker_order_present)
+                    return false;
+        }
         if (remainder_final &&
             (request_encoding == RequestPayloadEncoding::opaque ||
              operation_state != OperationState::partially_filled || !settled_volume ||

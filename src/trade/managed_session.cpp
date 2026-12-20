@@ -30,15 +30,17 @@ ObservationWindow current_window() {
 /// \brief The broker must bind both tickets; symbol, magic or timing alone never suffice.
 ReconciliationDescriptor make_descriptor(
     const OperationKey &key, const ReconciliationBaseline &baseline,
-    ObservationWindow window, std::uint64_t volume) {
+    ObservationWindow window, const dispatch::TypedManagedOpenIntent &intent) {
     const auto present = [&](ReconciliationPredicateKind kind, std::uint64_t correlation) {
         return expect_reconciliation_transition(kind, std::nullopt, false,
             ReconciliationTransition::absent_to_present, correlation, window);
     };
     return {key.account, baseline,
-            {present(ReconciliationPredicateKind::history_order_present, 1),
+            {present(intent.filling == dispatch::ManagedOpenFilling::return_order
+                         ? ReconciliationPredicateKind::broker_order_present
+                         : ReconciliationPredicateKind::history_order_present, 1),
              present(ReconciliationPredicateKind::history_deal_present, 2)},
-            OperationState::filled, key.trade_id, key.operation_id, volume};
+            OperationState::filled, key.trade_id, key.operation_id, intent.logical_volume};
 }
 
 /// \brief Require one complete order/deal window and stable correlation identifiers.
@@ -49,7 +51,8 @@ std::optional<ObservationWindow> bound_window(const OperationRecord &record) {
     const auto &predicates = descriptor.predicates;
     if (!descriptor.valid() || descriptor.settled_state != OperationState::filled ||
         predicates.size() != 2 || !predicates.front().history_window ||
-        predicates[0].kind != ReconciliationPredicateKind::history_order_present ||
+        (predicates[0].kind != ReconciliationPredicateKind::history_order_present &&
+         predicates[0].kind != ReconciliationPredicateKind::broker_order_present) ||
         predicates[1].kind != ReconciliationPredicateKind::history_deal_present)
         return std::nullopt;
     const auto window = *predicates.front().history_window;
@@ -100,6 +103,10 @@ SessionSnapshot ManagedSession::snapshot(SessionStatus status) {
         snapshot_.executed = state->slice.result_volume;
         snapshot_.open = state->open_volume;
         snapshot_.pending = state->pending_remainder_volume;
+        if (state->slice.kind == managed_trade::OperationKind::close &&
+            state->slice.state == managed_trade::OperationState::partially_filled &&
+            !state->slice.remainder_final)
+            snapshot_.pending = state->slice.requested_volume - state->slice.result_volume;
         const auto record = journal_.find({account_, snapshot_.trade_id, snapshot_.operation_id});
         snapshot_.barrier_reached = record && journal_at_least_dispatching(record->journal_state);
         if (record)
@@ -347,7 +354,7 @@ SessionSnapshot ManagedSession::prepare(
         if (!created.accepted() || !created.record)
             return;
         const auto prepared = manager_->prepare_created(*created.record,
-            make_descriptor(key, coordinator_.capture_baseline(), window, intent.logical_volume));
+            make_descriptor(key, coordinator_.capture_baseline(), window, intent));
         if (prepared.status != Step::prepared || !prepared.record)
             return;
         snapshot(Status::prepared);

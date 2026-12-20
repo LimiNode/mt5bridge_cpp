@@ -398,7 +398,7 @@ void enforces_directional_volume_limits() {
 /// \brief Priced execution requires a fresh-source-shaped quote and an explicit mode.
 void priced_execution_modes() {
     using namespace mt5bridge::dispatch;
-    for (const auto mode : {ManagedExecution::instant}) {
+    for (const auto mode : {ManagedExecution::instant, ManagedExecution::request}) {
         for (const auto policy : {ManagedOpenFilling::ioc, ManagedOpenFilling::fok}) {
             auto value = fixture();
             value.intent.quantity_domain = ManagedQuantityDomain::nanolots;

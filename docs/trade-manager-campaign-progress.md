@@ -292,6 +292,39 @@ These runs predate the following additional tests:
   snapshot. Even inactive refusals now go through receipt validation.
   Restoring the original record recovers the newer trade without a send.
 
+### Second review
+
+The intermediate df01ed4 passed local Release 56/56, native runtime-off
+36/36, strict production and the previous-consumer check. Its #93
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50576556093)
+and [PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50576560844)
+and #94 [push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50576563519)
+and [PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50576566651)
+passed all four jobs and 56 tests each. The independent recheck confirmed
+the previous fixes but put that revision on hold:
+
+- A blocked second OPEN inherited CANCELLED or REJECTED, and a duplicate
+  could report a later CLOSE. Installed SDK tests now distinguish both
+  identities and their outcomes. Recovery prefers the active trade, else
+  the greatest terminal key; the reverse-ID case is in journal_formats.
+- With LONGONLY, BUY succeeded but the offsetting SELL could not close.
+  The shared direction check now distinguishes a new entry from a verified
+  exit or REMOVE. Both directions, CLOSEONLY, disabled modes and a change
+  before admission are exercised. With a 0.02 minimum, a voluntary 0.02
+  reduction of 0.03 previously stranded 0.01; now it fails before creation
+  and a full 0.03 exit is possible.
+- Delaying an account probe allowed a stale price to reach the broker.
+  The last confirming tick (2 s) and collection age (1 s) are now checked
+  after the probe before admission and at the final Python call. Expiry
+  means blocked before the barrier, unresolved afterwards. All delay
+  regressions require zero calls even after duplicate input and restart.
+- An unconfirmed REMOVE could hide later executions. The observation
+  loop now recognizes its exact RETURN parent without extending admission.
+  Two late fills update the OPEN or CLOSE frontier even on a missing
+  response. The REMOVE stays unresolved and blocks further operations.
+  The cancellation matrix, installed worker test and lifecycle model
+  separate pending exits from pending entries and from cancellation status.
+
 ## Remaining qualification
 
 - Isolated ownership does not imply exclusion of external traders. All

@@ -216,15 +216,17 @@ SessionSnapshot ManagedSession::recover() {
         active = it;
     }
     chain_ = active == trades.end() ? trades.rbegin()->second : active->second;
-    if (!reconcile_refused_removal())
+    if (!reconcile_return_parent())
         return snapshot(Status::conflict);
     return restore_trade(chain_);
 }
 
-bool ManagedSession::reconcile_refused_removal() {
+bool ManagedSession::reconcile_return_parent() {
     const auto &remove = chain_.back();
     if (remove.operation_kind != OperationKind::cancel ||
-        remove.operation_state != OperationState::rejected)
+        !journal_at_least_dispatching(remove.journal_state) ||
+        remove.operation_state == OperationState::cancelled ||
+        remove.operation_state == OperationState::ambiguous)
         return true;
     if (chain_.size() < 2)
         return false;
@@ -233,11 +235,12 @@ bool ManagedSession::reconcile_refused_removal() {
         return true;
     const auto binding = dispatch::decode_typed_managed_open_binding(remove.request_payload);
     if (!binding || !dispatch::matches_return_source(*binding, parent) ||
-        !journal_at_least_result_persisted(remove.journal_state) || !runtime_.receipt_code(remove))
+        (remove.operation_state == OperationState::rejected && remove.result_payload.empty()) ||
+        (!remove.result_payload.empty() && !runtime_.receipt_code(remove)))
         return false;
 
-    // The failed REMOVE has no execution. Replay just its parent through the ordinary
-    // partial-settlement worker, then include the immutable refusal in the full replay.
+    // REMOVE has no deals. Settle the verified source before replaying the
+    // removal itself, without inferring an outcome from order absence.
     const std::vector<OperationRecord> prefix(chain_.begin(), chain_.end() - 1);
     if (restore_trade(prefix).status != Status::partial)
         return false;
@@ -612,9 +615,9 @@ SessionSnapshot ManagedSession::submit(const OperationRecord &prepared) {
 }
 
 SessionSnapshot ManagedSession::observe() {
-    if (snapshot_.status == Status::rejected && snapshot_.operation == OperationKind::cancel &&
-        snapshot_.pending)
-        return recover();
+    if (snapshot_.operation == OperationKind::cancel && snapshot_.pending &&
+        (snapshot_.status == Status::rejected || snapshot_.status == Status::reconciling))
+        recover();
     return observe_current();
 }
 

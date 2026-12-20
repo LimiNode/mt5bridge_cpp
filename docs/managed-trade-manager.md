@@ -39,22 +39,31 @@ An unresolved or conflicting snapshot is **not** permission to send.
 
 - Use a new nonzero TradeId for each trade. Operation 1 is OPEN. Give each
   following CLOSE or CANCEL the next consecutive OperationId (up to 128).
+  Recovery selects the active trade first. With only terminal trades
+  it shows the **greatest TradeId**, not the latest wall-clock event.
+  Supply increasing IDs to make these orders coincide.
   Reuse of the same operation never issues a new broker call. A new trade
   requires a confirmed exit or a rejected opening without any exposure.
 - All V1 volumes are unsigned integer nanolots: 10,000,000 = 0.01 lots.
   Do not convert a binary floating-point user input by truncation. An
-  incompatible lot grid is refused, not rounded. A legacy whole-lot intent
-  cannot authorize a new V1 reduction.
+  incompatible lot grid is refused, not rounded. A requested partial
+  reduction cannot leave a positive amount below the current minimum.
+  This does not prevent an involuntary sub-minimum fill at the broker.
+  A legacy whole-lot intent cannot authorize a new V1 reduction.
 - A DEAL specifies the expected execution and an explicit filling policy.
   Supply deviation in points only for INSTANT and REQUEST. The runtime
   supplies price when required. For the full policy table see the
   [campaign ledger](trade-manager-campaign-progress.md).
 - CLOSE supplies neither a side nor a ticket. It uses proven remaining volume,
   position identity and a freshly checked ticket. CANCEL targets only the
-  preceding proven RETURN remainder. INOUT and ambiguous external ownership
-  are refused. A rejected REMOVE does not terminate its RETURN order. The
-  rejection and its code remain visible while later fills change the open
-  and pending quantities. V1 does not automatically retry cancellation or
+  preceding proven RETURN remainder. LONGONLY and SHORTONLY constrain OPEN;
+  a proved reduction can use the opposite side. CLOSEONLY bars OPEN, not
+  verified exits and order removal. Disabled symbols stay blocked.
+  INOUT and ambiguous external ownership are refused. Late fills of a
+  RETURN order update the open and pending quantities even if REMOVE is
+  unresolved or rejected. A retained refusal keeps its code. An unresolved
+  REMOVE still blocks new operations, even when the exposure reaches zero.
+  V1 does not automatically retry cancellation or
   issue a second REMOVE for a non-adjacent order. A missing result or missing
   broker identifiers can leave the operation unresolved indefinitely.
 
@@ -67,6 +76,9 @@ Wait for the matching `command_id` and `command_complete`. Inspect
 `command_action`, `command_trade_id`, `command_operation_id` and
 `command_status` separately from the retained trade: refusing another OPEN
 does not replace the first trade or interrupt its reconciliation.
+When replaying an older operation of the retained trade, `command_status`
+refers to that operation. `status`, `retcode`, broker IDs and quantities
+continue to describe the retained trade's current operation.
 `barrier_reached` means a send **may** have occurred. Only observations can
 confirm executions. Requested, executed, open and pending quantities are
 different. A partial IOC can have zero pending; a partial RETURN can have

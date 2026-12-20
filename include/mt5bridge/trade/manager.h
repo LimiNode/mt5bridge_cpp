@@ -93,7 +93,7 @@ typedef struct Mt5ManagerSnapshotV1 {
     uint64_t command_id; ///< Most recent processed host command; zero for startup.
     uint64_t command_trade_id; ///< Requested pair; may differ from the blocking current trade.
     uint64_t command_operation_id;
-    uint64_t trade_id; ///< Active or last recovered trade.
+    uint64_t trade_id; ///< On recovery: active trade, else greatest terminal TradeId.
     uint64_t operation_id;
     uint64_t requested_nanolots;
     uint64_t executed_nanolots; ///< Confirmed deals of this operation, not a result echo.
@@ -112,7 +112,7 @@ typedef struct Mt5ManagerSnapshotV1 {
     uint32_t needs_reconciliation;
     uint32_t command_complete; ///< Local command handled, not necessarily terminal.
     uint32_t command_action; ///< Most recent processed input, not necessarily the retained action.
-    uint32_t command_status; ///< Session status at command handling, retained through later observations.
+    uint32_t command_status; ///< Command outcome (including duplicates), retained across observations.
 } Mt5ManagerSnapshotV1;
 
 /// \brief GAP is followed by a fresh copy of the latest retained snapshot.

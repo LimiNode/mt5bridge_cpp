@@ -252,7 +252,8 @@ int wmain(int argc, wchar_t **argv) try {
     } else if (action == L"after-remove" || action == L"after-reject" || action == L"after-close") {
         auto manager = client.start_trade_manager(options);
         command_outcomes(manager, action);
-    } else if (action == L"refused-remove") {
+    } else if (action == L"refused-remove" || action == L"uncertain-remove") {
+        const bool refused = action == L"refused-remove";
         auto manager = client.start_trade_manager(options);
         const DealPolicy policy{ExecutionMode::exchange, FillingPolicy::return_order, {}};
         await(manager, manager.open(7, "EURUSD", TradeSide::buy, 30000000, policy));
@@ -263,8 +264,9 @@ int wmain(int argc, wchar_t **argv) try {
             until([&] { return manager.snapshot().pending_nanolots == pending; });
             const auto state = manager.snapshot();
             require(state.open_nanolots == 30000000 - pending && state.operation_id == 2 &&
-                    state.status == MT5_MANAGER_REJECTED && state.retcode == 10006 &&
-                    state.needs_reconciliation == (pending ? 1U : 0U), "refusal or late deal lost");
+                    state.status == static_cast<std::uint32_t>(refused ? MT5_MANAGER_REJECTED : MT5_MANAGER_RECONCILING) &&
+                    state.retcode == (refused ? 10006U : 0U) &&
+                    state.needs_reconciliation == (!refused || pending ? 1U : 0U), "REMOVE or late deal lost");
         }
     } else if (action == L"late") {
         auto manager = client.start_trade_manager(options);

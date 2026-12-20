@@ -174,6 +174,15 @@ def journal_formats():
         check(child(root, "recover")[-1][:3] == ["filled", "8", "1"])
         audit(root, 2)
 
+    # A key orders terminal trades deterministically; it is not a timestamp.
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "next:10000000", "reject")[-1][:3] == ["rejected", "8", "1"])
+        check(child(root, "nano:10000000")[-1][0] == "filled")
+        check(child(root, "recover")[-1][:3] == ["filled", "7", "1"])
+        check(child(root, "close:2:10000000")[-1][0] == "closed")
+        check(child(root, "recover")[-1][:3] == ["rejected", "8", "1"])
+        audit(root, 3)
+
     for version in (8, 9, 10):
         with tempfile.TemporaryDirectory() as root:
             if version == 10:
@@ -490,9 +499,12 @@ def cancel(mode, deviation, closing=False, scenario="ok", revision=0):
         audit(root, op + 1)
 
 
-def rejected_removal():
-    """A refused REMOVE is final, but the original RETURN can keep executing."""
+def continuing_return(scenario):
+    """A refused or unresolved REMOVE cannot hide executions of the original RETURN."""
     opts = dict(mode=3, filling=2)
+    rejected = scenario == "reject"
+    status = "rejected" if rejected else "reconciling"
+    code = "10006" if rejected else "10009" if scenario == "remove-pending" else "0"
     for closing in (False, True):
         with tempfile.TemporaryDirectory() as root:
             if closing:
@@ -501,17 +513,21 @@ def rejected_removal():
             check(child(root, parent, "return-partial", **opts)[-1][0] == "partial")
             op = 3 if closing else 2
             cancel_cmd = f"cancel:{op}"
-            refused = child(root, cancel_cmd, "reject", **opts)[-1]
-            check(refused[0] == "rejected" and refused[6:8] == ["20000000", "10006"], refused)
+            removed = child(root, cancel_cmd, scenario, **opts)[-1]
+            check(removed[0] == status and removed[6:8] == ["20000000", code], removed)
             for pending in (10000000, 0):
                 row = child(root, "recover", "late-return", **opts)[-1]
                 remaining = pending if closing else 30000000 - pending
-                check(row[:3] == ["rejected", "7", str(op)] and
-                      row[5:8] == [str(remaining), str(pending), "10006"], row)
+                check(row[:3] == [status, "7", str(op)] and
+                      row[5:8] == [str(remaining), str(pending), code], row)
                 check(child(root, cancel_cmd, **opts)[-1] == row)
-                if pending:
+                if pending or not rejected:
                     check(child(root, f"close:{op + 1}:10000000", **opts)[0][0] == "blocked")
                 audit(root, op)
+            if not rejected:
+                check(child(root, "next:10000000", **opts)[0][0] == "blocked")
+                audit(root, op)
+                continue
             if not closing:
                 check(child(root, "close:3:30000000", **opts)[-1][0] == "closed")
             check(child(root, "next:10000000", **opts)[-1][0] == "filled")
@@ -520,7 +536,8 @@ def rejected_removal():
 
 
 def cancellation_matrix():
-    rejected_removal()
+    for scenario in ("reject", "remove-pending", "none"):
+        continuing_return(scenario)
     for mode, deviation in ((1, 7), (0, 0), (3, "-")):
         for closing in (False, True):
             for scenario in ("ok", "racing-fill"):

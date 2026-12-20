@@ -131,8 +131,8 @@ private:
     SessionSnapshot restore_trade(const std::vector<OperationRecord> &records);
     /// \brief Returns a validated earlier outcome without rolling back the active snapshot.
     SessionSnapshot duplicate(const OperationRecord &prior) const;
-    /// \brief A rejected REMOVE is terminal only for itself, not for the underlying RETURN.
-    bool reconcile_refused_removal();
+    /// \brief Observes RETURN deals even when its REMOVE is unresolved or refused.
+    bool reconcile_return_parent();
     /// \brief Reconciles only the bound operation, never re-enters recovery.
     SessionSnapshot observe_current();
     /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.

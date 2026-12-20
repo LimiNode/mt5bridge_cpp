@@ -328,6 +328,11 @@ MutationStatus ManagedTradeState::restore_cancel_reconciliation(
     if (rejected) {
         candidate.slice.broker_outcome = BrokerOutcome::rejected;
         candidate.slice.send_count = 1;
+    } else {
+        // The parent can have filled completely after REMOVE crossed its
+        // barrier. Project zero exposure, but not a finished trade while
+        // that separate operation remains unresolved.
+        candidate.close_obligation.satisfied = false;
     }
     candidate.slice.requested_volume = requested_volume;
     candidate.slice.last_attempt_epoch = candidate.observation_epoch;

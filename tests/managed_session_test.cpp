@@ -46,6 +46,7 @@ const char *name(SessionStatus status) {
     case SessionStatus::unavailable: return "unavailable";
     case SessionStatus::idle: return "idle";
     case SessionStatus::prepared: return "prepared";
+    case SessionStatus::dispatching: return "dispatching";
     case SessionStatus::blocked: return "blocked";
     case SessionStatus::invalid_intent: return "invalid";
     case SessionStatus::recovery_failed: return "failed";

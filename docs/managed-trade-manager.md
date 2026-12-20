@@ -52,11 +52,17 @@ An unresolved or conflicting snapshot is **not** permission to send.
 - CLOSE supplies neither a side nor a ticket. It uses proven remaining volume,
   position identity and a freshly checked ticket. CANCEL targets only the
   preceding proven RETURN remainder. INOUT and ambiguous external ownership
-  are refused. A missing result or missing broker identifiers can leave the
-  operation unresolved indefinitely.
+  are refused. A rejected REMOVE does not terminate its RETURN order. The
+  rejection and its code remain visible while later fills change the open
+  and pending quantities. V1 does not automatically retry cancellation or
+  issue a second REMOVE for a non-adjacent order. A missing result or missing
+  broker identifiers can leave the operation unresolved indefinitely.
 
 A successful submission returns a session-local command ID, not a durable
 acknowledgement. At most one command is in progress. BUSY accepts nothing.
+While a synchronous transport call is in flight, DISPATCHING reports the
+committed barrier, command identity and requested quantity, not a result.
+Fast operations may advance before the host reads that intermediate state.
 Wait for the matching `command_id` and `command_complete`. Inspect
 `command_action`, `command_trade_id`, `command_operation_id` and
 `command_status` separately from the retained trade: refusing another OPEN
@@ -74,7 +80,8 @@ The worker owns the session and observes unresolved executions periodically.
 It never calls the application. On the Client owner thread, call
 `process_trade_events(limit)`. The global handler runs before the handler
 registered for the operation. Querying the bridge and stopping from a callback
-are supported; recursive pumps are rejected. A callback argument lives through
+are supported; stopping or destroying the session in the global handler
+suppresses the operation handler. Recursive pumps are rejected. A callback argument lives through
 that call only. Copy it for retention. The bounded queue holds 2–1024 entries.
 When the consumer falls behind it receives GAP with the last delivered
 revision, then a fresh snapshot. Read `snapshot()` independently of the queue.

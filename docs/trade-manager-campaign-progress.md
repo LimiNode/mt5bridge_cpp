@@ -258,6 +258,35 @@ Qualification findings and reproducible checks:
   DLL path. The same binary passed against both DLLs. No test hooks are
   required to run the installed application.
 
+### Independent review and corrective evidence
+
+The first integration candidate, 768b9d1, passed 56/56 in each of
+[#93 push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50574033233),
+[#93 PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50574038867),
+[#94 push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50574072526)
+and [#94 PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50574078908).
+These runs predate the following additional tests:
+
+- The reviewer reproduced a stale 0.01-lot OPEN after a rejected REMOVE
+  and two subsequent fills of its RETURN order. The same issue affected
+  reductions. Recovery now reconciles the bound parent independently of
+  the retained refusal, then replays the full chain. The cancellation
+  matrix checks both directions, duplicate commands and a subsequent
+  trade. The SDK also observes the later deals without a new command.
+  The formal model tracks the outstanding exit after a refusal separately
+  from pending entry volume; neither observation grants another send.
+- After a terminal partial IOC, replacing the cancelled order history
+  with FILLED while keeping the original partial deals allowed an extra
+  CLOSE. The new OPEN and CLOSE cases require conflict on both recovery
+  and attempted reduction, retaining total call counts of 1 and 2.
+- During a slow transport the installed application previously saw only
+  the prior snapshot. DISPATCHING now exposes the committed barrier but
+  no outcome. Destroying the manager in a global callback also used to
+  invoke the detached operation handler. The host now invalidates its
+  handle before returning to the pump. The initial strict build of the
+  new assertion failed on a signed/unsigned comparison (C4389); its test
+  now compares the V1 flag with an unsigned value.
+
 ## Remaining qualification
 
 - Isolated ownership does not imply exclusion of external traders. All

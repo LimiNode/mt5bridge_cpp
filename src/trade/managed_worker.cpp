@@ -55,7 +55,9 @@ dispatch::ManagedExecution execution(std::uint32_t mode) {
 /// \brief An unresolved broker result is not a request to repeat dispatch.
 bool needs_observation(const SessionSnapshot &state) {
     return state.status == Status::reconciling ||
-           (state.status == Status::partial && state.pending != 0);
+           ((state.status == Status::partial ||
+             (state.status == Status::rejected && state.operation == OperationKind::cancel)) &&
+            state.pending != 0);
 }
 
 /// \brief Copies only exact V1 quantities. Historical v1 whole lots are never silently rescaled.
@@ -90,13 +92,16 @@ Mt5ManagerSnapshotV1 describe(const SessionSnapshot &state) {
     const bool confirmed = state.status == Status::filled || state.status == Status::partial ||
                            state.status == Status::cancelled || state.status == Status::rejected ||
                            state.status == Status::closed;
-    out.needs_reconciliation = needs_observation(state) || conflict || state.pending != 0;
+    const bool awaiting = state.status == Status::dispatching || needs_observation(state);
+    out.needs_reconciliation = awaiting || conflict || state.pending != 0;
     out.certainty = confirmed ? MT5_MANAGER_CONFIRMED :
         out.needs_reconciliation ? MT5_MANAGER_UNCERTAIN : MT5_MANAGER_UNCONFIRMED;
     out.trade_state = conflict ? MT5_MANAGER_UNRESOLVED :
-        state.status == Status::closed ? MT5_MANAGER_COMPLETE :
-        state.status == Status::reconciling && state.operation == OperationKind::open ? MT5_MANAGER_OPENING :
-        needs_observation(state) && state.operation == OperationKind::close ? MT5_MANAGER_REDUCING :
+        state.status == Status::closed ||
+        (state.operation == OperationKind::cancel && state.status == Status::rejected &&
+         !state.open && !state.pending) ? MT5_MANAGER_COMPLETE :
+        awaiting && !state.open && state.operation == OperationKind::open ? MT5_MANAGER_OPENING :
+        awaiting && state.operation == OperationKind::close ? MT5_MANAGER_REDUCING :
         state.open ? MT5_MANAGER_HOLDING : MT5_MANAGER_FLAT;
     return out;
 }
@@ -231,7 +236,14 @@ void ManagedWorker::run() try {
     if (mt5bridge_account_info(&selected) != 0 || make_account_key(selected) != account_ ||
         !(selected.known_fields & MT5BRIDGE_ACCOUNT_KNOWN_TRADE_MODE) || selected.trade_mode != 0)
         throw std::runtime_error("selected account must match the pinned demo account");
+    std::optional<Command> command;
     ManagedSession session(directory_, account_);
+    session.observe_dispatch([&](const SessionSnapshot &progress) {
+        // The worker only queues POD data. No application callback can run here.
+        auto &active = command.value();
+        active.status = progress.status;
+        publish(progress, false, &active);
+    });
     auto state = session.recover();
     if (state.status == Status::unavailable)
         throw std::runtime_error("account lease unavailable");
@@ -239,7 +251,6 @@ void ManagedWorker::run() try {
         state = session.observe();
     publish(state, true);
     for (;;) {
-        std::optional<Command> command;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             const auto wake = [&] { return command_.has_value() || stopping_; };

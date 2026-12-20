@@ -105,6 +105,9 @@ def positions_total():
 
 
 def orders_get():
+    if _scenario == "refused-remove" and _book["orders"] and (_root / "fill.now").exists():
+        (_root / "fill.now").unlink()
+        _late_fill(0.01)
     if _scenario == "wrong-order":
         return [dict(row, ticket=row["ticket"] + 1) for row in _book["orders"]]
     if _scenario == "wrong-rest":
@@ -231,13 +234,14 @@ def order_send(request):
             raise RuntimeError("unqualified cancellation")
         if _scenario == "racing-fill":
             _late_fill(0.01)
-        if _scenario not in ("reject", "remove-pending"):
+        refused = _scenario in ("reject", "refused-remove")
+        if not refused and _scenario != "remove-pending":
             _book["orders"].clear()
             _book["history"].append(dict(row, state=2, time_done_msc=time.time_ns() // 1_000_000))
             _save()
         if _scenario == "lost-remove":
             os._exit(73)
-        return dict(retcode=10006 if _scenario == "reject" else 10009,
+        return dict(retcode=10006 if refused else 10009,
                     order=row["ticket"], deal=0, retcode_external=0, request_id=71,
                     volume=0.0, price=0.0, bid=0.0, ask=0.0, comment="fake", request=request)
     order = 7000 + 10 * len(_book["requests"])
@@ -245,13 +249,13 @@ def order_send(request):
     retcode = {"reject": 10006, "requote": 10004}.get(_scenario, 10009)
     if retcode == 10009:
         fill = (dict(request, volume=0.01)
-                if _scenario in ("ioc-close", "return-partial") else request)
+                if _scenario in ("ioc-close", "return-partial", "refused-remove") else request)
         _fill(fill, order, deal)
         if _scenario in ("split", "first"):
             first = _book["deals"][-1]
             first["volume"] = 0.01
             _book["deals"].append(dict(first, ticket=deal + 1, volume=0.02))
-        elif _scenario == "return-partial":
+        elif _scenario in ("return-partial", "refused-remove"):
             retcode = 10010
             row = _book["history"].pop()
             row.update(state=3, volume_initial=request["volume"], time_done_msc=0,

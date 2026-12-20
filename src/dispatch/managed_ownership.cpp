@@ -60,6 +60,10 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
     const auto initial = exact_observed_quantity(row->volume_initial, binding->broker_volume);
     if (!initial || initial->managed_logical_units() != binding->logical_volume)
         return Evidence::inconsistent;
+    // A durable terminal partial is justified by a cancelled remainder. A later
+    // FILLED image is contradictory, not a new wait for the missing deals.
+    if (record.remainder_final && (active || row->state != 2))
+        return Evidence::inconsistent;
     if (!active && row->state == 4 && row->volume_current == 0)
         return executed == binding->logical_volume ? Evidence::filled : Evidence::awaiting_deals;
     if (binding->filling == 0 || executed == binding->logical_volume)
@@ -398,8 +402,7 @@ std::optional<ManagedPositionTarget> ManagedOwnership::inspect(
     std::uint64_t live_order = 0;
     if (!historical && tail && tail->filling == 2 && latest.settled_volume) {
         const auto evidence = managed_order_evidence(latest, batch, target.identifier, latest.settled_volume);
-        if (evidence == ManagedOrderEvidence::inconsistent ||
-            (latest.remainder_final && evidence != ManagedOrderEvidence::cancelled))
+        if (evidence == ManagedOrderEvidence::inconsistent)
             return std::nullopt;
         if (evidence == ManagedOrderEvidence::active)
             live_order = latest.reconciliation_bindings.front().broker_ticket;

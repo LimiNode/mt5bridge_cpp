@@ -43,6 +43,7 @@ class ManagedRuntime final : public ObservationProvider, public CurrentAccountPr
     std::uint64_t generation_ = 0;
     _object *module_ = nullptr; ///< Borrowed only for the synchronous dispatch frame.
     const OperationRecord *checked_ = nullptr;
+    std::function<void()> entering_transport_; ///< Internal progress only, never application code.
 };
 
 } // namespace mt5bridge::runtime
@@ -56,7 +57,7 @@ enum class SessionStatus {
     recovery_failed = MT5_MANAGER_RECOVERY_FAILED, rejected = MT5_MANAGER_REJECTED,
     reconciling = MT5_MANAGER_RECONCILING, partial = MT5_MANAGER_PARTIAL,
     filled = MT5_MANAGER_FILLED, conflict = MT5_MANAGER_CONFLICT, closed = MT5_MANAGER_CLOSED,
-    cancelled = MT5_MANAGER_CANCELLED
+    cancelled = MT5_MANAGER_CANCELLED, dispatching = MT5_MANAGER_DISPATCHING
 };
 
 /// \brief Logical quantities use the immutable request's units, not current broker metadata.
@@ -114,6 +115,10 @@ public:
 #endif
 
 private:
+    friend class ManagedWorker;
+    /// \brief Connects the worker queue to the irreversible dispatch edge.
+    void observe_dispatch(std::function<void(const SessionSnapshot &)> publish);
+
     /// \brief Creates the existing native manager for this operation's history scope.
     bool bind(const managed_trade::ManagedTradeState &state, ObservationWindow window);
     /// \brief Shared factory and unique publication path for OPEN and CLOSE commands.
@@ -122,6 +127,10 @@ private:
                             std::optional<dispatch::ManagedRemainderTarget> cancel = std::nullopt);
     /// \brief Reconstructs one chronological trade chain without issuing a permit.
     SessionSnapshot restore_trade(const std::vector<OperationRecord> &records);
+    /// \brief A rejected REMOVE is terminal only for itself, not for the underlying RETURN.
+    bool reconcile_refused_removal();
+    /// \brief Reconciles only the bound operation, never re-enters recovery.
+    SessionSnapshot observe_current();
     /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.
     SessionSnapshot submit(const OperationRecord &prepared);
     /// \brief Mirrors committed facts without synthesizing sends or broker fills.

@@ -45,7 +45,8 @@ enum Mt5ManagerStatus {
     MT5_MANAGER_BLOCKED = 3, MT5_MANAGER_INVALID_INTENT = 4, MT5_MANAGER_RECOVERY_FAILED = 5,
     MT5_MANAGER_REJECTED = 6, MT5_MANAGER_RECONCILING = 7, MT5_MANAGER_PARTIAL = 8,
     MT5_MANAGER_FILLED = 9, MT5_MANAGER_CONFLICT = 10, MT5_MANAGER_CLOSED = 11,
-    MT5_MANAGER_CANCELLED = 12
+    MT5_MANAGER_CANCELLED = 12,
+    MT5_MANAGER_DISPATCHING = 13 ///< Barrier committed; no broker outcome is known yet.
 };
 
 /// \brief What the observation can establish about broker execution.

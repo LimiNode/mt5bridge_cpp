@@ -2787,6 +2787,8 @@ BackendCallResult ManagedRuntime::submit_once(const OperationRecord &record) {
         record.request_encoding != checked->request_encoding ||
         record.request_payload != checked->request_payload)
         return {};
+    if (entering_transport_)
+        entering_transport_();
     return Mt5PythonDispatchTransport(module_, *this).submit_checked(record);
 }
 

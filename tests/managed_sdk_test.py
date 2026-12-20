@@ -15,7 +15,8 @@ FAKE = Path(__file__).parent / "fake_manager_mt5_module"
 def environment(home, root, scenario):
     env = dict(os.environ, PYTHONHOME=str(home), PYTHONPATH=str(FAKE.resolve()),
                PYTHONDONTWRITEBYTECODE="1", MT5BRIDGE_FAKE_SESSION=str(root),
-               MT5BRIDGE_FAKE_SCENARIO=scenario, MT5BRIDGE_FAKE_MODE="2")
+               MT5BRIDGE_FAKE_SCENARIO=scenario,
+               MT5BRIDGE_FAKE_MODE="3" if scenario == "refused-remove" else "2")
     env["PATH"] = os.pathsep.join((str(home), env["PATH"]))
     return env
 
@@ -65,6 +66,10 @@ def lifecycle(exe, dll, home):
                 raise AssertionError((action, rows))
             if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
                 raise AssertionError("repeated send after stop or replay")
+    with tempfile.TemporaryDirectory() as root:
+        child(runner, dll, home, root, "refused-remove", "refused-remove")
+        if Path(root, "calls.txt").read_text().splitlines() != ["1", "2"]:
+            raise AssertionError("observation repeated a broker command")
     for scenario in ("real", "contest", "account"):
         with tempfile.TemporaryDirectory() as root:
             child(runner, dll, home, root, "refuse", scenario)
@@ -128,7 +133,7 @@ def demo_harness(dll, home):
 
 def installed(build, config, home, generator, platform):
     """Use the package export, not the source build tree or private targets."""
-    with tempfile.TemporaryDirectory() as root:
+    with tempfile.TemporaryDirectory(dir=Path(build).resolve()) as root:
         prefix = Path(root, "sdk")
         consumer = Path(root, "app")
         project = Path(__file__).parent / "installed_manager"

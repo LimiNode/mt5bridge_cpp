@@ -6,6 +6,7 @@
 #include <mt5bridge/trade.h>
 #include "python_dispatch_transport.hpp"
 #include "managed_open_capability_collector.hpp"
+#include "typed_managed_open_request.hpp"
 #include "python_ref.hpp"
 #include "runtime_lane.hpp"
 
@@ -2636,6 +2637,18 @@ void realtime_poller() try {
 } // namespace
 
 namespace mt5bridge::trade {
+namespace detail {
+bool typed_managed_open_decodes_in_runtime(const OperationRecord &record,
+                                         std::uint64_t generation) {
+    RuntimeCallAdmission call(RuntimeCallLane::trade_critical);
+    if (!call || call.generation() != generation)
+        return false;
+    GilScope gil(true);
+    PyRef mapping(runtime::decode_dispatch_request(record));
+    return static_cast<bool>(mapping);
+}
+} // namespace detail
+
 namespace {
 /// \brief Maximum collection duration and retained local age, not broker atomicity.
 constexpr auto kManagedOpenCapabilityLifetime = std::chrono::milliseconds{1000};

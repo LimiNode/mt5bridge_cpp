@@ -2,6 +2,7 @@
 /// \brief Implements the private managed-trade owner-loop bridge.
 
 #include "managed_trade_owner.hpp"
+#include "typed_managed_open_binding.hpp"
 
 #include <mt5bridge/reconciliation/graph.hpp>
 #include <mt5bridge/trade/deals.h>
@@ -46,6 +47,11 @@ bool matches_history_deal_direction(ManagedHistoryDealRole role,
 bool is_result_pending(const OperationRecord &record) {
     return record.journal_state == JournalState::result_persisted ||
            record.journal_state == JournalState::reconciling;
+}
+
+/// \brief Rejects the factory-owned typed path at the legacy owner boundary.
+bool is_typed_managed_open_record(const OperationRecord &record) {
+    return record.request_encoding == RequestPayloadEncoding::typed_managed_open;
 }
 
 } // namespace
@@ -113,6 +119,8 @@ ManagedTradeOwner::recover_settled_open(
         if (record.key.account != account ||
             record.key.trade_id != initial_state.trade_id.value)
             continue;
+        if (is_typed_managed_open_record(record))
+            return std::nullopt;
         if (!record.valid() || record.journal_state != JournalState::reconciling ||
             record.operation_kind != OperationKind::open ||
             !record.reconciliation_descriptor ||
@@ -170,6 +178,8 @@ ManagedTradeOwner::recover_settled_trade(
         if (record.key.account != account ||
             record.key.trade_id != initial_state.trade_id.value)
             continue;
+        if (is_typed_managed_open_record(record))
+            return std::nullopt;
         if (!valid_settled_record_shape(record))
             return std::nullopt;
         records.push_back(&record);
@@ -262,6 +272,8 @@ ManagedTradeOwner::recover_pending_open(
         if (record.key.account != account ||
             record.key.trade_id != initial_state.trade_id.value)
             continue;
+        if (is_typed_managed_open_record(record))
+            return std::nullopt;
         records.push_back(&record);
     }
     std::sort(records.begin(), records.end(),
@@ -497,7 +509,8 @@ OwnerStepResult ManagedTradeOwner::prepare_durable_operation(
     ManagedTradeIntent intent) {
     intent.reconciliation_descriptor.requested_volume =
         candidate.slice.requested_volume;
-    if (!candidate.valid() || !valid_managed_intent(intent) ||
+    if (is_typed_managed_open_payload(intent.request_payload) ||
+        !candidate.valid() || !valid_managed_intent(intent) ||
         (kind == OperationKind::open &&
          candidate.slice.kind != managed_trade::OperationKind::open) ||
         (kind == OperationKind::close &&
@@ -595,6 +608,10 @@ OwnerStepResult ManagedTradeOwner::execute_pending(
     const auto key = current_key();
     if (!key)
         return result_for(OwnerStepStatus::invalid_request);
+    const auto pending = journal_.find(*key);
+    if (!pending || pending->request_encoding != RequestPayloadEncoding::opaque ||
+        is_typed_managed_open_payload(pending->request_payload))
+        return result_for(OwnerStepStatus::invalid_request, key, pending);
     if (!lease_held()) {
         auto result = result_for(OwnerStepStatus::admission_rejected, key,
                                  journal_.find(*key));

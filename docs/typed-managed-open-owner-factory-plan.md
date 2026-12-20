@@ -5,10 +5,12 @@
 Follow-up to merged PR #84: an implementation plan plus the first
 Python-free numeric/policy validation slice, merged in #85. The separate
 [runtime-owned collector](runtime-owned-open-capability-collector.md) is
-implemented in #86, under independent review. The owner factory, request
-serialization, durable binding and typed manager wiring are not implemented.
-This does not grant dispatch permission or establish live-terminal readiness;
-no existing production path or durable format changes.
+merged in #86. The separate [request/binding slice](typed-managed-open-request-binding.md)
+implements a private sealed request factory, canonical serialization and immutable
+versioned payloads inside the existing journal. Typed manager wiring remains
+unimplemented. Neither the validator nor the factory grants dispatch permission
+or establishes live-terminal readiness; the public ABI and outer journal version
+are unchanged.
 
 The next implementation should replace caller-authored OPEN JSON at the private
 manager boundary with a typed intent and a factory-owned, immutable request.
@@ -191,9 +193,9 @@ bindings; it never regenerates request bytes or resends an old operation.
    request, journal and transport, not a separate pipeline per mode.
 
 Each slice needs independent review before the next expands its trust boundary.
-Slice 1 is implemented as described below; #86 supplies the separate source
-collector. The canonical request serializer, versioned binding and typed
-manager integration remain future stages, not guarantees of the validator.
+Slices 1 and 2 are merged; the separate request/binding Draft implements slice 3.
+Typed manager integration and execution expansion remain future stages. None
+of those additional guarantees follows from the pure validator alone.
 
 ## Extensible execution-policy model (design only)
 
@@ -313,7 +315,8 @@ ctest --test-dir build_typed_open_native -C Release -R "^mt5bridge_typed_managed
 These are native validator guarantees, not runtime authority, canonical request
 serialization, journal binding or dispatch guarantees. Every input observation,
 including `BrokerVolumeNormalization` and the directional aggregate, remains
-untrusted. There is no production consumer of the candidate.
+untrusted to this helper. The separate factory invokes it with sealed collector
+observations, then performs its own source and Python-decoding checks.
 
 | Case | Implemented result |
 | --- | --- |
@@ -331,9 +334,13 @@ Slice 1 verification: Windows Release full CTest, focused native `/W4 /WX`,
 exact-head Push/PR CI and diff checks. No file-store restart or Python request
 decoding claim follows from these pure-validation tests.
 
-### Future slices: requirements, not implemented guarantees
+### Later slices: separate evidence, not validator guarantees
 
-| Stage / case | Required future result |
+Collector rows are implemented by merged #86. Serialization/binding rows are
+implemented and tested by the separate request/binding Draft, awaiting independent
+review. Integration and execution expansion remain future acceptance criteria.
+
+| Stage / case | Required separate result |
 | --- | --- |
 | Collector: live account/symbol, lease generation, known fields and freshness | Runtime-owned observations bound to the expected scope; missing/changed/stale input fails closed |
 | Collector: volume normalization provenance | Derive the canonical domain from runtime-observed symbol data; caller-supplied normalization cannot establish authority |

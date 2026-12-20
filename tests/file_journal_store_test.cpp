@@ -265,15 +265,145 @@ std::vector<std::uint8_t> legacy_v3_body(
     return body;
 }
 
-void write_fixture(const std::filesystem::path &directory,
-                   const mt5bridge::OperationKey &operation_key, std::uint32_t version,
-                   const std::vector<std::uint8_t> &body) {
+/// \brief Writes complete fixture bytes without serializing through the current codec.
+void write_fixture_bytes(const std::filesystem::path &directory,
+                         const mt5bridge::OperationKey &operation_key,
+                         const std::vector<std::uint8_t> &bytes) {
     std::ofstream output(fixture_path(directory, operation_key),
                          std::ios::binary | std::ios::trunc);
-    const auto bytes = wrap_fixture(version, body);
     output.write(reinterpret_cast<const char *>(bytes.data()),
                  static_cast<std::streamsize>(bytes.size()));
     require(output.good(), "legacy fixture could not be written");
+}
+
+void write_fixture(const std::filesystem::path &directory,
+                   const mt5bridge::OperationKey &operation_key, std::uint32_t version,
+                   const std::vector<std::uint8_t> &body) {
+    write_fixture_bytes(directory, operation_key, wrap_fixture(version, body));
+}
+
+/// \brief Decodes immutable golden bytes without reconstructing their old format.
+std::vector<std::uint8_t> decode_fixture_hex(const std::string &hex) {
+    require(hex.size() % 2 == 0, "golden fixture has an incomplete byte");
+    const auto nibble = [](char value) {
+        require((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f'),
+                "golden fixture contains a non-hexadecimal digit");
+        return static_cast<std::uint8_t>(value <= '9' ? value - '0' : value - 'a' + 10);
+    };
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(hex.size() / 2);
+    for (std::size_t index = 0; index < hex.size(); index += 2)
+        bytes.push_back(static_cast<std::uint8_t>(
+            (nibble(hex[index]) << 4) | nibble(hex[index + 1])));
+    return bytes;
+}
+
+/// \brief Rewrites only the v7 encoding discriminator while keeping its checksum valid.
+void rewrite_v7_request_encoding(const std::filesystem::path &path,
+                                 std::uint32_t encoding) {
+    std::ifstream input(path, std::ios::binary);
+    require(input.good(), "journal encoding fixture could not be opened");
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
+    require(read_u32(bytes, 8) == 7, "journal encoding fixture is not version seven");
+    std::size_t offset = 28;
+    for (unsigned index = 0; index < 3; ++index) {
+        const auto size = read_u32(bytes, offset);
+        offset += sizeof(std::uint32_t) + size;
+        require(offset <= bytes.size(), "journal encoding fixture payload is truncated");
+    }
+    offset += 3U * sizeof(std::uint64_t) + 2U * sizeof(std::uint32_t) +
+              4U * sizeof(std::uint64_t) + 2U * sizeof(std::uint32_t);
+    write_u32(bytes, offset, encoding);
+    const std::vector<std::uint8_t> body(bytes.begin() + 28, bytes.end());
+    write_u64(bytes, 20, fixture_checksum(body));
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(reinterpret_cast<const char *>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+    require(output.good(), "journal encoding fixture could not be written");
+}
+
+/// \brief Keeps old opaque payloads distinct from explicitly encoded v7 typed bindings.
+void check_request_encoding_compatibility(const std::filesystem::path &directory) {
+    // Golden v6 files were written by unmodified production WindowsFileJournalStore
+    // at pre-PR87 commit 61e7cd906684ecee117bc2db76c0dc46fe65eeb2. A separate native
+    // writer called commit(), load(), and complete scan() on its detached clean
+    // worktree. These bytes are not synthesized by this test or the current codec.
+    /// \brief Associates each historical opaque payload with its complete durable file.
+    struct GoldenFixture {
+        const char *payload;
+        const char *hex;
+    };
+    const GoldenFixture fixtures[]{
+        {"M",
+         "4d54354a4e4c3031060000006700000000000000fc12dc596b1a31610a00000044656d6f2d5472616465010000004d000000002a00000000000000022200000000000001000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000"},
+        {"MT5",
+         "4d54354a4e4c3031060000006900000000000000361af85bb875e5660a00000044656d6f2d5472616465030000004d5435000000002a00000000000000022200000000000002000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000"},
+        {"MT5TOPx",
+         "4d54354a4e4c3031060000006d000000000000000abe1a1f1bd065d30a00000044656d6f2d5472616465070000004d5435544f5078000000002a00000000000000022200000000000003000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000"},
+        {"MT5TOPEN",
+         "4d54354a4e4c3031060000006e00000000000000bbfba20d7b258f550a00000044656d6f2d5472616465080000004d5435544f50454e000000002a00000000000000022200000000000004000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000"},
+    };
+    mt5bridge::WindowsFileJournalStore writer(directory);
+    require(writer.ready(), "golden version-six fixture directory is unavailable");
+    std::uint64_t operation_id = 0;
+    for (const auto &fixture : fixtures) {
+        const auto operation_key = key(8706, ++operation_id);
+        write_fixture_bytes(directory, operation_key, decode_fixture_hex(fixture.hex));
+    }
+
+    mt5bridge::WindowsFileJournalStore reopened(directory);
+    operation_id = 0;
+    for (const auto &fixture : fixtures) {
+        const auto operation_key = key(8706, ++operation_id);
+        const auto loaded = reopened.load(operation_key);
+        const std::string payload(fixture.payload);
+        require(loaded.found() && loaded.record && loaded.record->key == operation_key &&
+                    loaded.record->request_encoding == mt5bridge::RequestPayloadEncoding::opaque &&
+                    loaded.record->request_payload ==
+                        std::vector<std::uint8_t>(payload.begin(), payload.end()) &&
+                    loaded.record->revision == 1 &&
+                    loaded.record->operation_kind == mt5bridge::OperationKind::open &&
+                    loaded.record->settlement_mode == mt5bridge::ManagedSettlementMode::legacy &&
+                    loaded.record->journal_state == mt5bridge::JournalState::created &&
+                    loaded.record->operation_state == mt5bridge::OperationState::queued,
+                "pre-PR87 version-six golden bytes were not preserved as opaque");
+    }
+    const auto scan = reopened.scan();
+    require(scan.complete() && scan.records.size() == 4,
+            "pre-PR87 version-six golden records broke complete scan");
+    for (const auto &record : scan.records) {
+        require(record.key.trade_id == 8706 && record.key.operation_id >= 1 &&
+                    record.key.operation_id <= 4,
+                "golden version-six scan returned an unexpected key");
+        const auto &fixture = fixtures[static_cast<std::size_t>(record.key.operation_id - 1)];
+        const std::string payload(fixture.payload);
+        require(record.request_encoding == mt5bridge::RequestPayloadEncoding::opaque &&
+                    record.request_payload ==
+                        std::vector<std::uint8_t>(payload.begin(), payload.end()) &&
+                    record.revision == 1,
+                "complete scan changed opaque version-six payload or revision");
+    }
+
+    const auto v7_key = key(8707, 1);
+    mt5bridge::OperationJournal journal(reopened);
+    require(journal.create(v7_key, {'M'}, mt5bridge::OperationKind::open).accepted(),
+            "version-seven opaque fixture could not be created");
+    const auto v7_record = reopened.load(v7_key);
+    require(v7_record.found() && v7_record.record &&
+                v7_record.record->request_encoding == mt5bridge::RequestPayloadEncoding::opaque &&
+                v7_record.record->request_payload == std::vector<std::uint8_t>{'M'} &&
+                v7_record.record->revision == 1 && reopened.scan().complete(),
+            "version-seven opaque payload was not readable before discriminator mutation");
+    const auto v7_path = fixture_path(directory, v7_key);
+    rewrite_v7_request_encoding(v7_path, 99);
+    require(reopened.load(v7_key).status == mt5bridge::StoreLoadStatus::invalid_record &&
+                reopened.scan().status == mt5bridge::StoreScanStatus::invalid_record,
+            "version-seven unknown encoding with valid checksum did not fail closed");
+    rewrite_v7_request_encoding(
+        v7_path, static_cast<std::uint32_t>(mt5bridge::RequestPayloadEncoding::typed_managed_open));
+    require(reopened.load(v7_key).status == mt5bridge::StoreLoadStatus::invalid_record &&
+                reopened.scan().status == mt5bridge::StoreScanStatus::invalid_record,
+            "explicitly typed malformed payload with valid checksum did not fail closed");
 }
 
 void rewrite_v5_mode(const std::filesystem::path &path,
@@ -297,8 +427,9 @@ void rewrite_v5_mode(const std::filesystem::path &path,
     skip_string();
     skip_payload();
     skip_payload();
+    const auto version = read_u32(rewritten, 8);
     body += 3U * sizeof(std::uint64_t) + 2U * sizeof(std::uint32_t) +
-            3U * sizeof(std::uint64_t) + sizeof(std::uint32_t);
+            (version >= 6 ? 4U : 3U) * sizeof(std::uint64_t) + sizeof(std::uint32_t);
     require(body + sizeof(std::uint32_t) <= rewritten.size(),
             "journal mode field is truncated");
     write_u32(rewritten, body, mode);
@@ -328,6 +459,14 @@ void rewrite_as_v5_without_result_anchor(const std::filesystem::path &path) {
             sizeof(std::uint64_t);
     require(body + sizeof(std::uint64_t) <= bytes.size(),
             "journal v6 result anchor is truncated");
+    if (read_u32(bytes, 8) >= 7) {
+        const auto encoding = body + 3U * sizeof(std::uint64_t) +
+                              2U * sizeof(std::uint32_t);
+        require(encoding + sizeof(std::uint32_t) <= bytes.size(),
+                "journal v7 request encoding is truncated");
+        bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(encoding),
+                    bytes.begin() + static_cast<std::ptrdiff_t>(encoding + sizeof(std::uint32_t)));
+    }
     bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(body),
                 bytes.begin() + static_cast<std::ptrdiff_t>(
                     body + sizeof(std::uint64_t)));
@@ -355,16 +494,21 @@ int main() {
     const auto anchor_compatibility_directory =
         std::filesystem::temp_directory_path() /
         "mt5bridge_file_journal_store_anchor_compatibility_test";
+    const auto encoding_compatibility_directory =
+        std::filesystem::temp_directory_path() /
+        "mt5bridge_file_journal_store_encoding_compatibility_test";
     const auto original_cwd = std::filesystem::current_path();
     std::error_code cleanup_error;
     std::filesystem::remove_all(directory, cleanup_error);
     std::filesystem::remove_all(legacy_directory, cleanup_error);
     std::filesystem::remove_all(mode_directory, cleanup_error);
     std::filesystem::remove_all(anchor_compatibility_directory, cleanup_error);
+    std::filesystem::remove_all(encoding_compatibility_directory, cleanup_error);
 
     try {
         mt5bridge::WindowsFileJournalStore store(directory);
         require(store.ready(), "file journal store did not open its directory");
+        check_request_encoding_compatibility(encoding_compatibility_directory);
 
         const auto legacy_v1_key = key(70, 71);
         const auto legacy_v2_key = key(72, 73);
@@ -842,6 +986,7 @@ int main() {
         std::filesystem::remove_all(legacy_directory, cleanup_error);
         std::filesystem::remove_all(mode_directory, cleanup_error);
         std::filesystem::remove_all(anchor_compatibility_directory, cleanup_error);
+        std::filesystem::remove_all(encoding_compatibility_directory, cleanup_error);
         std::cout << "file journal store checks passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception &error) {
@@ -850,6 +995,7 @@ int main() {
         std::filesystem::remove_all(legacy_directory, cleanup_error);
         std::filesystem::remove_all(mode_directory, cleanup_error);
         std::filesystem::remove_all(anchor_compatibility_directory, cleanup_error);
+        std::filesystem::remove_all(encoding_compatibility_directory, cleanup_error);
         std::cerr << "file journal store checks failed: " << error.what() << '\n';
         return EXIT_FAILURE;
     }

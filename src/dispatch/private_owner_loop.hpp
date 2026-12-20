@@ -13,6 +13,8 @@
 
 namespace mt5bridge::dispatch {
 
+struct TypedManagedOpenBinding;
+
 /// \enum PrivateOwnerLoopStartupStatus
 /// \brief Reports whether durable owner-loop startup completed.
 enum class PrivateOwnerLoopStartupStatus {
@@ -142,7 +144,8 @@ public:
     /// \brief Tests whether a new operation may enter this owner scope.
     /// \param key Account-scoped operation identity to prepare.
     /// \return Fail-closed admission decision; no durable record is created.
-    PrivateOwnerLoopIntentResult intent_admission(const OperationKey &key);
+    PrivateOwnerLoopIntentResult intent_admission(
+        const OperationKey &key, const TypedManagedOpenBinding *removal = nullptr);
 
     /// \brief Checks dispatch eligibility across the complete account journal.
     /// \param key Recovered pre-dispatch operation that requests a send.

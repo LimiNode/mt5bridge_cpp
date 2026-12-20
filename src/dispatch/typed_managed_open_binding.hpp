@@ -3,6 +3,7 @@
 /// \file typed_managed_open_binding.hpp
 /// \brief Defines historical typed OPEN bindings, never restored source authority.
 
+#include "managed_execution_policy.hpp"
 #include "managed_opening_quantity_contract.hpp"
 #include <mt5bridge/dispatch/journal_types.hpp>
 #include <mt5bridge/dispatch/broker_reversal_reconciliation.hpp>
@@ -42,6 +43,17 @@ struct ManagedPositionTarget {
     }
 };
 
+/// \brief The exact observed remainder of the immediately preceding RETURN deal.
+struct ManagedRemainderTarget {
+    std::uint64_t order = 0; ///< Result-bound broker order, not a caller selector.
+    std::uint64_t result_revision = 0; ///< Immutable source of that binding.
+    std::uint64_t executed = 0; ///< Parent nanolots already confirmed at preparation.
+    std::uint64_t identifier = 0; ///< Stable position identifier of those fills.
+    std::uint64_t position_ticket = 0; ///< Prevents a changed book at admission.
+    std::uint64_t open = 0; ///< Position nanolots at preparation.
+    bool reducing = false; ///< Parent was a CLOSE rather than an OPEN.
+};
+
 /// \brief Historical immutable tuple; constructing this POD grants no authority.
 struct TypedManagedOpenBinding {
     OperationKey key; ///< Account and operation scope.
@@ -51,7 +63,9 @@ struct TypedManagedOpenBinding {
     ManagedQuantityDomain quantity_domain = ManagedQuantityDomain::whole_lots;
     BrokerVolume broker_volume; ///< Canonical numerator, scale and step.
     std::uint32_t execution_mode = 2; ///< Market only in binding v1.
-    std::uint32_t filling = 0; ///< Explicit ORDER_FILLING_FOK/IOC.
+    std::uint32_t filling = 0; ///< Explicit ORDER_FILLING value.
+    std::optional<ManagedQuote> quote; ///< Absent in all Market versions.
+    std::optional<std::uint32_t> deviation_points; ///< Never a price or a pip count.
     std::uint32_t account_margin_mode = 0; ///< Observed account policy.
     std::uint32_t account_trade_mode = 0; ///< Observed account type.
     std::uint32_t symbol_trade_mode = 0; ///< Observed allowed side policy.
@@ -65,14 +79,34 @@ struct TypedManagedOpenBinding {
     std::uint64_t source_runtime_generation = 0; ///< Historical process lifecycle.
     std::vector<std::uint8_t> request_json; ///< Canonical JSON retained inside payload.
     std::optional<ManagedPositionTarget> close; ///< Only version 3+ position-targeted deals.
+    std::optional<ManagedRemainderTarget> cancel; ///< Version 5 REMOVE; retains parent DEAL terms.
+
+    /// \brief Quantity of this operation, not necessarily that of the source order.
+    std::uint64_t requested_volume() const {
+        return cancel ? logical_volume - cancel->executed : logical_volume;
+    }
+
+    /// \brief Dispatch and journal share one mapping of target to operation.
+    OperationKind operation_kind() const {
+        return cancel ? OperationKind::cancel : close ? OperationKind::close : OperationKind::open;
+    }
+
+    /// \brief Never classify an opaque payload by its leading bytes.
+    RequestPayloadEncoding encoding() const {
+        return cancel ? RequestPayloadEncoding::typed_managed_cancel :
+               close ? RequestPayloadEncoding::typed_managed_close : RequestPayloadEncoding::typed_managed_open;
+    }
 };
+
+/// \brief Matches a REMOVE to the unique preceding immutable result, allowing only later fills.
+bool matches_return_source(const TypedManagedOpenBinding &remove, const OperationRecord &source);
 
 /// \brief Recognizes typed-looking bytes only for blocking the raw manager seam.
 /// \return True for complete/partial reserved magic; never classifies disk encoding.
 bool is_typed_managed_open_payload(const std::vector<std::uint8_t> &payload);
 
-/// \brief Formats only v1 DEAL fields deterministically, without caller overlays.
-/// \param binding Valid whole-lot tuple; request_json is not consumed.
+/// \brief Formats only versioned DEAL fields deterministically, without caller overlays.
+/// \param binding Valid tuple; request_json is not consumed.
 /// \return Canonical JSON bytes or empty for invalid fields.
 std::optional<std::vector<std::uint8_t>> canonical_managed_open_json(
     const TypedManagedOpenBinding &binding);
@@ -83,7 +117,7 @@ std::optional<std::vector<std::uint8_t>> canonical_managed_open_json(
 std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
     const TypedManagedOpenBinding &binding);
 
-/// \brief Strictly decodes v1 and rejects unknown tags/noncanonical/trailing bytes.
+/// \brief Rejects unknown tags, noncanonical data and trailing bytes.
 /// \return Historical data only; no snapshot, factory request or dispatch permit.
 std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
     const std::vector<std::uint8_t> &payload);

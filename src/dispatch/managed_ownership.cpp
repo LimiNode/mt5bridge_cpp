@@ -9,6 +9,66 @@
 
 namespace mt5bridge::dispatch {
 
+ManagedOrderEvidence return_order_evidence(const OperationRecord &record,
+    const ObservationBatch &batch, std::uint64_t position_id, std::uint64_t executed) {
+    using Evidence = ManagedOrderEvidence;
+    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    if (!binding || binding->filling != 2 || !record.reconciliation_descriptor ||
+        record.reconciliation_bindings.size() != 2 || executed > binding->logical_volume ||
+        record.reconciliation_bindings.front().correlation_id != 1 ||
+        batch.account != record.key.account || !position_id ||
+        !observes(batch.observed_domains, ObservationDomain::history_orders) ||
+        !observes(batch.observed_domains, ObservationDomain::active_orders))
+        return Evidence::inconsistent;
+    const auto ticket = record.reconciliation_bindings.front().broker_ticket;
+    const auto &window = record.reconciliation_descriptor->predicates.front().history_window;
+    if (!window || !batch.history_orders_window ||
+        batch.history_orders_window->from_msc > window->from_msc ||
+        batch.history_orders_window->to_msc < window->to_msc)
+        return Evidence::inconsistent;
+    const Mt5OrderSnapshot *row = nullptr;
+    for (const auto &current : batch.active_orders) {
+        if (current.ticket == ticket) {
+            if (row)
+                return Evidence::inconsistent;
+            row = &current;
+        } else if (current.symbol == binding->symbol || current.position_id == position_id) {
+            return Evidence::inconsistent;
+        }
+    }
+    const bool active = row != nullptr;
+    for (const auto &done : batch.history_orders) {
+        if (done.ticket != ticket)
+            continue;
+        if (row || !(done.known_fields & MT5BRIDGE_ORDER_KNOWN_TIME_DONE) ||
+            done.time_done_msc < window->from_msc || done.time_done_msc > window->to_msc)
+            return Evidence::inconsistent;
+        row = &done;
+    }
+    constexpr auto required = MT5BRIDGE_ORDER_KNOWN_TICKET | MT5BRIDGE_ORDER_KNOWN_STATE |
+        MT5BRIDGE_ORDER_KNOWN_VOLUME_INITIAL | MT5BRIDGE_ORDER_KNOWN_VOLUME_CURRENT |
+        MT5BRIDGE_ORDER_KNOWN_TYPE | MT5BRIDGE_ORDER_KNOWN_SYMBOL |
+        MT5BRIDGE_ORDER_KNOWN_TYPE_FILLING | MT5BRIDGE_ORDER_KNOWN_POSITION_ID |
+        MT5BRIDGE_ORDER_KNOWN_TIME_SETUP;
+    if (!row || (row->known_fields & required) != required || row->type != binding->side ||
+        row->symbol != binding->symbol || row->position_id != position_id ||
+        row->type_filling != 2 || row->time_setup_msc < window->from_msc ||
+        row->time_setup_msc > window->to_msc)
+        return Evidence::inconsistent;
+    const auto initial = exact_observed_quantity(row->volume_initial, binding->broker_volume);
+    if (!initial || initial->managed_logical_units() != binding->logical_volume)
+        return Evidence::inconsistent;
+    if (executed == binding->logical_volume)
+        return !active && row->state == 4 && row->volume_current == 0
+            ? Evidence::filled : Evidence::inconsistent;
+    const auto rest = exact_observed_quantity(row->volume_current, binding->broker_volume);
+    if (!rest || rest->managed_logical_units() != binding->logical_volume - executed)
+        return Evidence::inconsistent;
+    if (active && row->state == 3)
+        return Evidence::active;
+    return !active && row->state == 2 ? Evidence::cancelled : Evidence::inconsistent;
+}
+
 ManagedOwnership::ManagedOwnership(WindowsFileJournalStore &journal,
                                    const WindowsSingleWriterLease &lease)
     : journal_(journal), lease_(lease), facts_(journal.directory() / "opening_facts"),
@@ -204,6 +264,17 @@ std::optional<ManagedPositionTarget> ManagedOwnership::inspect(
     for (std::size_t i = 1; i < records.size(); ++i) {
         const auto &record = records[i];
         const auto binding = decode_typed_managed_open_binding(record.request_payload);
+        if (binding && binding->cancel) {
+            const auto &parent = records[i - 1];
+            if (record.key.operation_id != i + 1 || record.key != binding->key ||
+                !matches_return_source(*binding, parent) ||
+                target.identifier != binding->cancel->identifier ||
+                (record.operation_state != OperationState::cancelled &&
+                 record.operation_state != OperationState::rejected) ||
+                (record.operation_state == OperationState::cancelled && !parent.remainder_final))
+                return std::nullopt;
+            continue;
+        }
         if (record.key.trade_id != opening.key.trade_id || record.key.account != batch.account ||
             record.key.operation_id != i + 1 || !binding || !binding->close ||
             binding->symbol != original->symbol || binding->side != 1 - original->side ||
@@ -234,9 +305,24 @@ std::optional<ManagedPositionTarget> ManagedOwnership::inspect(
     if (!consumed.empty())
         return std::nullopt;
 
+    // REMOVE has no fills of its own. A rejected cancellation can leave
+    // exactly the preceding RETURN order active; no other order is allowed.
+    const auto &latest = records.back().operation_kind == OperationKind::cancel
+        ? records[records.size() - 2] : records.back();
+    const auto tail = decode_typed_managed_open_binding(latest.request_payload);
+    std::uint64_t live_order = 0;
+    if (!historical && tail && tail->filling == 2 && latest.settled_volume) {
+        const auto evidence = return_order_evidence(latest, batch, target.identifier, latest.settled_volume);
+        if (evidence == ManagedOrderEvidence::inconsistent ||
+            (latest.remainder_final && evidence != ManagedOrderEvidence::cancelled))
+            return std::nullopt;
+        if (evidence == ManagedOrderEvidence::active)
+            live_order = latest.reconciliation_bindings.front().broker_ticket;
+    }
     target.ticket = 0;
     for (const auto &order : batch.active_orders)
-        if (order.position_id == target.identifier || (!historical && order.symbol == original->symbol))
+        if (order.ticket != live_order &&
+            (order.position_id == target.identifier || (!historical && order.symbol == original->symbol)))
             return std::nullopt;
     for (const auto &position : batch.positions) {
         if (position.identifier != target.identifier && (historical || position.symbol != original->symbol))
@@ -268,6 +354,12 @@ std::optional<std::vector<ManagedExitDeal>> ManagedOwnership::prove_exits(
             chain.push_back(other);
     }
     std::sort(chain.begin(), chain.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+    if (!chain.empty() && chain.back().request_encoding == RequestPayloadEncoding::typed_managed_cancel) {
+        const auto removal = decode_typed_managed_open_binding(chain.back().request_payload);
+        if (!removal || !matches_return_source(*removal, record))
+            return std::nullopt;
+        chain.pop_back();
+    }
     if (chain.empty() || chain.back().key != record.key || chain.back().revision != record.revision)
         return std::nullopt;
     auto &candidate = chain.back();

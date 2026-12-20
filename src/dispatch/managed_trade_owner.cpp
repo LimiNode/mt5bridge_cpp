@@ -56,7 +56,7 @@ bool is_typed_managed_open_record(const OperationRecord &record) {
     return record.request_encoding != RequestPayloadEncoding::opaque;
 }
 
-/// \brief A partial IOC is terminal only after history accounts for the entire order.
+/// \brief A partial execution is terminal only after history accounts for the entire order.
 /// \note Do not infer completion from an absent active order or a result retcode alone.
 bool final_partial(const OperationRecord &record, const OperationReconciliationCycle &cycle,
                    std::uint64_t executed) {
@@ -65,7 +65,8 @@ bool final_partial(const OperationRecord &record, const OperationReconciliationC
         return false;
     const auto binding = decode_typed_managed_open_binding(record.request_payload);
     if (!binding || binding->quantity_domain != ManagedQuantityDomain::nanolots ||
-        binding->filling != 1 || executed == 0 || executed >= binding->logical_volume ||
+        (binding->filling != 1 && binding->filling != 2) ||
+        executed == 0 || executed >= binding->logical_volume ||
         record.reconciliation_bindings.size() != 2)
         return false;
     const auto &batch = cycle.observation->refresh.sample->batch();
@@ -421,7 +422,9 @@ std::optional<OperationRecord> ManagedTradeOwner::current_open_record_for_cancel
     }
     const auto record = journal_.find(
         OperationKey{account_, state_.trade_id.value, open_operation_id});
-    if (!record || record->operation_kind != OperationKind::open ||
+    if (!record || (record->operation_kind != OperationKind::open &&
+                    !(state_.slice.kind == managed_trade::OperationKind::cancel &&
+                      record->request_encoding == RequestPayloadEncoding::typed_managed_close)) ||
         record->journal_state != JournalState::reconciling ||
         (record->operation_state != OperationState::partially_filled &&
          record->operation_state != OperationState::filled) ||
@@ -1070,9 +1073,8 @@ OwnerStepResult ManagedTradeOwner::settle_close_reconciliation(
                     *cumulative > state_.slice.requested_volume)
                     break;
                 applied_volume = *cumulative - cycle.record->settled_volume;
-                if (applied_volume == 0 ||
-                    candidate.observe_close_remainder(applied_volume) !=
-                        managed_trade::MutationStatus::applied)
+                if (applied_volume == 0 ? !final_partial(*cycle.record, cycle, *cumulative) :
+                    candidate.observe_close_remainder(applied_volume) != managed_trade::MutationStatus::applied)
                     break;
                 durable_volume = *cumulative;
                 target_state = candidate.slice.state ==
@@ -1179,6 +1181,8 @@ OwnerStepResult ManagedTradeOwner::settle_cancel_reconciliation(
             cycle.record->operation_state != OperationState::reconciling ||
             !has_observation_provenance(cycle, worker, *key, *cycle.record))
             break;
+        if (cycle.record->request_encoding == RequestPayloadEncoding::typed_managed_cancel)
+            return settle_return_removal(*cycle.record, *open_record, cycle, worker);
         {
             const auto cumulative = cancel_cumulative_entry_volume(
                 cycle, worker, *open_record);
@@ -1224,6 +1228,58 @@ OwnerStepResult ManagedTradeOwner::settle_cancel_reconciliation(
     if (cycle.status == OperationReconciliationStatus::confirmed)
         result.status = OwnerStepStatus::awaiting_reconciliation;
     return result;
+}
+
+OwnerStepResult ManagedTradeOwner::settle_return_removal(
+    const OperationRecord &remove, const OperationRecord &parent,
+    const OperationReconciliationCycle &cycle, OperationReconciliationWorker &worker) {
+    auto result = result_for(OwnerStepStatus::awaiting_reconciliation, remove.key, remove);
+    const auto binding = decode_typed_managed_open_binding(remove.request_payload);
+    if (!ownership_ || !binding || !binding->cancel || !matches_return_source(*binding, parent) ||
+        !cycle.observation || !cycle.observation->refresh.sample)
+        return result;
+    const auto &target = *binding->cancel;
+    const auto &batch = cycle.observation->refresh.sample->batch();
+    const auto direction = target.reducing ? DealDirection::exit : DealDirection::entry;
+    const auto cumulative = history_deal_volume(cycle, worker, parent, direction);
+    if (!cumulative || *cumulative < parent.settled_volume ||
+        return_order_evidence(parent, batch, target.identifier, *cumulative) !=
+            ManagedOrderEvidence::cancelled)
+        return result;
+
+    auto candidate = state_;
+    const auto delta = *cumulative - parent.settled_volume;
+    if (delta && candidate.observe_cancel_remainder(delta, target.reducing) !=
+                     managed_trade::MutationStatus::applied)
+        return result;
+    if (candidate.record_cancel_accepted() != managed_trade::MutationStatus::applied ||
+        candidate.reconcile() != managed_trade::MutationStatus::applied)
+        return result;
+
+    // Finalize the actual execution first. A crash here leaves an observation-only
+    // REMOVE whose next pass replays this parent without applying the delta twice.
+    if (!parent.remainder_final) {
+        std::vector<ManagedExitDeal> exits;
+        if (target.reducing) {
+            auto observed = ownership_->prove_exits(parent, batch, *cumulative);
+            if (!observed)
+                return result;
+            exits = std::move(*observed);
+        } else if (!publish_open(parent, worker.graph(), *cumulative)) {
+            return result;
+        }
+        const auto settled = fenced_settlement_transition(parent.key, OperationState::partially_filled,
+                                                           *cumulative, true, std::move(exits));
+        if (!settled || !settled->accepted())
+            return result;
+    } else if (delta) {
+        return result;
+    }
+    const auto done = fenced_settlement_transition(remove.key, OperationState::cancelled, std::nullopt);
+    if (!done || !done->accepted())
+        return result;
+    state_ = std::move(candidate);
+    return result_for(OwnerStepStatus::completed, remove.key, done->record);
 }
 
 bool ManagedTradeOwner::mark_journal_reconciling(const OperationKey &key) {
@@ -1285,7 +1341,7 @@ bool ManagedTradeOwner::lease_held() const {
 std::optional<JournalMutationResult>
 ManagedTradeOwner::fenced_settlement_transition(
     const OperationKey &key, OperationState target_state,
-    std::uint64_t settled_volume, bool remainder_final, std::vector<ManagedExitDeal> exits) const {
+    std::optional<std::uint64_t> settled_volume, bool remainder_final, std::vector<ManagedExitDeal> exits) const {
     if (!lease_held())
         return std::nullopt;
 
@@ -1370,6 +1426,7 @@ ManagedTradeOwner::history_deal_attribution_context(
     std::uint64_t bound_order_ticket = 0;
     for (const auto &predicate : record.reconciliation_descriptor->predicates) {
         if (predicate.kind != ReconciliationPredicateKind::active_order_present &&
+            predicate.kind != ReconciliationPredicateKind::broker_order_present &&
             predicate.kind != ReconciliationPredicateKind::history_order_present)
             continue;
         std::uint64_t resolved = predicate.ticket;
@@ -1495,6 +1552,11 @@ std::optional<managed_trade::Volume> ManagedTradeOwner::history_deal_volume(
             legacy_lots += static_cast<long double>(deal.volume);
         }
     }
+    if (binding && binding->filling == 2 &&
+        (!cycle.observation || !cycle.observation->refresh.sample ||
+         return_order_evidence(record, cycle.observation->refresh.sample->batch(),
+                               context->position_id, total) == ManagedOrderEvidence::inconsistent))
+        return std::nullopt;
     if (total)
         return total;
     // Preserve the original aggregate whole-lot contract for legacy requests.

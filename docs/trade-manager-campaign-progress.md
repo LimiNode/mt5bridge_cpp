@@ -139,17 +139,56 @@ A deal substitution preserving the total, a missing fact/allocation, extra
 history, an INOUT, mixed positions and unexplained external size changes all
 block further sends. Tests run without connecting to a real MT5 instance.
 
-## Real-trading blockers / gap assessment
+[Draft #90](https://github.com/LimiNode/mt5bridge_cpp/pull/90), commit
+`5296dc7ece48ec4dcaa6bdee23d111a3a1bf1260`, passed
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50567372943) and
+[PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50567378468) CI.
 
-| Gap | Minimal controlled demo OPEN | Mature manager |
-| --- | --- | --- |
-| Fractional managed quantity | Blocker for a <=0.01-lot demo: current one unit = one lot throughout owner/journal/settlement; needs versioned domain, partial settlement and replay, not a serializer coefficient |
-| Real terminal behavior/latency | Blocker: fake-only tests do not establish execution/filling, permissions, scan latency or broker results |
-| Netting/existing exposure | Current initial policy requires empty requested-symbol books; no pure-OPEN guarantee against external trades; later ownership/allocation review needed |
-| Rejection/partial/requote/timeout | Typed end-to-end evidence/recovery still required; never silently retry an uncertain submit |
-| Verified CLOSE lifecycle | Required before unattended demo round trip; current work does not activate CLOSE/INOUT/B3E |
-| Public/user-facing TradeManager | Not present; private assembly is not an application-ready facade. Separate API/lifetime/scheduling review required without silent ABI changes |
+## 4. Priced execution and remaining orders
 
-No live/demo orders, credentials, account switching or terminal diagnostics were
-performed. No demo readiness is claimed. OPEN/CLOSE, fractional volumes, public
-facade and full fault campaign are future work gated by their reviewed contracts.
+| Mode | FOK / IOC | RETURN | DEAL price and deviation | Evidence |
+| --- | --- | --- | --- | --- |
+| MARKET (2) | Symbol mask | No | Neither key present | Embedded fake |
+| INSTANT (1) | Independent of mask | Yes | BUY ask / SELL bid and explicit points | Embedded fake |
+| REQUEST (0) | Independent of mask | Yes | BUY ask / SELL bid and explicit points, including zero | Embedded fake |
+| EXCHANGE (3) | Symbol mask | Yes | BUY ask / SELL bid, no deviation | Embedded fake |
+
+The application selects the expected mode. The same symbol object is used
+for two named capability reads around the tick. Both prices must be finite,
+positive and ordered. No future ticks or ticks older than two seconds. A new
+observation may confirm unchanged bid/ask at a nondecreasing timestamp.
+A changed price cannot replace the original request. REQUOTE (10004) and
+REJECT (10006) are distinct negative receipts; a new request always needs
+an explicit new identity. No market data or order retry inside the barrier.
+
+V4 inner DEAL adds binary64 bid/ask, tick milliseconds and optional deviation
+in points. The existing journal still stores the full request and receipt.
+V5 inner REMOVE / journal v10 references the preceding order, immutable result
+revision, position identity, direction, confirmed amount and remaining book.
+It reuses the same factory, admission, transport and recovery; only the
+verified order ticket is sent. Partial RETURN requires a result-bound order
+and deal, fresh order evidence in **one** of active/history and exact deal
+quantities. B3 opening provenance is unchanged. The final fill frontier
+(including late fills during REMOVE) is committed before the cancellation;
+a restart between the two transitions cannot repeat either broker command.
+
+The first replay test lost the REQUOTE code after restart. The session now
+decodes the existing JSON receipt, verifies the request echo and tickets and
+retains the original code. A second regression exposed a rejected REMOVE
+being misclassified as foreign exposure: replay now compares the still-live
+order with its parent and retains its exact remaining quantity. Both tests
+run in fresh Windows processes, including replays with no sends.
+
+## Remaining qualification
+
+- Isolated ownership does not imply exclusion of external traders. All
+  cooperating writers must share a stable journal/lease directory. Mixed
+  ownership, INOUT, unauditable history and ambiguous identity stay blocked.
+- A missing result or missing result-bound identities cannot authorize
+  settlement, a guessed cancellation target or a resend.
+- No terminal confirmation. No running terminal or installed MetaTrader5
+  module in the selected Python 3.11 environment during this checkpoint.
+  Fake evidence does not establish permissions, availability or latency at
+  a broker. No live/demo trades, credentials or account switches.
+- SDK, lifecycle, concurrency, installed-consumer checks and independent
+  review remain separate integration gates.

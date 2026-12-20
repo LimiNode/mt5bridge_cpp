@@ -73,6 +73,10 @@ inline bool reconciliation_descriptor_matches_graph(
                 if (graph.domain_revision(ObservationDomain::positions) == 0)
                     return false;
                 break;
+            case ReconciliationPredicateKind::broker_order_present:
+                if (graph.domain_revision(ObservationDomain::active_orders) == 0)
+                    return false;
+                [[fallthrough]];
             case ReconciliationPredicateKind::history_order_present:
             case ReconciliationPredicateKind::history_order_absent:
                 if (!predicate.history_window ||
@@ -102,6 +106,9 @@ inline bool reconciliation_descriptor_matches_graph(
         case ReconciliationPredicateKind::position_present:
         case ReconciliationPredicateKind::position_absent:
             present = contains(positions, predicate.ticket);
+            break;
+        case ReconciliationPredicateKind::broker_order_present:
+            present = contains(active_orders, predicate.ticket) || contains(history_orders, predicate.ticket);
             break;
         case ReconciliationPredicateKind::history_order_present:
         case ReconciliationPredicateKind::history_order_absent:
@@ -161,6 +168,9 @@ inline std::optional<EnvironmentConsistencyRequest> effective_dispatch_scope(
         case ReconciliationPredicateKind::position_absent:
             caller_scope.require_positions = true;
             break;
+        case ReconciliationPredicateKind::broker_order_present:
+            caller_scope.require_active_orders = true;
+            [[fallthrough]];
         case ReconciliationPredicateKind::history_order_present:
         case ReconciliationPredicateKind::history_order_absent:
             if (!predicate.history_window)

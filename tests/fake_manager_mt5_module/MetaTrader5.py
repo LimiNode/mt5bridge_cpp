@@ -10,6 +10,8 @@ from pathlib import Path
 _root = Path(os.environ["MT5BRIDGE_FAKE_SESSION"])
 _file = _root / "broker.json"
 _scenario = os.environ.get("MT5BRIDGE_FAKE_SCENARIO", "ok")
+_mode = int(os.environ.get("MT5BRIDGE_FAKE_MODE", 2))
+FAKE_SESSION_ONLY = True
 _book = (json.loads(_file.read_text(encoding="utf-8")) if _file.exists() else
          dict(requests=[], positions=[], orders=[], history=[], deals=[]))
 
@@ -55,10 +57,20 @@ def symbol_info(symbol):
         return dict(name=symbol, trade_mode=4, trade_exemode=2, order_mode=127,
                     filling_mode=3, volume_min=0.25, volume_max=100.0,
                     volume_step=0.25, volume_limit=0.0)
-    return dict(name=symbol, trade_mode=4, trade_exemode=2, order_mode=127,
-                filling_mode=1 if _scenario == "filling" else 3,
+    return dict(name=symbol if _scenario != "wrong-symbol" else "OTHER", trade_mode=4,
+                trade_exemode=2 if _scenario == "market" else _mode, order_mode=127,
+                filling_mode=1 if _scenario == "filling" else (0 if _mode in (0, 1) else 3),
                 volume_min=0.01, volume_max=100.0,
                 volume_step=0.001 if _scenario == "step" else 0.01, volume_limit=0.0)
+
+
+def symbol_info_tick(symbol):
+    if symbol != "EURUSD" or _scenario == "missing-tick":
+        return None
+    offset = {"future": 60_000, "stale": -60_000}.get(_scenario, 0)
+    bid = 1.21 if _scenario == "crossed" else 1.19
+    ask = {"price": 1.201, "nan": float("nan")}.get(_scenario, 1.2)
+    return dict(bid=bid, ask=ask, time_msc=time.time_ns() // 1_000_000 + offset)
 
 
 def _position(identity, side, volume, now, symbol):
@@ -85,6 +97,10 @@ def positions_total():
 
 
 def orders_get():
+    if _scenario == "wrong-order":
+        return [dict(row, ticket=row["ticket"] + 1) for row in _book["orders"]]
+    if _scenario == "wrong-rest":
+        return [dict(row, volume_current=0.01) for row in _book["orders"]]
     return _book["orders"]
 
 
@@ -137,6 +153,31 @@ def _fill(request, order, deal):
         commission=0.0, swap=0.0, fee=0.0, time_msc=now, comment=""))
 
 
+def _late_fill(amount):
+    """Execute a distinct deal of the same active order without another request."""
+    row, = _book["orders"]
+    position, = _book["positions"]
+    parent = _book["deals"][-1]
+    assert parent["order"] == row["ticket"]
+    now = time.time_ns() // 1_000_000
+    amount = Decimal(str(amount))
+    rest = Decimal(str(row["volume_current"])) - amount
+    assert rest >= 0
+    row["volume_current"] = float(rest)
+    if not rest:
+        _book["orders"].clear()
+        _book["history"].append(dict(row, state=4, time_done_msc=now))
+    volume = Decimal(str(position["volume"])) + (-amount if parent["entry"] else amount)
+    _book["positions"] = [dict(position, volume=float(volume), time_update_msc=now)] if volume else []
+    _book["deals"].append(dict(parent, ticket=parent["ticket"] + 1,
+                               time_msc=now, volume=float(amount)))
+    _save()
+
+
+if _scenario == "late-return" and _book["orders"]:
+    _late_fill(0.01)
+
+
 def order_send(request):
     """Count even malformed requests and failures; no retry is invisible to the audit."""
     _book["requests"].append(dict(request))
@@ -153,16 +194,38 @@ def order_send(request):
         return None
     if _scenario == "malformed":
         return {"retcode": 10009}
+    if request["action"] == 8:
+        row, = _book["orders"]
+        if request != {"action": 8, "order": row["ticket"]} or row["type_filling"] != 2:
+            raise RuntimeError("unqualified cancellation")
+        if _scenario == "racing-fill":
+            _late_fill(0.01)
+        if _scenario not in ("reject", "remove-pending"):
+            _book["orders"].clear()
+            _book["history"].append(dict(row, state=2, time_done_msc=time.time_ns() // 1_000_000))
+            _save()
+        if _scenario == "lost-remove":
+            os._exit(73)
+        return dict(retcode=10006 if _scenario == "reject" else 10009,
+                    order=row["ticket"], deal=0, retcode_external=0, request_id=71,
+                    volume=0.0, price=0.0, bid=0.0, ask=0.0, comment="fake", request=request)
     order = 7000 + 10 * len(_book["requests"])
     deal = order + 1
-    retcode = 10006 if _scenario == "reject" else 10009
+    retcode = {"reject": 10006, "requote": 10004}.get(_scenario, 10009)
     if retcode == 10009:
-        fill = dict(request, volume=0.01) if _scenario == "ioc-close" else request
+        fill = (dict(request, volume=0.01)
+                if _scenario in ("ioc-close", "return-partial") else request)
         _fill(fill, order, deal)
         if _scenario in ("split", "first"):
             first = _book["deals"][-1]
             first["volume"] = 0.01
             _book["deals"].append(dict(first, ticket=deal + 1, volume=0.02))
+        elif _scenario == "return-partial":
+            retcode = 10010
+            row = _book["history"].pop()
+            row.update(state=3, volume_initial=request["volume"], time_done_msc=0,
+                       volume_current=float(Decimal(str(request["volume"])) - Decimal("0.01")))
+            _book["orders"].append(row)
         elif _scenario == "ioc-close":
             retcode = 10010
             _book["history"][-1].update(state=2, volume_initial=request["volume"],
@@ -181,6 +244,12 @@ def order_send(request):
             os._exit(73)
     else:
         order = deal = 0
+    if _scenario == "wrong-echo":
+        request = dict(request, price=1.111)
+    if _scenario == "bool-ticket":
+        order = True
+    if _scenario == "rejection-with-fill":
+        retcode = 10006
     return dict(retcode=retcode, order=order, deal=deal, retcode_external=0,
                 request_id=71, volume=request["volume"], price=1.2, bid=1.19,
                 ask=1.2, comment="fake", request=request)

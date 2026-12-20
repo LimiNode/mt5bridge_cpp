@@ -57,17 +57,16 @@ bool supported_policy(const TypedManagedOpenIntent &intent,
                               MT5BRIDGE_SYMBOL_KNOWN_ORDER_MODE |
                               MT5BRIDGE_SYMBOL_KNOWN_TRADE_EXEMODE |
                               MT5BRIDGE_SYMBOL_KNOWN_FILLING_MODE;
-    // Only MARKET execution is supported: no price/deviation policy is inferred.
-    if ((symbol.known_fields & required) != required || symbol.trade_exemode != 2 ||
+    if ((symbol.known_fields & required) != required ||
+        symbol.trade_exemode != static_cast<std::uint32_t>(intent.execution) ||
         (symbol.order_mode & 1U) == 0 || (symbol.order_mode & ~127U) != 0 ||
-        (symbol.filling_mode & ~7U) != 0)
+        !valid_deal_policy(symbol.trade_exemode, static_cast<std::uint32_t>(intent.filling),
+                           symbol.filling_mode, intent.deviation_points.has_value()))
         return false;
     const bool side_allowed = symbol.trade_mode == 4 ||
         (symbol.trade_mode == 1 && intent.side == ManagedOpenSide::buy) ||
         (symbol.trade_mode == 2 && intent.side == ManagedOpenSide::sell);
-    const std::uint32_t filling_flag =
-        intent.filling == ManagedOpenFilling::fok ? 1U : 2U;
-    return side_allowed && (symbol.filling_mode & filling_flag) != 0;
+    return side_allowed;
 }
 
 } // namespace
@@ -84,7 +83,9 @@ ManagedOpenValidationResult validate_typed_managed_open(
         intent.logical_volume == 0 ||
         (intent.side != ManagedOpenSide::buy && intent.side != ManagedOpenSide::sell) ||
         (intent.filling != ManagedOpenFilling::fok &&
-         intent.filling != ManagedOpenFilling::ioc))
+         intent.filling != ManagedOpenFilling::ioc &&
+         (intent.filling != ManagedOpenFilling::return_order ||
+          intent.execution == ManagedExecution::market)))
         return reject(Status::invalid_intent);
     const auto server = bounded_identity(supplied.account.server);
     if (!valid_identity(server, sizeof(supplied.account.server)) ||
@@ -101,7 +102,10 @@ ManagedOpenValidationResult validate_typed_managed_open(
     if (!valid_identity(intent.symbol, sizeof(symbol.symbol)) ||
         !valid_identity(name, sizeof(symbol.symbol)) || name != intent.symbol)
         return reject(Status::invalid_symbol);
-    if (!supported_policy(intent, symbol))
+    const bool priced = intent.execution != ManagedExecution::market;
+    if (!supported_policy(intent, symbol) || supplied.quote.has_value() != priced ||
+        (priced && (intent.quantity_domain != ManagedQuantityDomain::nanolots ||
+                    !supplied.quote->valid())))
         return reject(Status::unsupported_policy);
     if ((symbol.known_fields & MT5BRIDGE_SYMBOL_KNOWN_VOLUME_LIMITS) == 0 ||
         !supplied.normalization.valid())

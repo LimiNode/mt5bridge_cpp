@@ -44,13 +44,15 @@ enum class RequestPayloadEncoding : std::uint32_t {
     opaque = 0,             ///< Legacy bytes; never infer a newer authority contract.
     typed_managed_open = 1, ///< Explicit v7 typed Market OPEN binding.
     typed_managed_close = 2, ///< A typed DEAL consuming one isolated position.
+    typed_managed_cancel = 3, ///< REMOVE of the proved live RETURN remainder only.
 };
 
 /// \brief Tests whether a request encoding discriminator is supported.
 inline constexpr bool valid_request_payload_encoding(RequestPayloadEncoding encoding) {
     return encoding == RequestPayloadEncoding::opaque ||
            encoding == RequestPayloadEncoding::typed_managed_open ||
-           encoding == RequestPayloadEncoding::typed_managed_close;
+           encoding == RequestPayloadEncoding::typed_managed_close ||
+           encoding == RequestPayloadEncoding::typed_managed_cancel;
 }
 
 /// \enum OperationState
@@ -106,6 +108,7 @@ struct ReconciliationDescriptor {
                 (predicate.ticket == 0 && predicate.correlation_id == 0))
                 return false;
             const bool history =
+                predicate.kind == ReconciliationPredicateKind::broker_order_present ||
                 predicate.kind == ReconciliationPredicateKind::history_order_present ||
                 predicate.kind == ReconciliationPredicateKind::history_order_absent ||
                 predicate.kind == ReconciliationPredicateKind::history_deal_present ||
@@ -128,6 +131,7 @@ struct ReconciliationDescriptor {
             case ReconciliationPredicateKind::active_order_absent:
             case ReconciliationPredicateKind::position_present:
             case ReconciliationPredicateKind::position_absent:
+            case ReconciliationPredicateKind::broker_order_present:
             case ReconciliationPredicateKind::history_order_present:
             case ReconciliationPredicateKind::history_order_absent:
             case ReconciliationPredicateKind::history_deal_present:
@@ -399,6 +403,9 @@ struct OperationRecord {
             (request_encoding == RequestPayloadEncoding::typed_managed_open &&
              (operation_kind != OperationKind::open ||
               settlement_mode != ManagedSettlementMode::legacy)) ||
+            (request_encoding == RequestPayloadEncoding::typed_managed_cancel &&
+             (operation_kind != OperationKind::cancel ||
+              settlement_mode != ManagedSettlementMode::legacy || !reconciliation_bindings.empty())) ||
             !valid_operation_state(operation_state) || !valid_journal_state(journal_state))
             return false;
         if (request_encoding == RequestPayloadEncoding::typed_managed_close) {
@@ -421,6 +428,11 @@ struct OperationRecord {
         }
         if (!valid_state_pair(journal_state, operation_state))
             return false;
+        if (request_encoding == RequestPayloadEncoding::opaque && reconciliation_descriptor) {
+            for (const auto &predicate : reconciliation_descriptor->predicates)
+                if (predicate.kind == ReconciliationPredicateKind::broker_order_present)
+                    return false;
+        }
         if (remainder_final &&
             (request_encoding == RequestPayloadEncoding::opaque ||
              operation_state != OperationState::partially_filled || !settled_volume ||

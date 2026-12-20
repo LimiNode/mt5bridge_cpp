@@ -25,6 +25,8 @@ class ManagedRuntime final : public ObservationProvider, public CurrentAccountPr
 
     /// \brief Captures the running generation, or zero when unavailable.
     ManagedRuntime();
+    /// \brief Revalidates the historical receipt without touching the terminal.
+    std::optional<std::uint32_t> receipt_code(const OperationRecord &record) const;
     /// \brief Collects a complete native batch, bracketing the reads with account probes.
     ObservationBatch collect(const ObservationCollectionRequest &request) override;
     /// \brief Runs the barrier and one-shot backend in one critical lane and GIL scope.
@@ -49,7 +51,7 @@ namespace mt5bridge::trade {
 /// \brief Outcomes distinguish a durable blocker from a broker refusal or pending evidence.
 enum class SessionStatus {
     unavailable, idle, prepared, blocked, invalid_intent, recovery_failed,
-    rejected, reconciling, partial, filled, conflict, closed
+    rejected, reconciling, partial, filled, conflict, closed, cancelled
 };
 
 /// \brief Logical quantities use the immutable request's units, not current broker metadata.
@@ -85,7 +87,11 @@ public:
     /// \brief Reduces only the proved remainder of the selected trade, in nanolots.
     MT5BRIDGE_SESSION_API SessionSnapshot close(
         std::uint64_t trade_id, std::uint64_t operation_id, std::uint64_t nanolots,
-        dispatch::ManagedOpenFilling filling);
+        dispatch::ManagedOpenFilling filling,
+        dispatch::ManagedExecution execution = dispatch::ManagedExecution::market,
+        std::optional<std::uint32_t> deviation_points = std::nullopt);
+    /// \brief Cancels only the live RETURN remainder of the preceding operation.
+    MT5BRIDGE_SESSION_API SessionSnapshot cancel(std::uint64_t trade_id, std::uint64_t operation_id);
     /// \brief Runs one observation-only reconciliation step.
     MT5BRIDGE_SESSION_API SessionSnapshot observe();
 
@@ -102,7 +108,8 @@ private:
     bool bind(const managed_trade::ManagedTradeState &state, ObservationWindow window);
     /// \brief Shared factory and unique publication path for OPEN and CLOSE commands.
     SessionSnapshot prepare(const OperationKey &key, const dispatch::TypedManagedOpenIntent &intent,
-                            std::optional<dispatch::ManagedPositionTarget> close);
+                            std::optional<dispatch::ManagedPositionTarget> close,
+                            std::optional<dispatch::ManagedRemainderTarget> cancel = std::nullopt);
     /// \brief Reconstructs one chronological trade chain without issuing a permit.
     SessionSnapshot restore_trade(const std::vector<OperationRecord> &records);
     /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.

@@ -63,7 +63,8 @@ private:
     static TypedManagedOpenRequestResult create(
         const OperationKey &key, const dispatch::TypedManagedOpenIntent &intent,
         const ManagedOpenCapabilitySnapshot &snapshot, const WindowsSingleWriterLease &lease,
-        std::optional<dispatch::ManagedPositionTarget> close);
+        std::optional<dispatch::ManagedPositionTarget> close,
+        std::optional<dispatch::ManagedRemainderTarget> cancel = std::nullopt);
 
     CanonicalManagedOpenRequest(dispatch::TypedManagedOpenBinding binding,
                                std::vector<std::uint8_t> payload,

@@ -290,7 +290,10 @@ MutationStatus ManagedTradeState::start_close(Volume volume) {
 }
 
 MutationStatus ManagedTradeState::start_cancel() {
-    if (pending_remainder_volume == 0 || !slice.can_start_next())
+    const auto remainder = slice.kind == OperationKind::close &&
+                           slice.state == OperationState::partially_filled && !slice.remainder_final
+        ? slice.requested_volume - slice.result_volume : pending_remainder_volume;
+    if (remainder == 0 || !slice.can_start_next())
         return slice.state == OperationState::ambiguous ? MutationStatus::ambiguous
                                                          : MutationStatus::invalid_state;
     auto candidate = *this;
@@ -300,19 +303,20 @@ MutationStatus ManagedTradeState::start_cancel() {
     candidate.slice.operation_id = this->slice.operation_id + 1;
     candidate.slice.kind = OperationKind::cancel;
     candidate.slice.state = OperationState::dispatching;
-    candidate.slice.requested_volume = pending_remainder_volume;
+    candidate.slice.requested_volume = remainder;
     candidate.slice.last_attempt_epoch = candidate.observation_epoch;
     return commit_candidate(this, std::move(candidate));
 }
 
 MutationStatus ManagedTradeState::restore_cancel_reconciliation(
     std::uint64_t operation_id, Volume requested_volume) {
-    if ((slice.kind != OperationKind::open ||
+    if (((slice.kind != OperationKind::open && slice.kind != OperationKind::close) ||
          (slice.state != OperationState::partially_filled &&
           slice.state != OperationState::filled)) ||
         operation_id == 0 || operation_id != slice.operation_id + 1 ||
         operation_id > plan.max_operations || requested_volume == 0 ||
         requested_volume < pending_remainder_volume ||
+        requested_volume < slice.requested_volume - slice.result_volume ||
         requested_volume >= slice.requested_volume)
         return MutationStatus::invalid_state;
 
@@ -498,7 +502,16 @@ MutationStatus ManagedTradeState::observe_pending_remainder(Volume volume) {
     return commit_candidate(this, std::move(candidate));
 }
 
-MutationStatus ManagedTradeState::observe_cancel_remainder(Volume volume) {
+MutationStatus ManagedTradeState::observe_cancel_remainder(Volume volume, bool reducing) {
+    if (reducing) {
+        if (slice.kind != OperationKind::cancel || slice.state != OperationState::submitting ||
+            !close_obligation.requested || pending_remainder_volume || !volume ||
+            volume > open_volume || volume > slice.requested_volume)
+            return MutationStatus::invalid_state;
+        auto candidate = *this;
+        candidate.open_volume -= volume;
+        return commit_candidate(this, std::move(candidate));
+    }
     if (slice.kind != OperationKind::cancel ||
         (slice.state != OperationState::submitting &&
          slice.state != OperationState::reconciling) ||

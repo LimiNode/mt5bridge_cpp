@@ -42,7 +42,9 @@ constexpr std::uint32_t kRequestEncodingFormatVersion = 7;
 /// \brief Typed records preserve terminal partial execution separately from volume.
 constexpr std::uint32_t kTerminalRemainderVersion = 8;
 /// \brief Exit consumption records carry the exact cumulative broker ticket set.
-constexpr std::uint32_t kFormatVersion = 9;
+constexpr std::uint32_t kExitDealVersion = 9;
+/// \brief Typed REMOVE has its own discriminator; no synthetic exit deals.
+constexpr std::uint32_t kFormatVersion = 10;
 constexpr std::array<char, 8> kEpochMagic{{'M', 'T', '5', 'E', 'P', 'C', '0', '1'}};
 constexpr std::uint32_t kEpochFormatVersion = 1;
 constexpr std::uint32_t kMaxReconciliationPredicates = 1U << 20;
@@ -412,7 +414,9 @@ std::optional<std::vector<std::uint8_t>> serialize_record(const OperationRecord 
     append_u32(result, record.request_encoding == RequestPayloadEncoding::opaque
                           ? kRequestEncodingFormatVersion :
                       record.request_encoding == RequestPayloadEncoding::typed_managed_open
-                          ? kTerminalRemainderVersion : kFormatVersion);
+                          ? kTerminalRemainderVersion :
+                      record.request_encoding == RequestPayloadEncoding::typed_managed_close
+                          ? kExitDealVersion : kFormatVersion);
     append_u64(result, static_cast<std::uint64_t>(body->size()));
     append_u64(result, checksum(*body));
     result.insert(result.end(), body->begin(), body->end());
@@ -430,7 +434,8 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     std::uint64_t expected_checksum = 0;
     if (!read_u32(bytes, offset, version) || !read_u64(bytes, offset, body_size) ||
         !read_u64(bytes, offset, expected_checksum) ||
-        (version != kFormatVersion && version != kTerminalRemainderVersion &&
+        (version != kFormatVersion && version != kExitDealVersion &&
+         version != kTerminalRemainderVersion &&
          version != kRequestEncodingFormatVersion &&
          version != kResultSourceAnchorFormatVersion &&
          version != kSettlementModeFormatVersion &&
@@ -502,7 +507,9 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     }
     const bool close = request_encoding ==
         static_cast<std::uint32_t>(RequestPayloadEncoding::typed_managed_close);
-    if (close != (version == kFormatVersion))
+    const bool cancel = request_encoding ==
+        static_cast<std::uint32_t>(RequestPayloadEncoding::typed_managed_cancel);
+    if (close != (version == kExitDealVersion) || cancel != (version == kFormatVersion))
         return std::nullopt;
     if (close) {
         std::uint32_t count = 0;

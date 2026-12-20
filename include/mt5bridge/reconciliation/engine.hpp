@@ -51,6 +51,7 @@ enum class ReconciliationPredicateKind {
     history_order_absent,  ///< A history order ticket must be absent in a window.
     history_deal_present,  ///< A history deal ticket must be observed.
     history_deal_absent,   ///< A history deal ticket must be absent in a window.
+    broker_order_present,  ///< Bound RETURN order in exactly one fresh active/history domain.
 };
 
 /// \enum ReconciliationTransition
@@ -427,6 +428,32 @@ public:
                 }
                 continue;
             }
+            case ReconciliationPredicateKind::broker_order_present: {
+                if (graph.domain_revision(ObservationDomain::active_orders) <=
+                        baseline.active_orders_revision() ||
+                    !graph.history_orders_covered(*predicate.history_window,
+                                                   baseline.history_orders_revision())) {
+                    ++result.pending_predicates;
+                    has_pending = true;
+                    continue;
+                }
+                const bool active = contains_ticket(active_orders, predicate.ticket);
+                const auto *done = find_ticket(history_orders, predicate.ticket);
+                const bool historical = done && graph.history_order_evidence_revision(predicate.ticket) >
+                    baseline.history_orders_revision();
+                if (historical && (active ||
+                     !has_field(done->known_fields, MT5BRIDGE_ORDER_KNOWN_TIME_DONE) ||
+                     !in_window(done->time_done_msc, *predicate.history_window))) {
+                    ++result.contradictory_predicates;
+                    has_contradiction = true;
+                } else if (active || historical) {
+                    ++result.satisfied_predicates;
+                } else {
+                    ++result.missing_predicates;
+                    has_missing = true;
+                }
+                continue;
+            }
             case ReconciliationPredicateKind::history_order_present:
             case ReconciliationPredicateKind::history_order_absent: {
                 const auto *record = find_ticket(history_orders, predicate.ticket);
@@ -573,6 +600,7 @@ private:
         case ReconciliationPredicateKind::active_order_absent:
         case ReconciliationPredicateKind::position_present:
         case ReconciliationPredicateKind::position_absent:
+        case ReconciliationPredicateKind::broker_order_present:
         case ReconciliationPredicateKind::history_order_present:
         case ReconciliationPredicateKind::history_order_absent:
         case ReconciliationPredicateKind::history_deal_present:
@@ -582,6 +610,7 @@ private:
             return false;
         }
         const bool history =
+            predicate.kind == ReconciliationPredicateKind::broker_order_present ||
             predicate.kind == ReconciliationPredicateKind::history_order_present ||
             predicate.kind == ReconciliationPredicateKind::history_order_absent ||
             predicate.kind == ReconciliationPredicateKind::history_deal_present ||
@@ -597,7 +626,8 @@ private:
             return false;
         if (history && predicate.history_window && !predicate.history_window->valid())
             return false;
-        if (absence && history && !predicate.history_window)
+        if (((absence && history) || predicate.kind == ReconciliationPredicateKind::broker_order_present) &&
+            !predicate.history_window)
             return false;
         if (predicate.baseline_present) {
             const bool expected_presence = !absence;

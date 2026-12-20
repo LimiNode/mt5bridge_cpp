@@ -122,7 +122,15 @@ OwnerStepResult PrivateTradeManager::prepare_created(
         pending->request_encoding != created.request_encoding ||
         pending->request_payload != created.request_payload)
         return {};
-    if (created.operation_kind == OperationKind::close) {
+    if (created.operation_kind == OperationKind::cancel) {
+        const auto removal = decode_typed_managed_open_binding(created.request_payload);
+        const auto parent = journal_.find({account_, created.key.trade_id, created.key.operation_id - 1});
+        if (!parent || !removal || !matches_return_source(*removal, *parent) ||
+            parent->remainder_final || parent->operation_state != OperationState::partially_filled ||
+            candidate.start_cancel() != managed_trade::MutationStatus::applied ||
+            candidate.slice.requested_volume != descriptor.requested_volume)
+            return {};
+    } else if (created.operation_kind == OperationKind::close) {
         if (!ManagedTradeOwner::start_close(candidate, descriptor.requested_volume))
             return {};
     } else if (candidate.start_open_slice(descriptor.requested_volume) !=
@@ -238,6 +246,9 @@ PrivateTradeManagerResult PrivateTradeManager::reconcile(bool trade_event_gap,
     if (check.status != PrivateTradeManagerStatus::ready)
         return check;
     OperationReconciliationWorker worker(journal_, key, coordinator_, collection_);
+    if (state.slice.kind == managed_trade::OperationKind::cancel)
+        return {PrivateTradeManagerStatus::owner_result,
+                owner_->settle_cancel_reconciliation(worker, trade_event_gap, deadline_expired)};
     if (state.slice.kind == managed_trade::OperationKind::close)
         return {PrivateTradeManagerStatus::owner_result,
                 owner_->settle_close_reconciliation(worker, trade_event_gap, deadline_expired)};

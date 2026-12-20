@@ -48,7 +48,7 @@ PyRef field(PyObject *object, const char *name) {
 /// \return True when the field is present and representable as uint64.
 bool read_uint64(PyObject *object, const char *name, std::uint64_t *value) {
     PyRef item(field(object, name));
-    if (!item || item.get() == Py_None || !PyLong_Check(item.get())) {
+    if (!item || !PyLong_CheckExact(item.get())) {
         PyErr_Clear();
         return false;
     }
@@ -68,7 +68,7 @@ bool read_uint64(PyObject *object, const char *name, std::uint64_t *value) {
 /// \return True when the field is present and representable as int32.
 bool read_int32(PyObject *object, const char *name, std::int32_t *value) {
     PyRef item(field(object, name));
-    if (!item || item.get() == Py_None || !PyLong_Check(item.get())) {
+    if (!item || !PyLong_CheckExact(item.get())) {
         PyErr_Clear();
         return false;
     }
@@ -104,7 +104,7 @@ bool read_uint32(PyObject *object, const char *name, std::uint32_t *value) {
 bool read_double(PyObject *object, const char *name) {
     PyRef item(field(object, name));
     if (!item || item.get() == Py_None ||
-        (!PyFloat_Check(item.get()) && !PyLong_Check(item.get()))) {
+        (!PyFloat_CheckExact(item.get()) && !PyLong_CheckExact(item.get()))) {
         PyErr_Clear();
         return false;
     }
@@ -189,6 +189,7 @@ BackendCallResult account_mismatch() {
 /// \return True when the operation is known not to require fill reconciliation.
 bool deterministic_rejection(std::uint32_t retcode) {
     switch (retcode) {
+    case 10004: // TRADE_RETCODE_REQUOTE: a new quote requires a new command.
     case 10006: // TRADE_RETCODE_REJECT
     case 10007: // TRADE_RETCODE_CANCEL
     case 10011: // TRADE_RETCODE_ERROR
@@ -233,12 +234,27 @@ PyRef json_compatible(PyObject *value);
 /// \brief Requires the nested request echo returned by `order_send`.
 /// \param result Borrowed result dictionary or namedtuple.
 /// \return True when `request` normalizes to a JSON object.
-bool validate_request_echo(PyObject *result) {
+bool validate_request_echo(PyObject *result, PyObject *expected) {
     PyRef request(field(result, "request"));
     if (!request || request.get() == Py_None)
         return false;
     PyRef normalized(json_compatible(request.get()));
-    return normalized && PyDict_Check(normalized.get());
+    if (!normalized || !PyDict_CheckExact(normalized.get()))
+        return false;
+    if (!expected)
+        return true;
+    // MT5 also echoes defaults for unset MqlTradeRequest fields. Check every
+    // transmitted primitive without allowing bool/int or int/float coercion.
+    PyObject *key = nullptr;
+    PyObject *value = nullptr;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(expected, &pos, &key, &value)) {
+        auto *echo = PyDict_GetItemWithError(normalized.get(), key);
+        if (!echo || Py_TYPE(echo) != Py_TYPE(value) ||
+            PyObject_RichCompareBool(echo, value, Py_EQ) != 1)
+            return false;
+    }
+    return true;
 }
 
 /// \brief Validates the bounded broker-request shape before `order_send`.
@@ -285,7 +301,7 @@ struct ValidatedResultFields {
     std::uint64_t deal = 0;
 };
 
-bool validate_result(PyObject *result, ValidatedResultFields *fields) {
+bool validate_result(PyObject *result, ValidatedResultFields *fields, PyObject *expected) {
     std::int32_t ignored_external = 0;
     std::uint32_t ignored_request_id = 0;
     if (!read_uint32(result, "retcode", &fields->retcode) ||
@@ -295,7 +311,8 @@ bool validate_result(PyObject *result, ValidatedResultFields *fields) {
         !read_uint64(result, "deal", &fields->deal) ||
         !read_double(result, "volume") || !read_double(result, "price") ||
         !read_double(result, "bid") || !read_double(result, "ask") ||
-        !read_text(result, "comment") || !validate_request_echo(result))
+        !read_text(result, "comment") || !validate_request_echo(result, expected) ||
+        (expected && deterministic_rejection(fields->retcode) && fields->deal))
         return false;
     return true;
 }
@@ -318,6 +335,7 @@ std::vector<ReconciliationBinding> extract_bindings(
         std::uint64_t broker_ticket = 0;
         switch (predicate.kind) {
         case ReconciliationPredicateKind::active_order_present:
+        case ReconciliationPredicateKind::broker_order_present:
         case ReconciliationPredicateKind::history_order_present:
             broker_ticket = fields.order;
             break;
@@ -414,6 +432,18 @@ std::optional<std::vector<std::uint8_t>> serialize_result(PyObject *result) {
     return std::vector<std::uint8_t>(text, text + std::char_traits<char>::length(text));
 }
 
+/// \brief Decodes the exact stored UTF-8 bytes under the caller's GIL.
+PyRef load_json(const std::vector<std::uint8_t> &bytes) {
+    if (bytes.empty() || bytes.size() > static_cast<std::size_t>(PY_SSIZE_T_MAX))
+        return PyRef();
+    PyRef json(PyImport_ImportModule("json"));
+    PyRef loads(json ? PyObject_GetAttrString(json.get(), "loads") : nullptr);
+    return PyRef(loads && PyCallable_Check(loads.get())
+        ? PyObject_CallFunction(loads.get(), "s#",
+              reinterpret_cast<const char *>(bytes.data()), static_cast<Py_ssize_t>(bytes.size()))
+        : nullptr);
+}
+
 } // namespace
 
 PyObject *decode_dispatch_request(const OperationRecord &record) {
@@ -430,14 +460,18 @@ PyObject *decode_dispatch_request(const OperationRecord &record) {
             return nullptr;
         }
         const auto &bytes = typed ? binding->request_json : record.request_payload;
-        if (bytes.empty() || bytes.size() > static_cast<std::size_t>(PY_SSIZE_T_MAX))
-            return nullptr;
-        PyRef json(PyImport_ImportModule("json"));
-        PyRef loads(json ? PyObject_GetAttrString(json.get(), "loads") : nullptr);
-        PyRef request(loads && PyCallable_Check(loads.get())
-            ? PyObject_CallFunction(loads.get(), "s#",
-                  reinterpret_cast<const char *>(bytes.data()), static_cast<Py_ssize_t>(bytes.size()))
-            : nullptr);
+        auto request = load_json(bytes);
+        if (binding && binding->cancel) {
+            std::uint64_t action = 0;
+            std::uint64_t ticket = 0;
+            if (!request || !PyDict_CheckExact(request.get()) || PyDict_Size(request.get()) != 2 ||
+                !read_uint64(request.get(), "action", &action) || action != 8 ||
+                !read_uint64(request.get(), "order", &ticket) || ticket != binding->cancel->order) {
+                PyErr_Clear();
+                return nullptr;
+            }
+            return request.release();
+        }
         if (!request || !validate_request_shape(request.get(), record)) {
             PyErr_Clear();
             return nullptr;
@@ -454,6 +488,9 @@ PyObject *decode_dispatch_request(const OperationRecord &record) {
             };
             auto *symbol = PyDict_GetItemString(request.get(), "symbol");
             auto *volume = PyDict_GetItemString(request.get(), "volume");
+            auto *price = PyDict_GetItemString(request.get(), "price");
+            const auto fields = 5 + binding->close.has_value() + binding->quote.has_value() +
+                                binding->deviation_points.has_value();
             Py_ssize_t length = 0;
             const char *text = symbol && PyUnicode_CheckExact(symbol)
                 ? PyUnicode_AsUTF8AndSize(symbol, &length) : nullptr;
@@ -463,7 +500,11 @@ PyObject *decode_dispatch_request(const OperationRecord &record) {
                 binding->broker_volume.units / binding->broker_volume.step_units,
                 binding->logical_volume);
             if (!PyDict_CheckExact(request.get()) ||
-                PyDict_Size(request.get()) != (binding->close ? 6 : 5) ||
+                PyDict_Size(request.get()) != fields ||
+                (binding->quote && (!price || !PyFloat_CheckExact(price) ||
+                    PyFloat_AS_DOUBLE(price) != (binding->side == 0 ? binding->quote->ask :
+                                                                       binding->quote->bid))) ||
+                (binding->deviation_points && !integer_equals("deviation", *binding->deviation_points)) ||
                 (binding->close && !integer_equals("position", binding->close->ticket)) ||
                 !integer_equals("action", 1) || !integer_equals("type", binding->side) ||
                 !integer_equals("type_filling", binding->filling) || !text || length < 0 ||
@@ -479,6 +520,20 @@ PyObject *decode_dispatch_request(const OperationRecord &record) {
         PyErr_Clear();
         return nullptr;
     }
+}
+
+std::optional<std::uint32_t> decode_managed_receipt(const OperationRecord &record) {
+    PyRef expected(decode_dispatch_request(record));
+    auto result = load_json(record.result_payload);
+    ValidatedResultFields fields;
+    if (record.request_encoding == RequestPayloadEncoding::opaque || !expected || !result ||
+        !validate_result(result.get(), &fields, expected.get()) ||
+        (record.operation_state == OperationState::rejected && !deterministic_rejection(fields.retcode)) ||
+        extract_bindings(record, fields) != record.reconciliation_bindings) {
+        PyErr_Clear();
+        return std::nullopt;
+    }
+    return fields.retcode;
 }
 
 std::optional<AccountKey> Mt5PythonAccountProbe::current_account() {
@@ -510,6 +565,10 @@ BackendCallResult Mt5PythonDispatchTransport::submit_checked(const OperationReco
         if (!order_send || !PyCallable_Check(order_send.get()))
             return transport_failure();
 
+        const bool typed = record.request_encoding != RequestPayloadEncoding::opaque;
+        PyRef expected(typed ? PyDict_Copy(request.get()) : nullptr);
+        if (typed && !expected)
+            return transport_failure();
         const auto current = account_probe_.current_account();
         if (!current || *current != record.key.account)
             return account_mismatch();
@@ -519,7 +578,7 @@ BackendCallResult Mt5PythonDispatchTransport::submit_checked(const OperationReco
             return transport_failure();
 
         ValidatedResultFields fields;
-        if (!validate_result(result.get(), &fields))
+        if (!validate_result(result.get(), &fields, expected.get()))
             return transport_failure();
         const auto raw = serialize_result(result.get());
         if (!raw || raw->empty())

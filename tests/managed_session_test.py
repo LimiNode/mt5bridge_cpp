@@ -17,12 +17,14 @@ def check(ok, *info):
         raise AssertionError(info)
 
 
-def child(root, action="open", scenario="ok", revision=0, mutation="", crash=False):
+def child(root, action="open", scenario="ok", revision=0, mutation="", crash=False,
+          mode=2, filling=1, deviation="-"):
     env = dict(os.environ, PYTHONHOME=HOME_PATH, PYTHONPATH=str(FAKE_MODULE),
                MT5BRIDGE_FAKE_SESSION=root, MT5BRIDGE_FAKE_SCENARIO=scenario,
-               MT5BRIDGE_MUTATION=mutation, PYTHONDONTWRITEBYTECODE="1")
+               MT5BRIDGE_MUTATION=mutation, MT5BRIDGE_FAKE_MODE=str(mode), PYTHONDONTWRITEBYTECODE="1")
     env["PATH"] = os.pathsep.join((HOME_PATH, env["PATH"]))
-    result = subprocess.run([EXE, root, action, str(revision), mutation], env=env,
+    result = subprocess.run([EXE, root, action, str(revision), mutation,
+                             str(mode), str(filling), str(deviation)], env=env,
                             timeout=12, capture_output=True, text=True, errors="replace")
     check(result.returncode == (73 if crash else 0), action, scenario, revision,
           result.returncode, result.stdout, result.stderr)
@@ -234,7 +236,137 @@ def missing_evidence():
         audit(root, 2)
 
 
+def returned(mode, deviation):
+    """Partial and full late execution on both sides of the isolated trade."""
+    opts = dict(mode=mode, deviation=deviation, filling=2)
+    for closing in (False, True):
+        with tempfile.TemporaryDirectory() as root:
+            if closing:
+                check(child(root, "nano:30000000", **opts)[-1][0] == "filled")
+            action = "close:2:30000000" if closing else "nano:30000000"
+            row = child(root, action, "return-partial", **opts)[-1]
+            check(row[0] == "partial" and row[4:7] == [
+                "10000000", "20000000" if closing else "10000000", "20000000"], row)
+            check(child(root, "recover", **opts)[-1][:7] == row[:7], row)
+            check(child(root, "close:3:10000000", **opts)[0][0] == "blocked")
+            increase = child(root, "recover", "late-return", **opts)[-1]
+            check(increase[0] == "partial" and increase[4:7] == [
+                "20000000", "10000000" if closing else "20000000", "10000000"], increase)
+            final = child(root, "recover", "late-return", **opts)[-1]
+            check(final[0] == ("closed" if closing else "filled") and
+                  final[4:7] == ["30000000", "0" if closing else "30000000", "0"], final)
+            check(child(root, "recover", **opts)[-1][:7] == final[:7], final)
+            audit(root, 2 if closing else 1)
+
+
+def cancel(mode, deviation, closing=False, scenario="ok", revision=0):
+    """Cancel only the broker-bound remainder. Restart between both terminal CASes."""
+    opts = dict(mode=mode, deviation=deviation, filling=2)
+    with tempfile.TemporaryDirectory() as root:
+        if closing:
+            check(child(root, "nano:30000000", **opts)[-1][0] == "filled")
+        action = "close:2:30000000" if closing else "nano:30000000"
+        row = child(root, action, "return-partial", **opts)[-1]
+        check(row[0] == "partial", row)
+        op = 3 if closing else 2
+        command = f"cancel:{op}"
+        crash = bool(revision) or scenario in ("entered", "lost-remove")
+        result = child(root, command, scenario, revision=revision, crash=crash, **opts)
+        calls = op - 1 if revision and revision <= 8 else op
+        requests = audit(root, calls)
+        if calls == op:
+            check(requests[-1] == dict(action=8, order=7020 if closing else 7010), requests)
+        replay = child(root, "recover", **opts)[-1]
+        duplicate = child(root, command, **opts)[-1]
+        audit(root, calls)
+        if scenario in ("remove-pending", "none", "entered", "reject") or (revision and revision <= 8):
+            expected = "rejected" if scenario == "reject" else (
+                "blocked" if revision and revision <= 6 else "reconciling")
+            check(replay[0] == expected, replay)
+            if scenario == "reject":
+                check(replay[5:8] == ["20000000" if closing else "10000000", "20000000", "10006"], replay)
+            check(duplicate[0] not in ("filled", "closed", "cancelled"), duplicate)
+            return
+        if result:
+            check(result[-1][0] == "cancelled", result)
+        amount = 10000000 if closing == (scenario == "racing-fill") else 20000000
+        check(replay[0] == "cancelled" and replay[5:7] == [str(amount), "0"], replay)
+        check(duplicate[:7] == replay[:7], duplicate)
+        final = child(root, f"close:{op + 1}:{amount}", **opts)[-1]
+        check(final[0] == "closed", final)
+        check(child(root, "recover", **opts)[-1][0] == "closed")
+        audit(root, op + 1)
+
+
+def cancellation_matrix():
+    for mode, deviation in ((1, 7), (0, 0), (3, "-")):
+        for closing in (False, True):
+            for scenario in ("ok", "racing-fill"):
+                cancel(mode, deviation, closing, scenario)
+    for scenario in ("lost-remove", "entered", "none", "reject", "remove-pending"):
+        cancel(3, "-", scenario=scenario)
+    cancel(3, "-", closing=True, scenario="reject")
+    for revision in (1, 7, 8, 9, 12, 13):
+        cancel(3, "-", scenario="racing-fill", revision=revision)
+    opts = dict(mode=3, filling=2)
+    for mutation in ("wrong-order", "wrong-rest", "lease", "ticket", "denied", "account"):
+        with tempfile.TemporaryDirectory() as root:
+            check(child(root, "nano:30000000", "return-partial", **opts)[-1][0] == "partial")
+            refused = child(root, "cancel:2", mutation=mutation, **opts)[0]
+            check(refused[0] in ("blocked", "conflict"), mutation, refused)
+            audit(root, 1)
+
+
+def execution(mode, deviation):
+    """Audit the mapping at the broker and replay the same immutable identities."""
+    for filling in (0, 1, 2):
+        opts = dict(mode=mode, deviation=deviation, filling=filling)
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "nano:30000000", **opts)[-1]
+            check(row[:6] == ["filled", "7", "1", "30000000", "30000000", "30000000"], row)
+            check(child(root, "nano:20000000", **opts)[0][0] == "conflict")
+            check(child(root, "next:10000000", **opts)[0][0] == "blocked")
+            check(child(root, "close:2:30000000", **opts)[-1][0] == "closed")
+            check(child(root, "recover", **opts)[-1][0] == "closed")
+            opened, closed = audit(root, 2)
+            expected = dict(action=1, type=0, type_filling=filling, volume=0.03,
+                            symbol="EURUSD", price=1.2)
+            if deviation != "-":
+                expected["deviation"] = deviation
+            check(opened == expected, opened)
+            check(closed == dict(expected, type=1, price=1.19, position=7110), closed)
+    for mutation in ("wrong-symbol", "future", "stale", "crossed", "price", "nan",
+                     "missing-tick", "market"):
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "sell:30000000", mutation=mutation, **opts)[0]
+            check(row[0] == "blocked" and row[-1] == "0", mutation, row)
+            audit(root, 0)
+    for scenario, code in (("requote", "10004"), ("reject", "10006"), ("none", "0")):
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "nano:30000000", scenario, **opts)[0]
+            check(row[0] == ("reconciling" if code == "0" else "rejected") and row[-2] == code, row)
+            replay = child(root, "nano:30000000", **opts)[0]
+            check(replay[0] == row[0] and replay[-2] == code, row, replay)
+            audit(root, 1)
+    for malformed in ("wrong-echo", "bool-ticket", "rejection-with-fill"):
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "nano:30000000", malformed, **opts)[0]
+            check(row[0] == "reconciling" and row[-2] == "0", malformed, row)
+            check(child(root, "recover", **opts)[-1][0] == "reconciling")
+            audit(root, 1)
+
+
 if __name__ == "__main__":
+    if sys.argv[3:] == ["cancel"]:
+        cancellation_matrix()
+        sys.exit(0)
+    if sys.argv[3:] == ["execution"]:
+        execution(1, 7)
+        execution(0, 0)
+        execution(3, "-")
+        for mode, deviation in ((1, 7), (0, 0), (3, "-")):
+            returned(mode, deviation)
+        sys.exit(0)
     round_trip()
     close_failures()
     missing_evidence()

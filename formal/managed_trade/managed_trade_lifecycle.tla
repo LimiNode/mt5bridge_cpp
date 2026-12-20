@@ -11,7 +11,7 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS TargetVolume, MaxSliceVolume, MaxOperations, MaxObservationEpoch
 
 PlanStates == {"running", "stopped"}
-OperationKinds == {"none", "open", "close", "cancel"}
+OperationKinds == {"none", "open", "close", "cancel", "cancel_close"}
 OperationStates == {"idle", "dispatching", "submitting", "reconciling",
                     "partially_filled", "terminal_partial", "filled", "cancelled", "rejected",
                     "ambiguous"}
@@ -92,6 +92,7 @@ StartOpenSlice(volume) ==
 StartClose(volume) ==
     /\ closeObligation
     /\ ~(operationKind = "close" /\ operationState = "partially_filled")
+    /\ ~(operationKind = "cancel_close" /\ operationState = "rejected")
     /\ ~obligationSatisfied
     /\ CanStartOperation
     /\ (operationKind = "none" \/ operationState # "ambiguous")
@@ -111,15 +112,18 @@ StartClose(volume) ==
                     pendingRemainderVolume, closeObligation,
                     obligationSatisfied, observationEpoch>>
 
+CancelClose == operationKind = "close" /\ operationState = "partially_filled"
+
 StartCancel ==
-    /\ pendingRemainderVolume > 0
+    /\ (pendingRemainderVolume > 0 \/ CancelClose)
     /\ CanStartOperation
     /\ (operationKind = "none" \/ operationState # "ambiguous")
     /\ operationId < MaxOperations
     /\ operationId' = operationId + 1
-    /\ operationKind' = "cancel"
+    /\ operationKind' = IF CancelClose THEN "cancel_close" ELSE "cancel"
     /\ operationState' = "dispatching"
-    /\ operationVolume' = pendingRemainderVolume
+    /\ operationVolume' = IF CancelClose THEN operationVolume - resultVolume
+                          ELSE pendingRemainderVolume
     /\ resultVolume' = 0
     /\ brokerOutcome' = "none"
     /\ sendCount' = 0
@@ -130,7 +134,7 @@ StartCancel ==
 
 EnterSubmitting ==
     /\ operationState = "dispatching"
-    /\ operationKind \in {"open", "close", "cancel"}
+    /\ operationKind \in {"open", "close", "cancel", "cancel_close"}
     /\ operationState' = "submitting"
     /\ UNCHANGED <<planState, sliceCount, openVolume,
                     pendingRemainderVolume, closeObligation,
@@ -154,7 +158,7 @@ BrokerFill(volume) ==
 
 BrokerCancelAccepted ==
     /\ operationState = "submitting"
-    /\ operationKind = "cancel"
+    /\ operationKind \in {"cancel", "cancel_close"}
     /\ operationState' = "reconciling"
     /\ resultVolume' = 0
     /\ brokerOutcome' = "full"
@@ -167,7 +171,7 @@ BrokerCancelAccepted ==
 
 BrokerReject ==
     /\ operationState = "submitting"
-    /\ operationKind \in {"open", "close", "cancel"}
+    /\ operationKind \in {"open", "close", "cancel", "cancel_close"}
     /\ operationState' = "reconciling"
     /\ resultVolume' = 0
     /\ brokerOutcome' = "rejected"
@@ -180,7 +184,7 @@ BrokerReject ==
 
 BrokerUnknown ==
     /\ operationState = "submitting"
-    /\ operationKind \in {"open", "close", "cancel"}
+    /\ operationKind \in {"open", "close", "cancel", "cancel_close"}
     /\ operationState' = "reconciling"
     /\ resultVolume' = 0
     /\ brokerOutcome' = "unknown"
@@ -295,8 +299,12 @@ ReconcileCloseUnknown ==
                     lastAttemptEpoch, operationId, operationKind,
                     operationVolume, resultVolume, brokerOutcome, sendCount>>
 
-ReconcileCancelFull ==
-    /\ operationKind = "cancel"
+ReconcileCancelFull(lateExit) ==
+    /\ operationKind \in {"cancel", "cancel_close"}
+    /\ IF operationKind = "cancel_close"
+       THEN lateExit < operationVolume /\ lateExit < openVolume
+       ELSE lateExit = 0
+    /\ openVolume' = openVolume - lateExit
     /\ operationState = "reconciling"
     /\ brokerOutcome = "full"
     /\ operationState' = "cancelled"
@@ -304,13 +312,13 @@ ReconcileCancelFull ==
     /\ obligationSatisfied' =
         (obligationSatisfied \/
          (closeObligation /\ openVolume = 0))
-    /\ UNCHANGED <<planState, sliceCount, openVolume, closeObligation,
+    /\ UNCHANGED <<planState, sliceCount, closeObligation,
                     observationEpoch,
                     lastAttemptEpoch, operationId, operationKind,
                     operationVolume, resultVolume, brokerOutcome, sendCount>>
 
 ReconcileCancelRejected ==
-    /\ operationKind = "cancel"
+    /\ operationKind \in {"cancel", "cancel_close"}
     /\ operationState = "reconciling"
     /\ brokerOutcome = "rejected"
     /\ operationState' = "rejected"
@@ -321,7 +329,7 @@ ReconcileCancelRejected ==
                     operationVolume, resultVolume, brokerOutcome, sendCount>>
 
 ReconcileCancelUnknown ==
-    /\ operationKind = "cancel"
+    /\ operationKind \in {"cancel", "cancel_close"}
     /\ operationState = "reconciling"
     /\ brokerOutcome = "unknown"
     /\ operationState' = "ambiguous"
@@ -435,7 +443,7 @@ LifecycleNext ==
     \/ FinalizePartialRemainder
     \/ ReconcileCloseRejected
     \/ ReconcileCloseUnknown
-    \/ ReconcileCancelFull
+    \/ \E lateExit \in 0..TargetVolume : ReconcileCancelFull(lateExit)
     \/ ReconcileCancelRejected
     \/ ReconcileCancelUnknown
     \/ \E volume \in 1..TargetVolume : ObservePendingRemainder(volume)

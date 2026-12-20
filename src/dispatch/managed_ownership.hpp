@@ -10,6 +10,13 @@
 
 namespace mt5bridge::dispatch {
 
+/// \brief Disposition of a result-bound RETURN order in a complete broker image.
+enum class ManagedOrderEvidence { inconsistent, active, filled, cancelled };
+
+/// \brief Requires matching type, symbol, position and exact remaining volume.
+ManagedOrderEvidence return_order_evidence(const OperationRecord &record,
+    const ObservationBatch &batch, std::uint64_t position_id, std::uint64_t executed);
+
 /// \brief Fenced publication and reload in one manager-owned durable namespace.
 class ManagedOwnership final {
 public:

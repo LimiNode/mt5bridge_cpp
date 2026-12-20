@@ -46,6 +46,7 @@ const char *name(SessionStatus status) {
     case SessionStatus::filled: return "filled";
     case SessionStatus::conflict: return "conflict";
     case SessionStatus::closed: return "closed";
+    case SessionStatus::cancelled: return "cancelled";
     }
     throw std::runtime_error("unknown session status");
 }
@@ -72,7 +73,9 @@ void mutate(WindowsSingleWriterLease &lease, const std::string &mutation) {
 }
 
 /// \brief Runs exactly one caller command then a bounded observation step.
-void run(const std::filesystem::path &root, const std::string &action, const std::string &mutation) {
+void run(const std::filesystem::path &root, const std::string &action, const std::string &mutation,
+         dispatch::ManagedExecution mode, dispatch::ManagedOpenFilling filling,
+         std::optional<std::uint32_t> deviation) {
     const AccountKey account{"Manager-Demo", 424242};
     ManagedSession session(root / "journal", account);
     ManagedSession::observe_commits(on_commit);
@@ -83,18 +86,20 @@ void run(const std::filesystem::path &root, const std::string &action, const std
     if (action == "open") {
         trace(session.open(7, {account, "EURUSD", dispatch::ManagedOpenSide::buy,
                               1, dispatch::ManagedOpenFilling::ioc}));
+    } else if (action.rfind("cancel:", 0) == 0) {
+        trace(session.cancel(7, std::stoull(action.substr(7))));
     } else if (action.rfind("close:", 0) == 0) {
         const auto split = action.find(':', 6);
         trace(session.close(7, std::stoull(action.substr(6, split - 6)),
-                            std::stoull(action.substr(split + 1)), dispatch::ManagedOpenFilling::ioc));
+                            std::stoull(action.substr(split + 1)), filling, mode, deviation));
     } else if (action.rfind("nano:", 0) == 0 || action.rfind("sell:", 0) == 0 ||
                action.rfind("next:", 0) == 0) {
         const auto sell = action.rfind("sell:", 0) == 0;
         const auto next = action.rfind("next:", 0) == 0;
         trace(session.open(next ? 8 : 7, {account, "EURUSD", sell ? dispatch::ManagedOpenSide::sell :
                                                     dispatch::ManagedOpenSide::buy,
-                              std::stoull(action.substr(5)), dispatch::ManagedOpenFilling::ioc,
-                              dispatch::ManagedQuantityDomain::nanolots}));
+                              std::stoull(action.substr(5)), filling,
+                              dispatch::ManagedQuantityDomain::nanolots, mode, deviation}));
     } else {
         trace(session.recover());
     }
@@ -104,10 +109,21 @@ void run(const std::filesystem::path &root, const std::string &action, const std
 
 /// \brief Child process entry point. The Python parent owns the isolated test tree.
 int main(int argc, char **argv) try {
-    if (argc != 5 || mt5bridge_initialize(nullptr) != 0)
+    if (argc != 8 || mt5bridge_initialize(nullptr) != 0)
         return 2;
+    const auto gil = PyGILState_Ensure();
+    const auto fake = PyRun_SimpleString(
+        "import MetaTrader5 as mt5\nif mt5.FAKE_SESSION_ONLY is not True: raise RuntimeError()");
+    PyGILState_Release(gil);
+    if (fake != 0)
+        return 5;
     crash_revision = std::stoull(argv[3]);
-    run(std::filesystem::u8path(argv[1]), argv[2], argv[4]);
+    std::optional<std::uint32_t> deviation;
+    if (std::string(argv[7]) != "-")
+        deviation = std::stoul(argv[7]);
+    run(std::filesystem::u8path(argv[1]), argv[2], argv[4],
+        static_cast<dispatch::ManagedExecution>(std::stoul(argv[5])),
+        static_cast<dispatch::ManagedOpenFilling>(std::stoi(argv[6])), deviation);
     return mt5bridge_shutdown() == 0 ? 0 : 3;
 } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

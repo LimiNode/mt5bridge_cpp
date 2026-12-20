@@ -106,7 +106,8 @@ public:
 
 #if defined(MT5BRIDGE_INTERNAL_TESTING)
     /// \brief Installs a thread-local observer in the DLL's test journal build.
-    static MT5BRIDGE_SESSION_API void observe_commits(void (*hook)(const OperationRecord &));
+    static MT5BRIDGE_SESSION_API void observe_commits(
+        void (*hook)(const OperationRecord &), void (*opening)(const char *));
 
     /// \brief Test-only boundary between complete preparation and fresh admission.
     std::function<void(WindowsSingleWriterLease &)> after_prepare;

@@ -84,8 +84,9 @@ ManagedSession::ManagedSession(std::filesystem::path directory, AccountKey accou
 ManagedSession::~ManagedSession() = default;
 
 #if defined(MT5BRIDGE_INTERNAL_TESTING)
-void ManagedSession::observe_commits(void (*hook)(const OperationRecord &)) {
+void ManagedSession::observe_commits(void (*hook)(const OperationRecord &), void (*opening)(const char *)) {
     WindowsSingleWriterLeaseTestAccess::after_commit = hook;
+    WindowsSingleWriterLeaseTestAccess::after_opening_write = opening;
 }
 #endif
 
@@ -371,7 +372,7 @@ SessionSnapshot ManagedSession::cancel(std::uint64_t trade_id, std::uint64_t ope
         const auto &batch = fresh.sample->batch();
         const auto target = ownership_.inspect(chain_, batch);
         if (!target || !target->valid() || target->remaining != previous.open ||
-            dispatch::return_order_evidence(parent, batch, target->identifier, parent.settled_volume) !=
+            dispatch::managed_order_evidence(parent, batch, target->identifier, parent.settled_volume) !=
                 dispatch::ManagedOrderEvidence::active)
             return snapshot(Status::conflict);
         const dispatch::ManagedRemainderTarget cancel_target{
@@ -487,7 +488,7 @@ SessionSnapshot ManagedSession::submit(const OperationRecord &prepared) {
             if (!checked || checked->identifier != binding->cancel->identifier ||
                 checked->ticket != binding->cancel->position_ticket || checked->remaining != binding->cancel->open ||
                 !dispatch::matches_return_source(*binding, chain_.back()) ||
-                dispatch::return_order_evidence(chain_.back(), batch, checked->identifier,
+                dispatch::managed_order_evidence(chain_.back(), batch, checked->identifier,
                                                  binding->cancel->executed) !=
                     dispatch::ManagedOrderEvidence::active)
                 return snapshot(Status::conflict);

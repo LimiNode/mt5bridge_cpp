@@ -21,6 +21,15 @@ using namespace mt5bridge::trade;
 /// \brief Revision after which to terminate without running destructors.
 std::uint64_t crash_revision = 0;
 
+/// \brief Optional stop between the journal receipt and the OPEN settlement CAS.
+std::string opening_boundary;
+
+/// \brief Stop only on a real durable B3 write, not an idempotent read.
+void on_opening_write(const char *stage) {
+    if (opening_boundary == stage)
+        std::_Exit(73);
+}
+
 /// \brief Stops after the real journal CAS, before returning to the state machine.
 void on_commit(const OperationRecord &record) {
     std::cerr << "commit " << record.key.operation_id << ':' << record.revision
@@ -78,7 +87,7 @@ void run(const std::filesystem::path &root, const std::string &action, const std
          std::optional<std::uint32_t> deviation) {
     const AccountKey account{"Manager-Demo", 424242};
     ManagedSession session(root / "journal", account);
-    ManagedSession::observe_commits(on_commit);
+    ManagedSession::observe_commits(on_commit, on_opening_write);
     if (!mutation.empty())
         session.after_prepare = [&](auto &lease) { mutate(lease, mutation); };
     if (action == "before")
@@ -117,7 +126,10 @@ int main(int argc, char **argv) try {
     PyGILState_Release(gil);
     if (fake != 0)
         return 5;
-    crash_revision = std::stoull(argv[3]);
+    if (std::string(argv[3]).rfind("opening:", 0) == 0)
+        opening_boundary = std::string(argv[3]).substr(8);
+    else
+        crash_revision = std::stoull(argv[3]);
     std::optional<std::uint32_t> deviation;
     if (std::string(argv[7]) != "-")
         deviation = std::stoul(argv[7]);

@@ -83,6 +83,11 @@ def _position(identity, side, volume, now, symbol):
 
 
 def positions_get():
+    if _scenario == "type-missing":
+        return [{key: value for key, value in row.items() if key != "type"}
+                for row in _book["positions"]]
+    if _scenario == "first":
+        return [dict(row, volume=0.01) for row in _book["positions"]]
     if _scenario == "ticket":
         return [dict(row, ticket=row["ticket"] + 777) for row in _book["positions"]]
     if _scenario == "external":
@@ -111,12 +116,19 @@ def orders_total():
 
 
 def history_orders_get(start, end):
+    if _scenario == "foreign-order":
+        return [dict(row, symbol="GBPUSD") for row in _book["history"]]
+    if _scenario == "wrong-policy":
+        return [dict(row, type_filling=2) for row in _book["history"]]
     if _scenario == "late-signal" and not (_root / "history.ready").exists():
         return []
     return [] if _scenario == "late" else _book["history"]
 
 
 def history_deals_get(start, end):
+    if _scenario == "entry-missing":
+        return [{key: value for key, value in row.items() if key != "entry"}
+                for row in _book["deals"]]
     if _scenario == "late-signal" and not (_root / "history.ready").exists():
         return []
     if _scenario == "late-close":

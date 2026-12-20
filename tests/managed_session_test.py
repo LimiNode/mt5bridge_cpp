@@ -134,6 +134,36 @@ def quantities():
             audit(root, 1)
 
 
+def publication_interruptions():
+    for boundary in ("fact", "prepare", "publish"):
+        with tempfile.TemporaryDirectory() as root:
+            child(root, "nano:30000000", "split", revision="opening:" + boundary, crash=True)
+            audit(root, 1)
+            for action in ("recover", "nano:30000000"):
+                row = child(root, action, "reverse")[-1]
+                check(row[:6] == ["filled", "7", "1", "30000000", "30000000", "30000000"], row)
+                audit(root, 1)
+            check(child(root, "close:2:30000000")[-1][0] == "closed")
+            audit(root, 2)
+
+
+def incomplete_evidence():
+    # A result-bound deal proves neither a matching order nor the current position.
+    for scenario in ("external", "extra", "type-missing", "foreign-order", "wrong-policy"):
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "nano:30000000", scenario)[-1]
+            check(row[0] in ("reconciling", "conflict") and row[5] == "0", scenario, row)
+            check(child(root, "recover")[-1][0] == "filled")
+            audit(root, 1)
+    for scenario in ("type-missing", "entry-missing", "foreign-order", "wrong-policy"):
+        with tempfile.TemporaryDirectory() as root:
+            check(child(root, "nano:30000000")[-1][0] == "filled")
+            recovered = child(root, "recover", scenario)[-1]
+            check(recovered[0] == "conflict", scenario, recovered)
+            child(root, "close:2:10000000", scenario)
+            audit(root, 1)
+
+
 def round_trip():
     for opening in ("nano", "sell"):
         for margin in ("ok", "netting"):
@@ -367,6 +397,8 @@ if __name__ == "__main__":
         for mode, deviation in ((1, 7), (0, 0), (3, "-")):
             returned(mode, deviation)
         sys.exit(0)
+    publication_interruptions()
+    incomplete_evidence()
     round_trip()
     close_failures()
     missing_evidence()

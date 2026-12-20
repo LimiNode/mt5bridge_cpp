@@ -127,6 +127,7 @@ target_link_libraries(mt5bridge_typed_managed_open_validation PRIVATE mt5bridge:
 
 if(BUILD_TESTING)
     target_compile_definitions(mt5bridge_journal PRIVATE MT5BRIDGE_LEASE_TEST_HOOKS)
+    target_compile_definitions(mt5bridge_managed_trade_owner PRIVATE MT5BRIDGE_LEASE_TEST_HOOKS)
     add_executable(mt5bridge_reconciliation_graph_test tests/reconciliation_graph_test.cpp)
     target_link_libraries(mt5bridge_reconciliation_graph_test PRIVATE mt5bridge::client)
     add_test(NAME mt5bridge_reconciliation_graph

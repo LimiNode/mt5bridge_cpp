@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from collections import namedtuple
 from decimal import Decimal
 from pathlib import Path
 
@@ -280,6 +281,15 @@ def order_send(request):
         order = True
     if _scenario == "rejection-with-fill":
         retcode = 10006
-    return dict(retcode=retcode, order=order, deal=deal, retcode_external=0,
-                request_id=71, volume=request["volume"], price=1.2, bid=1.19,
-                ask=1.2, comment="fake", request=request)
+    if _scenario == "foreign-echo":
+        request = dict(request, position=98765)
+    if _scenario == "named":
+        echo = dict(action=0, magic=0, order=0, symbol="", volume=0.0, price=0.0,
+                    stoplimit=0.0, sl=0.0, tp=0.0, deviation=0, type=0, type_filling=0,
+                    type_time=0, expiration=0, comment="", position=0, position_by=0)
+        echo.update(request)
+        request = namedtuple("TradeRequest", echo)(**echo)
+    result = dict(retcode=retcode, order=order, deal=deal, retcode_external=0,
+                  request_id=71, volume=_book["requests"][-1]["volume"], price=1.2, bid=1.19,
+                  ask=1.2, comment="fake", request=request)
+    return namedtuple("OrderSendResult", result)(**result) if _scenario == "named" else result

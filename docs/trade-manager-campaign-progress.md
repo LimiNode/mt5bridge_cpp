@@ -200,6 +200,64 @@ the installed DLL. A refused second trade also used to suppress ongoing
 observation of the first. Command status and retained trade status now
 have separate fields, including after a late fill.
 
+[Draft #92](https://github.com/LimiNode/mt5bridge_cpp/pull/92), commit
+`e2c15436bacc23e1e73849af1adc8b5a7cba669d`, passed
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50572656032) and
+[PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50572661903) CI:
+4/4 including 55/55 Windows tests for each run. The same checks on #88–90
+ran 52 tests per workflow and #91 ran 54.
+
+## 6. Qualification and reproduction
+
+The [installed example](../examples/managed_trade_example.cpp) printed
+the following identities from the file-backed broker (separate child processes).
+The ticket column is the current position ticket, not the deal ticket.
+
+| Action | Trade/op | Order/deal | Position identifier / ticket | Open nanolots | Calls |
+| --- | --- | --- | --- | ---: | ---: |
+| OPEN | 7/1 | 7010/7011 | 7010 / 7110 | 30000000 | 1 |
+| CLOSE | 7/2 | 7020/7021 | 7010 / 7110 | 20000000 | 2 |
+| restart, repeat 7/2 | 7/2 | 7020/7021 | 7010 / 7110 | 20000000 | 2 |
+| CLOSE | 7/3 | 7030/7031 | 7010 / absent | 0 | 3 |
+| restart, next OPEN | 8/1 | 7040/7041 | 7040 / 7140 | 10000000 | 4 |
+
+No new ownership database was added. The immutable request records the grid,
+price policy, observed quote and, where relevant, the position target or
+RETURN source. The existing journal retains the terminal partial bit because
+the same execution amount can have an active or cancelled remainder. CLOSE
+stores its exact consumed deal set because a scalar cannot detect ticket
+substitution. B3A facts and B3C allocation files retain the opening lineage.
+Worker handles, events, callbacks, proofs and admission permits never persist.
+
+Qualification findings and reproducible checks:
+
+- `managed_session_test.py evidence`: a 0.03 deal with an unexplained 0.04
+  position previously produced FILLED. The owner now checks the same
+  order, position and deal facts before B3 publication and during replay.
+  Missing type/entry, a foreign order symbol or a changed filling policy
+  cannot authorize a reduction. Process-stop tests interrupt a split fill
+  after one fact, B3C prepare and B3C publish. The first fault-injection
+  attempt completed normally because only the journal compiled the hook;
+  the owner target now includes it in test builds only. The driver requires
+  child exit 73, recovers with reversed history and proves a single OPEN.
+- A correct-checksum v7 with an inner nanolot binding was accepted after
+  stripping the v8 terminal field. V7 now reads only whole-lot typed OPEN
+  or untouched opaque requests. Corrupt units, unknown versions and invalid
+  exit quantities fail restart. The positive v7 whole-lot fixture survives
+  replay. An old operation does not confer V1 CLOSE authority.
+- A nested namedtuple receipt with MT5 defaults survives restart. Previously
+  an unexpected nonzero position in an OPEN echo could pass validation.
+  The new regression failed in isolation and in the in-flight full run
+  (55/56) on the prior DLL. Typed input now requires exact transmitted
+  fields and only known zero/empty defaults in the rest of the echo. A
+  pre-barrier CLOSE/CANCEL no longer inherits the previous receipt code.
+- The production DLL built with testing off preserves 45 old export names
+  and adds only `mt5bridge_manager_api_v1`. Build the archived #87
+  `mt5bridge_owned_runtime_smoke` target against its original headers,
+  select its dependency-free `tests/fake_lifecycle_module` and pass the new
+  DLL path. The same binary passed against both DLLs. No test hooks are
+  required to run the installed application.
+
 ## Remaining qualification
 
 - Isolated ownership does not imply exclusion of external traders. All
@@ -211,5 +269,9 @@ have separate fields, including after a late fill.
   module in the selected Python 3.11 environment during this checkpoint.
   Fake evidence does not establish permissions, availability or latency at
   a broker. No live/demo trades, credentials or account switches.
-- Old-binary compatibility, production export comparison, further fault
-  injection and independent review remain separate integration gates.
+- A [bounded smoke harness](../examples/managed_demo_smoke.py) defaults to
+  inspection. Its opt-in mode was tested only with the fake: one 0.01-lot
+  pair, no second run on the same journal, no unexpected close on timeout.
+- All four execution rows above are fake-only. Broker-specific execution,
+  session hours, quote age and actual terminal latency remain unverified.
+  Independent review of the fixed integration head is a separate gate.

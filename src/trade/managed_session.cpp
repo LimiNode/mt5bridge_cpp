@@ -123,20 +123,29 @@ SessionSnapshot ManagedSession::snapshot(SessionStatus status) {
                 snapshot_.pending = parent->reconciliation_descriptor->requested_volume - parent->settled_volume;
         }
         snapshot_.barrier_reached = record && journal_at_least_dispatching(record->journal_state);
+        if (!snapshot_.barrier_reached)
+            snapshot_.retcode = 0;
         if (record) {
             snapshot_.operation = record->operation_kind;
             snapshot_.order_ticket = snapshot_.deal_ticket = 0;
+            snapshot_.position_identifier = 0;
             if (record->operation_kind == OperationKind::cancel) {
                 const auto removal = dispatch::decode_typed_managed_open_binding(record->request_payload);
                 if (removal && removal->cancel) {
                     snapshot_.order_ticket = removal->cancel->order;
                     snapshot_.position_identifier = removal->cancel->identifier;
                 }
-            } else if (record->reconciliation_bindings.size() == 2) {
+            } else if (record->operation_kind == OperationKind::close) {
+                const auto reduction = dispatch::decode_typed_managed_open_binding(record->request_payload);
+                if (reduction && reduction->close)
+                    snapshot_.position_identifier = reduction->close->identifier;
+            }
+            if (record->reconciliation_bindings.size() == 2) {
                 snapshot_.order_ticket = record->reconciliation_bindings[0].broker_ticket;
                 snapshot_.deal_ticket = record->reconciliation_bindings[1].broker_ticket;
                 for (const auto &deal : coordinator_.graph().history_deals()) {
-                    if (deal.ticket == snapshot_.deal_ticket && deal.order_ticket == snapshot_.order_ticket)
+                    if (record->operation_kind == OperationKind::open &&
+                        deal.ticket == snapshot_.deal_ticket && deal.order_ticket == snapshot_.order_ticket)
                         snapshot_.position_identifier = deal.position_id;
                 }
             }

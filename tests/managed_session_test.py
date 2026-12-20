@@ -207,6 +207,20 @@ def publication_interruptions():
             audit(root, 2)
 
 
+def receipt_echo():
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "nano:30000000", "named")[-1][0] == "filled")
+        check(child(root, "recover")[-1][0] == "filled")
+        check(child(root, "close:2:30000000", "named")[-1][0] == "closed")
+        check(child(root, "recover")[-1][0] == "closed")
+        audit(root, 2)
+    with tempfile.TemporaryDirectory() as root:
+        row = child(root, "nano:30000000", "foreign-echo")[-1]
+        check(row[0] == "reconciling" and row[5] == "0", row)
+        check(child(root, "recover")[-1][0] == "reconciling")
+        audit(root, 1)
+
+
 def incomplete_evidence():
     # A result-bound deal proves neither a matching order nor the current position.
     for scenario in ("external", "extra", "type-missing", "foreign-order", "wrong-policy"):
@@ -299,7 +313,7 @@ def close_failures():
         with tempfile.TemporaryDirectory() as root:
             child(root, "nano:30000000")
             rejected = child(root, "close:2:10000000", mutation=mutation)[0]
-            check(rejected[0] in ("blocked", "conflict"), rejected)
+            check(rejected[0] in ("blocked", "conflict") and rejected[-2:] == ["0", "0"], rejected)
             audit(root, 1)
 
 
@@ -403,7 +417,7 @@ def cancellation_matrix():
         with tempfile.TemporaryDirectory() as root:
             check(child(root, "nano:30000000", "return-partial", **opts)[-1][0] == "partial")
             refused = child(root, "cancel:2", mutation=mutation, **opts)[0]
-            check(refused[0] in ("blocked", "conflict"), mutation, refused)
+            check(refused[0] in ("blocked", "conflict") and refused[-2:] == ["0", "0"], mutation, refused)
             audit(root, 1)
 
 
@@ -458,6 +472,7 @@ if __name__ == "__main__":
             returned(mode, deviation)
         sys.exit(0)
     if sys.argv[3:] == ["evidence"]:
+        receipt_echo()
         journal_formats()
         publication_interruptions()
         incomplete_evidence()

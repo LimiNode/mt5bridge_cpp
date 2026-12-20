@@ -1460,6 +1460,11 @@ ManagedTradeOwner::history_deal_attribution_context(
         }
     }
 
+    // The result deal must be present in the original window. Only subsequent
+    // deals of this RETURN order may use the complete, freshly sampled tail.
+    if (record.reconciliation_descriptor->predicates.front().kind ==
+            ReconciliationPredicateKind::broker_order_present && bound_order_ticket)
+        requested_window->to_msc = sample.batch().history_deals_window->to_msc;
     return HistoryDealAttributionContext{*requested_window, order_ticket,
                                          position_id};
 }

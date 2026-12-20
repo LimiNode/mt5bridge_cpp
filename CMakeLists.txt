@@ -547,7 +547,8 @@ if(MT5BRIDGE_BUILD_RUNTIME)
         add_test(NAME mt5bridge_managed_sdk
                  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_sdk_test.py"
                          --install "${CMAKE_BINARY_DIR}" "$<CONFIG>" "${MT5BRIDGE_PYTHON_HOME}"
-                         "${CMAKE_GENERATOR}" "${CMAKE_GENERATOR_PLATFORM}")
+                         "${CMAKE_GENERATOR}" "${CMAKE_GENERATOR_PLATFORM}"
+                         "$<TARGET_FILE:mt5bridge_managed_session_test>")
         set_tests_properties(mt5bridge_managed_sdk PROPERTIES TIMEOUT 240)
         add_executable(mt5bridge_typed_managed_open_request_test
                        tests/typed_managed_open_request_test.cpp)

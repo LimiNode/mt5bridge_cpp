@@ -8,9 +8,22 @@
 #endif
 
 #include <algorithm>
+#include <map>
 #include <set>
 
 namespace mt5bridge::dispatch {
+
+namespace {
+
+/// \brief Matches one immutable result's order/deal pair, not presentation metadata.
+bool has_tickets(const OperationRecord &record) {
+    return record.reconciliation_bindings.size() == 2 &&
+           record.reconciliation_bindings[0].correlation_id == 1 &&
+           record.reconciliation_bindings[1].correlation_id == 2 &&
+           record.result_source_revision && !record.result_payload.empty();
+}
+
+} // namespace
 
 ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
     const ObservationBatch &batch, std::uint64_t position_id, std::uint64_t executed) {
@@ -18,8 +31,7 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
     const auto binding = decode_typed_managed_open_binding(record.request_payload);
     if (!binding || binding->cancel || !record.reconciliation_descriptor ||
         record.reconciliation_descriptor->predicates.empty() ||
-        record.reconciliation_bindings.size() != 2 || executed > binding->logical_volume ||
-        record.reconciliation_bindings.front().correlation_id != 1 ||
+        !has_tickets(record) || executed > binding->logical_volume ||
         batch.account != record.key.account || !position_id ||
         !observes(batch.observed_domains, ObservationDomain::history_orders) ||
         !observes(batch.observed_domains, ObservationDomain::active_orders))
@@ -30,6 +42,9 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
         batch.history_orders_window->from_msc > window->from_msc ||
         batch.history_orders_window->to_msc < window->to_msc)
         return Evidence::inconsistent;
+    const bool returning = binding->filling == 2;
+    const auto completion_limit = returning
+        ? batch.history_orders_window->to_msc : window->to_msc;
     const Mt5OrderSnapshot *row = nullptr;
     for (const auto &current : batch.active_orders) {
         if (current.ticket == ticket) {
@@ -43,7 +58,7 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
         if (done.ticket != ticket)
             continue;
         if (row || !(done.known_fields & MT5BRIDGE_ORDER_KNOWN_TIME_DONE) ||
-            done.time_done_msc < window->from_msc || done.time_done_msc > window->to_msc)
+            done.time_done_msc < window->from_msc || done.time_done_msc > completion_limit)
             return Evidence::inconsistent;
         row = &done;
     }
@@ -60,6 +75,19 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
     const auto initial = exact_observed_quantity(row->volume_initial, binding->broker_volume);
     if (!initial || initial->managed_logical_units() != binding->logical_volume)
         return Evidence::inconsistent;
+    if (returning) {
+        const auto end = active ? completion_limit : row->time_done_msc;
+        if (end < row->time_setup_msc)
+            return Evidence::inconsistent;
+        for (const auto &deal : batch.history_deals) {
+            if (deal.order_ticket == ticket &&
+                (!(deal.known_fields & MT5BRIDGE_DEAL_KNOWN_TIME) ||
+                 deal.time_msc < row->time_setup_msc || deal.time_msc > end ||
+                 (deal.ticket == record.reconciliation_bindings.back().broker_ticket &&
+                  deal.time_msc > window->to_msc)))
+                return Evidence::inconsistent;
+        }
+    }
     // A durable terminal partial is justified by a cancelled remainder. A later
     // FILLED image is contradictory, not a new wait for the missing deals.
     if (record.remainder_final && (active || row->state != 2))
@@ -71,7 +99,7 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
     const auto rest = exact_observed_quantity(row->volume_current, binding->broker_volume);
     if (!rest || rest->managed_logical_units() != binding->logical_volume - executed)
         return Evidence::inconsistent;
-    if (active && row->state == 3 && binding->filling == 2)
+    if (active && row->state == 3 && returning)
         return Evidence::active;
     return !active && row->state == 2 ? Evidence::cancelled : Evidence::inconsistent;
 }
@@ -156,7 +184,7 @@ bool ManagedOwnership::publish_open(const OperationRecord &record, const Observa
     const auto &descriptor = *record.reconciliation_descriptor;
     if (!binding || descriptor.predicates.size() != 2 || !descriptor.predicates[1].history_window)
         return false;
-    const auto &window = *descriptor.predicates[1].history_window;
+    const auto &declared = *descriptor.predicates[1].history_window;
     const auto &volume = binding->broker_volume;
     const auto domain = exact_managed_grid({volume.scale, volume.step_units});
     if (!domain)
@@ -175,22 +203,35 @@ bool ManagedOwnership::publish_open(const OperationRecord &record, const Observa
                                               : BrokerPositionDirection::sell;
     const ManagedOpeningExecutionRequest source{record.key, OperationKind::open,
                                                   record.result_source_revision, order, id};
+    // Validate the entire retained prefix before appending anything. A substituted
+    // ticket must not poison the immutable fact store even if totals still match.
+    const auto stored = facts_.scan(record.key.account);
+    if (!stored.complete())
+        return false;
+    std::map<std::uint64_t, const ManagedOpeningDealFact *> retained;
+    std::size_t unmatched = 0;
+    std::uint64_t retained_volume = 0;
+    for (const auto &fact : stored.facts) {
+        retained.emplace(fact.deal_ticket(), &fact);
+        if (fact.operation_key() != record.key)
+            continue;
+        const auto quantity = fact.quantity().managed_logical_units();
+        if (quantity > executed - retained_volume)
+            return false;
+        retained_volume += quantity;
+        ++unmatched;
+    }
+    if (retained_volume < record.settled_volume)
+        return false;
     std::vector<ManagedOpeningDealFact> additions;
     for (const auto &deal : deals) {
         const auto revision = graph.history_deal_first_evidence_revision(deal.ticket);
+        const auto window = opening_fact_window(declared, binding->filling == 2, deal.time_msc);
         if (deal.entry != 0 || deal.position_id != id || deal.type != binding->side ||
             deal.symbol != binding->symbol || !revision ||
+            (deal.ticket == anchor && deal.time_msc > declared.to_msc) ||
             graph.history_deal_evidence_revision(deal.ticket) !=
                 graph.domain_revision(ObservationDomain::history_deals))
-            return false;
-        const auto retained = facts_.load(record.key.account, deal.ticket);
-        if (retained.found()) {
-            if (retained.fact->operation_key() != record.key)
-                return false;
-            continue; // B3B rechecks the original receipt and exact quantity below.
-        }
-        if (retained.status != ManagedOpeningFactLoadStatus::not_found ||
-            !graph.history_deals_covered_at_exact(window, revision))
             return false;
         const ManagedOpeningDealObservation observed{
             record.key, record.result_source_revision, order, deal.ticket, id,
@@ -200,8 +241,19 @@ bool ManagedOwnership::publish_open(const OperationRecord &record, const Observa
         const auto fact = ManagedOpeningDealFact::from_observation(source, observed);
         if (!fact)
             return false;
+        const auto prior = retained.find(deal.ticket);
+        if (prior != retained.end()) {
+            if (!prior->second->same_execution_payload(*fact))
+                return false;
+            --unmatched;
+            continue;
+        }
+        if (!graph.history_deals_covered_at_exact(window, revision))
+            return false;
         additions.push_back(*fact);
     }
+    if (unmatched)
+        return false;
     for (const auto &fact : additions) {
         if (facts_.commit(fact, lease_) != ManagedOpeningFactCommitStatus::committed)
             return false;
@@ -239,14 +291,6 @@ bool ManagedOwnership::publish_open(const OperationRecord &record, const Observa
 }
 
 namespace {
-
-/// \brief Matches one immutable result's order/deal pair, not presentation metadata.
-bool has_tickets(const OperationRecord &record) {
-    return record.reconciliation_bindings.size() == 2 &&
-           record.reconciliation_bindings[0].correlation_id == 1 &&
-           record.reconciliation_bindings[1].correlation_id == 2 &&
-           record.result_source_revision && !record.result_payload.empty();
-}
 
 /// \brief Returns all broker exits of exactly one target-bound result, ordered by deal ID.
 std::optional<std::vector<ManagedExitDeal>> observed_exits(

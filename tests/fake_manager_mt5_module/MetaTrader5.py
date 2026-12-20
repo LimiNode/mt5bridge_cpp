@@ -120,7 +120,7 @@ def positions_total():
 
 
 def orders_get():
-    if _scenario in ("refused-remove", "uncertain-remove", "blocked-remove") and (
+    if _scenario in ("refused-remove", "uncertain-remove", "blocked-remove", "aged-return") and (
             _book["orders"] and (_root / "fill.now").exists()):
         (_root / "fill.now").unlink()
         _late_fill(0.01)
@@ -135,37 +135,51 @@ def orders_total():
     return len(orders_get())
 
 
+def _history(rows, field, start, end):
+    """MT5 receives UTC datetime bounds; the bridge applies the finer millisecond cut."""
+    first, last = round(start.timestamp() * 1000), round(end.timestamp() * 1000)
+    return [row for row in rows if first <= row[field] <= last]
+
+
 def history_orders_get(start, end):
+    rows = _history(_book["history"], "time_done_msc", start, end)
     if _scenario == "foreign-order":
-        return [dict(row, symbol="GBPUSD") for row in _book["history"]]
+        return [dict(row, symbol="GBPUSD") for row in rows]
     if _scenario == "wrong-policy":
-        return [dict(row, type_filling=2) for row in _book["history"]]
+        return [dict(row, type_filling=2) for row in rows]
     if _scenario == "late-signal" and not (_root / "history.ready").exists():
         return []
-    return [] if _scenario == "late" else _book["history"]
+    return [] if _scenario == "late" else rows
 
 
 def history_deals_get(start, end):
+    rows = _history(_book["deals"], "time_msc", start, end)
     if _scenario == "entry-missing":
         return [{key: value for key, value in row.items() if key != "entry"}
-                for row in _book["deals"]]
+                for row in rows]
     if _scenario == "late-signal" and not (_root / "history.ready").exists():
         return []
     if _scenario == "late-close":
-        return [row for row in _book["deals"] if row["entry"] == 0]
-    if _scenario == "inout" and _book["deals"]:
-        return [dict(row, entry=2) for row in _book["deals"]]
-    if _scenario == "extra" and _book["deals"]:
-        return _book["deals"] + [dict(_book["deals"][0], ticket=999, order=888)]
+        return [row for row in rows if row["entry"] == 0]
+    if _scenario == "inout":
+        return [dict(row, entry=2) for row in rows]
+    if _scenario == "extra" and rows:
+        return rows + [dict(rows[0], ticket=999, order=888)]
     if _scenario == "first":
-        return _book["deals"][:1]
+        return rows[:1]
     if _scenario == "reverse":
-        return list(reversed(_book["deals"]))
-    return [] if _scenario == "late" else _book["deals"]
+        return list(reversed(rows))
+    return [] if _scenario == "late" else rows
+
+
+def _event_msc():
+    """Only executions and order events use the scenario clock, never quotes."""
+    stamp = os.environ.get("MT5BRIDGE_FAKE_EVENT_MSC")
+    return int(stamp) if stamp else time.time_ns() // 1_000_000
 
 
 def _fill(request, order, deal):
-    now = time.time_ns() // 1_000_000
+    now = _event_msc()
     symbol, side, volume = request["symbol"], request["type"], request["volume"]
     identity = order
     closing = "position" in request
@@ -197,7 +211,7 @@ def _late_fill(amount):
     position, = _book["positions"]
     parent = _book["deals"][-1]
     assert parent["order"] == row["ticket"]
-    now = time.time_ns() // 1_000_000
+    now = _event_msc()
     amount = Decimal(str(amount))
     rest = Decimal(str(row["volume_current"])) - amount
     assert rest >= 0
@@ -255,7 +269,7 @@ def order_send(request):
         refused = _scenario in ("reject", "refused-remove")
         if not refused and _scenario != "remove-pending":
             _book["orders"].clear()
-            _book["history"].append(dict(row, state=2, time_done_msc=time.time_ns() // 1_000_000))
+            _book["history"].append(dict(row, state=2, time_done_msc=_event_msc()))
             _save()
         if _scenario == "lost-remove":
             os._exit(73)

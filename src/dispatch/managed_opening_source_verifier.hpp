@@ -18,6 +18,11 @@
 
 namespace mt5bridge::dispatch {
 
+/// \brief Minimum range a complete observation must prove for one opening fact.
+/// \note Only a bound RETURN can add deals later than its original admission scope.
+ObservationWindow opening_fact_window(ObservationWindow declared, bool returning,
+                                      std::int64_t deal_time_msc);
+
 /// \class VerifiedManagedOpeningSourceFact
 /// \brief Sealed proof that durable OPEN facts match independent broker history.
 ///

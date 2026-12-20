@@ -19,12 +19,17 @@ using Status = SessionStatus;
 using Applied = managed_trade::MutationStatus;
 using Step = dispatch::OwnerStepStatus;
 
-/// \brief Bound one operation's evidence window; expired windows cannot admit new sends.
-ObservationWindow current_window() {
-    using namespace std::chrono;
-    const auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+/// \brief Immutable setup and result-anchor interval captured before submission.
+ObservationWindow current_window(std::int64_t now) {
     constexpr std::int64_t day = 86400000;
     return {now - day, now + day};
+}
+
+/// \brief Keep the original lower bound and refresh both complete history domains together.
+void extend_history(ObservationCollectionRequest &collection, std::int64_t until) {
+    auto &window = collection.history_deals_window.value();
+    window.to_msc = (std::max)(window.to_msc, until);
+    collection.history_orders_window = window;
 }
 
 /// \brief The broker must bind both tickets; symbol, magic or timing alone never suffice.
@@ -82,6 +87,15 @@ ManagedSession::ManagedSession(std::filesystem::path directory, AccountKey accou
       admission_(journal_, coordinator_.graph(), {}) {}
 
 ManagedSession::~ManagedSession() = default;
+
+std::int64_t ManagedSession::history_now() const {
+    using namespace std::chrono;
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+    if (history_now_msc)
+        return *history_now_msc;
+#endif
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
 
 void ManagedSession::observe_dispatch(std::function<void(const SessionSnapshot &)> publish) {
     runtime_.entering_transport_ = [this, publish = std::move(publish)] {
@@ -357,8 +371,7 @@ SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord>
          (status == Status::rejected && (state.open_volume || state.close_obligation.satisfied)))) {
         try {
             auto collection = manager_->collection_;
-            collection.history_deals_window->to_msc = (std::max)(
-                collection.history_deals_window->to_msc, current_window().to_msc);
+            extend_history(collection, current_window(history_now()).to_msc);
             const auto fresh = coordinator_.refresh(collection);
             if (!fresh.sample || !ownership_.inspect(records, fresh.sample->batch(), state.close_obligation.satisfied))
                 return snapshot(Status::conflict);
@@ -415,7 +428,7 @@ SessionSnapshot ManagedSession::close(
     const auto original = dispatch::decode_typed_managed_open_binding(chain_.front().request_payload);
     if (!original)
         return snapshot(Status::conflict);
-    auto window = current_window();
+    auto window = current_window(history_now());
     window.from_msc = (std::min)(window.from_msc, manager_->collection_.history_deals_window->from_msc);
     manager_->collection_.history_deals_window = window;
     manager_->collection_.history_orders_window = window;
@@ -454,6 +467,8 @@ SessionSnapshot ManagedSession::cancel(std::uint64_t trade_id, std::uint64_t ope
         parent.reconciliation_bindings.size() != 2 || parent.remainder_final)
         return snapshot(Status::blocked);
     try {
+        // REMOVE must prove the live remainder against the parent's entire history.
+        extend_history(manager_->collection_, history_now());
         const auto fresh = coordinator_.refresh(manager_->collection_);
         if (!fresh.sample)
             return snapshot(Status::conflict);
@@ -500,7 +515,7 @@ SessionSnapshot ManagedSession::open(
         !(previous.status == Status::rejected && !previous.open))
         return snapshot(Status::blocked);
     State initial;
-    const auto window = current_window();
+    const auto window = current_window(history_now());
     if (intent.account != account_ || !key.valid() ||
         !State::initialize(&initial, {trade_id}, intent.logical_volume, intent.logical_volume, 128))
         return snapshot(Status::invalid_intent);
@@ -642,6 +657,10 @@ SessionSnapshot ManagedSession::observe_current() {
     if (record->reconciliation_bindings.empty() && record->operation_kind != OperationKind::cancel)
         return snapshot(Status::reconciling);
     try {
+        if (record->operation_kind == OperationKind::cancel ||
+            record->reconciliation_descriptor->predicates.front().kind ==
+                ReconciliationPredicateKind::broker_order_present)
+            extend_history(manager_->collection_, history_now());
         const auto result = manager_->reconcile();
         if (!result.owner)
             return snapshot(Status::conflict);

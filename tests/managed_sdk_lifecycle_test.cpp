@@ -276,6 +276,22 @@ int wmain(int argc, wchar_t **argv) try {
                     state.needs_reconciliation == ((!refused && !blocked) || pending ? 1U : 0U),
                     "REMOVE or late deal lost");
         }
+    } else if (action == L"aged-return") {
+        auto manager = client.start_trade_manager(options);
+        require(manager.snapshot().pending_nanolots == 20000000, "missing recovered remainder");
+        for (const auto pending : {10000000u, 0u}) {
+            std::ofstream(root / "fill.now") << "1";
+            until([&] { return manager.snapshot().pending_nanolots == pending; });
+            const auto state = manager.snapshot();
+            const std::uint32_t expected = pending ? MT5_MANAGER_PARTIAL : MT5_MANAGER_FILLED;
+            require(state.status == expected &&
+                    state.open_nanolots == 30000000 - pending &&
+                    state.executed_nanolots == state.open_nanolots &&
+                    state.order_ticket == 7010 && state.deal_ticket == 7011,
+                    "aged RETURN lost identity or quantity");
+        }
+        await(manager, manager.refresh());
+        require(manager.snapshot().open_nanolots == 30000000, "refresh lost late fills");
     } else if (action == L"late") {
         auto manager = client.start_trade_manager(options);
         if (!manager.snapshot().trade_id)

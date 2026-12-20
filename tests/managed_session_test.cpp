@@ -10,6 +10,7 @@
 #include <mt5bridge/abi.h>
 
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -82,12 +83,64 @@ void mutate(WindowsSingleWriterLease &lease, const std::string &mutation) {
         throw std::runtime_error("failed to change broker state");
 }
 
+/// \brief Only RETURN can complete beyond the original window; IOC stays bounded.
+void terminal_order(const std::filesystem::path &root, const AccountKey &account) {
+    using Evidence = dispatch::ManagedOrderEvidence;
+    WindowsFileJournalStore store(root / "journal");
+    const auto loaded = store.load({account, 7, 1});
+    if (!loaded.record || !loaded.record->reconciliation_descriptor ||
+        loaded.record->settled_volume != 10000000)
+        throw std::runtime_error("expected partial execution");
+    const auto &record = *loaded.record;
+    const auto window = record.reconciliation_descriptor->predicates.front().history_window.value();
+    ObservationBatch batch;
+    batch.account = account;
+    batch.observed_domains = ObservationDomain::history_orders | ObservationDomain::active_orders;
+    batch.history_orders_window = ObservationWindow{window.from_msc, window.to_msc + 86400000};
+    auto &order = batch.history_orders.emplace_back();
+    order.known_fields = MT5BRIDGE_ORDER_KNOWN_TICKET | MT5BRIDGE_ORDER_KNOWN_STATE |
+        MT5BRIDGE_ORDER_KNOWN_VOLUME_INITIAL | MT5BRIDGE_ORDER_KNOWN_VOLUME_CURRENT |
+        MT5BRIDGE_ORDER_KNOWN_TYPE | MT5BRIDGE_ORDER_KNOWN_SYMBOL |
+        MT5BRIDGE_ORDER_KNOWN_TYPE_FILLING | MT5BRIDGE_ORDER_KNOWN_POSITION_ID |
+        MT5BRIDGE_ORDER_KNOWN_TIME_SETUP | MT5BRIDGE_ORDER_KNOWN_TIME_DONE;
+    order.ticket = order.position_id = 7010;
+    std::memcpy(order.symbol, "EURUSD", sizeof("EURUSD"));
+    order.type_filling = record.remainder_final ? 1u : 2u;
+    order.volume_initial = 0.03;
+    for (const bool filled : {false, true}) {
+        order.state = filled ? 4u : 2u;
+        order.volume_current = filled ? 0.0 : 0.02;
+        const auto check = [&](std::int64_t setup, std::int64_t done, Evidence expected) {
+            order.time_setup_msc = setup;
+            order.time_done_msc = done;
+            if (dispatch::managed_order_evidence(record, batch, 7010,
+                    filled ? 30000000 : 10000000) != expected)
+                throw std::runtime_error("incorrect terminal order horizon");
+        };
+        const auto setup = window.to_msc - 86400000;
+        if (record.remainder_final) {
+            check(setup, window.to_msc, Evidence::cancelled);
+            check(setup, window.to_msc + 1, Evidence::inconsistent);
+            break;
+        }
+        for (const auto delta : {-1, 0, 1, 86400000})
+            check(setup, window.to_msc + delta, filled ? Evidence::filled : Evidence::cancelled);
+        check(setup, batch.history_orders_window->to_msc + 1, Evidence::inconsistent);
+        check(window.to_msc + 1, window.to_msc + 2, Evidence::inconsistent);
+        check(setup, window.from_msc - 1, Evidence::inconsistent);
+    }
+}
+
 /// \brief Runs exactly one caller command then a bounded observation step.
 void run(const std::filesystem::path &root, const std::string &action, const std::string &mutation,
          dispatch::ManagedExecution mode, dispatch::ManagedOpenFilling filling,
-         std::optional<std::uint32_t> deviation) {
+         std::optional<std::uint32_t> deviation, const char *history_time) {
     const AccountKey account{"Manager-Demo", 424242};
+    if (action == "terminal-order")
+        terminal_order(root, account);
     ManagedSession session(root / "journal", account);
+    if (history_time)
+        session.history_now_msc = std::stoll(history_time);
     ManagedSession::observe_commits(on_commit, on_opening_write);
     if (!mutation.empty())
         session.after_prepare = [&](auto &lease) { mutate(lease, mutation); };
@@ -119,7 +172,7 @@ void run(const std::filesystem::path &root, const std::string &action, const std
 
 /// \brief Child process entry point. The Python parent owns the isolated test tree.
 int main(int argc, char **argv) try {
-    if (argc != 8 || mt5bridge_initialize(nullptr) != 0)
+    if ((argc != 8 && argc != 9) || mt5bridge_initialize(nullptr) != 0)
         return 2;
     const auto gil = PyGILState_Ensure();
     const auto fake = PyRun_SimpleString(
@@ -136,7 +189,8 @@ int main(int argc, char **argv) try {
         deviation = std::stoul(argv[7]);
     run(std::filesystem::u8path(argv[1]), argv[2], argv[4],
         static_cast<dispatch::ManagedExecution>(std::stoul(argv[5])),
-        static_cast<dispatch::ManagedOpenFilling>(std::stoi(argv[6])), deviation);
+        static_cast<dispatch::ManagedOpenFilling>(std::stoi(argv[6])), deviation,
+        argc == 9 ? argv[8] : nullptr);
     return mt5bridge_shutdown() == 0 ? 0 : 3;
 } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

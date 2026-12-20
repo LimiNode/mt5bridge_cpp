@@ -114,12 +114,18 @@ public:
 
     /// \brief Test-only boundary between complete preparation and fresh admission.
     std::function<void(WindowsSingleWriterLease &)> after_prepare;
+
+    /// \brief Test history clock only; never used by quote or capability freshness checks.
+    std::optional<std::int64_t> history_now_msc;
 #endif
 
 private:
     friend class ManagedWorker;
     /// \brief Connects the worker queue to the irreversible dispatch edge.
     void observe_dispatch(std::function<void(const SessionSnapshot &)> publish);
+
+    /// \brief Current UTC timestamp for history collection.
+    std::int64_t history_now() const;
 
     /// \brief Creates the existing native manager for this operation's history scope.
     bool bind(const managed_trade::ManagedTradeState &state, ObservationWindow window);

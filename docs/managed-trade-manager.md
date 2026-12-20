@@ -69,6 +69,13 @@ An unresolved or conflicting snapshot is **not** permission to send.
   V1 does not automatically retry cancellation or
   issue a second REMOVE for a non-adjacent order. A missing result or missing
   broker identifiers can leave the operation unresolved indefinitely.
+- For RETURN, the original history window constrains order setup and the
+  result-bound deal, not the lifetime of the remainder. Each observation,
+  including after restart, must cover the original interval and the later
+  history through the current observation. Only executions of that same
+  order and position count. A missing earlier fill or a contradictory
+  terminal order blocks progress. A result containing an order but no
+  deal does not establish this binding.
 
 A successful submission returns a session-local command ID, not a durable
 acknowledgement. At most one command is in progress. BUSY accepts nothing.

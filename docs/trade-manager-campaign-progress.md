@@ -339,6 +339,42 @@ blocked REMOVE. The installed worker independently observes the two later
 fills, retaining the zero barrier flag and exactly one OPEN call. This is
 an observation-only exception for the bound parent, never a new permit.
 
+### External review — long-lived RETURN (#94)
+
+The [push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50579047096)
+and [PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50579050818)
+checks on 966d805 passed 56/56 but the fake ignored history bounds. With
+time-filtered history and a deterministic clock the original Exchange
+RETURN 0.03 stayed at 0.01 executed / 0.02 pending after fills on days 2
+and 5, even after restart. A separate day-2 REMOVE returned 10009 but
+stayed reconciling. A native check also rejected a terminal order just
+1 ms past the original upper bound in a complete 48-hour sample.
+
+- Keep the order setup and result deal inside the original journal interval.
+  For the bound RETURN, collect both histories from the original start
+  through at least the current observation, including after recovery.
+  Extend only the working order predicate and that order's subsequent
+  fills, not the result anchor, baseline, request, lease or dispatch permit.
+  The original IOC cutoff still applies.
+- A new opening fact requires complete coverage through the later of
+  the original end and that deal's timestamp. Retain the original receipt
+  across polls and restarts. Validate the entire prior execution set before
+  writing new facts: substituting a previously settled ticket used to leave
+  extra files even on refusal. Reject a deal after the terminal order time,
+  even by 1 ms. No durable version or ABI change.
+- Windows fake cases cover OPEN and CLOSE at days 2 and 32, REMOVE on day 3
+  (including a racing fill), and parent fills on days 5 and 32 after a
+  refused, uncertain or pre-barrier blocked REMOVE. Replay, duplicates and
+  observation add no sends. Interruptions after a late fact, preparation
+  and publication must recover the same prefix. The installed SDK worker
+  also observes two fills of an aged journal without an application command.
+- Local Windows Release: 56/56 including the session, evidence, execution,
+  cancellation and installed SDK tests; runtime-off 36/36. Both tests-off
+  builds passed with `/W4 /WX /EHsc`. The 46 production DLL exports match
+  the reviewed candidate and the unchanged #87 executable still runs.
+  The new regression also checks refusal without writes if a settled
+  opening receipt is missing despite complete broker history.
+
 ## Remaining qualification
 
 - Isolated ownership does not imply exclusion of external traders. All
@@ -355,4 +391,6 @@ an observation-only exception for the bound parent, never a new permit.
   pair, no second run on the same journal, no unexpected close on timeout.
 - All four execution rows above are fake-only. Broker-specific execution,
   session hours, quote age and actual terminal latency remain unverified.
-  Independent review of the fixed integration head is a separate gate.
+  The long-lived RETURN corrective needs independent review and separate
+  merge authorization. An order-only response without the result-bound
+  deal remains unresolved; later history alone cannot supply that binding.

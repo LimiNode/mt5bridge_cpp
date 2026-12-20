@@ -17,7 +17,9 @@ def environment(home, root, scenario):
                PYTHONDONTWRITEBYTECODE="1", MT5BRIDGE_FAKE_SESSION=str(root),
                MT5BRIDGE_FAKE_SCENARIO=scenario,
                MT5BRIDGE_FAKE_MODE="3" if scenario in (
-                   "refused-remove", "uncertain-remove", "blocked-remove", "return-partial") else "2")
+                   "refused-remove", "uncertain-remove", "blocked-remove", "return-partial",
+                   "aged-return") else "2")
+    env.pop("MT5BRIDGE_FAKE_EVENT_MSC", None)
     env["PATH"] = os.pathsep.join((str(home), env["PATH"]))
     return env
 
@@ -140,7 +142,23 @@ def demo_harness(dll, home):
                 raise AssertionError(("unsafe smoke", scenario))
 
 
-def installed(build, config, home, generator, platform):
+def aged_return(seed, exe, dll, home):
+    """Write an old journal in a separate process, then use only the installed V1 consumer."""
+    with tempfile.TemporaryDirectory() as root:
+        env = environment(home, root, "return-partial")
+        env["MT5BRIDGE_FAKE_EVENT_MSC"] = "1700000000000"
+        subprocess.run([seed, root, "nano:30000000", "0", "", "3", "2", "-",
+                        env["MT5BRIDGE_FAKE_EVENT_MSC"]], env=env, check=True, timeout=15)
+        runner = Path(exe).with_name("managed_sdk_lifecycle.exe")
+        child(runner, dll, home, root, "aged-return", "aged-return")
+        rows = child(exe, dll, home, root, "recover")
+        if rows[-1] != "result 7 1 9 30000000 30000000 0 10010":
+            raise AssertionError(rows)
+        if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
+            raise AssertionError("late observation, refresh or restart sent another request")
+
+
+def installed(build, config, home, generator, platform, seed=None):
     """Use the package export, not the source build tree or private targets."""
     with tempfile.TemporaryDirectory(dir=Path(build).resolve()) as root:
         prefix = Path(root, "sdk")
@@ -157,6 +175,8 @@ def installed(build, config, home, generator, platform):
         exe, = consumer.rglob("managed_trade_example.exe")
         dll = prefix / "bin" / "mt5_bridge.dll"
         example(exe, dll, home)
+        if seed:
+            aged_return(seed, exe, dll, home)
         lifecycle(exe, dll, home)
         demo_harness(dll, home)
 

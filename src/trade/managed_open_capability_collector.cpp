@@ -312,6 +312,12 @@ bool decode_rows(PyObject *object, bool positions, std::uint64_t total,
             if (!read_unsigned(item.get(), "state", row.state) || row.state > 9 ||
                 row.state == 2 || row.state == 4 || row.state == 5 || row.state == 6)
                 return false;
+            if (row.state == 3 && row.type <= 1) {
+                std::uint64_t filling = 0;
+                if (!read_unsigned(item.get(), "type_filling", filling) ||
+                    (filling == 2 && !read_unsigned(item.get(), "position_id", row.identifier)))
+                    return false;
+            }
         }
         rows.push_back(std::move(row));
     }
@@ -414,8 +420,15 @@ bool accumulate(const std::vector<ExposureRow> &rows, bool positions,
             data.position_identifier = one ? row.identifier : 0;
             data.position_ticket = one ? row.ticket : 0;
             data.position_side = one ? row.type : 0;
+            data.position_units = one ? *volume : 0;
         } else {
             ++data.symbol_order_count;
+            if (row.identifier && row.state == 3) {
+                data.remainder_identifier = row.identifier;
+                data.remainder_order = row.ticket;
+                data.remainder_side = row.type;
+                data.remainder_units = *volume;
+            }
         }
     }
     return true;

@@ -175,7 +175,7 @@ struct ManagedTradeState {
     /// \return Applied, invalid, or ambiguous status.
     MutationStatus start_close(Volume volume);
 
-    /// \brief Starts cancellation of an observed entry remainder.
+    /// \brief Starts cancellation of an observed entry or reduction remainder.
     /// \return Applied, invalid, or ambiguous status.
     MutationStatus start_cancel();
 
@@ -183,7 +183,7 @@ struct ManagedTradeState {
     /// \param operation_id Durable operation identifier recovered from the journal.
     /// \param requested_volume Volume captured when cancellation was requested.
     /// \return Applied or invalid state when the recovered intent cannot follow the
-    ///         current OPEN frontier.
+    ///         current execution frontier.
     MutationStatus restore_cancel_reconciliation(std::uint64_t operation_id,
                                                  Volume requested_volume);
 
@@ -217,10 +217,11 @@ struct ManagedTradeState {
     /// \return Applied or invalid state.
     MutationStatus observe_pending_remainder(Volume volume);
 
-    /// \brief Applies a late entry fill while a CANCEL operation is pending.
-    /// \param volume Newly observed volume from the durable OPEN frontier.
+    /// \brief Applies a late fill while a CANCEL operation is pending.
+    /// \param volume Newly observed volume from the durable parent frontier.
+    /// \param reducing True only when the verified parent is a CLOSE.
     /// \return Applied or invalid state.
-    MutationStatus observe_cancel_remainder(Volume volume);
+    MutationStatus observe_cancel_remainder(Volume volume, bool reducing = false);
 
     /// \brief Applies a late exit fill to the same partial CLOSE operation.
     /// \param volume Newly observed close volume from the cumulative frontier.

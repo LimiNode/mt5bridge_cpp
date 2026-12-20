@@ -461,6 +461,17 @@ PyObject *decode_dispatch_request(const OperationRecord &record) {
         }
         const auto &bytes = typed ? binding->request_json : record.request_payload;
         auto request = load_json(bytes);
+        if (binding && binding->cancel) {
+            std::uint64_t action = 0;
+            std::uint64_t ticket = 0;
+            if (!request || !PyDict_CheckExact(request.get()) || PyDict_Size(request.get()) != 2 ||
+                !read_uint64(request.get(), "action", &action) || action != 8 ||
+                !read_uint64(request.get(), "order", &ticket) || ticket != binding->cancel->order) {
+                PyErr_Clear();
+                return nullptr;
+            }
+            return request.release();
+        }
         if (!request || !validate_request_shape(request.get(), record)) {
             PyErr_Clear();
             return nullptr;

@@ -46,6 +46,7 @@ const char *name(SessionStatus status) {
     case SessionStatus::filled: return "filled";
     case SessionStatus::conflict: return "conflict";
     case SessionStatus::closed: return "closed";
+    case SessionStatus::cancelled: return "cancelled";
     }
     throw std::runtime_error("unknown session status");
 }
@@ -85,6 +86,8 @@ void run(const std::filesystem::path &root, const std::string &action, const std
     if (action == "open") {
         trace(session.open(7, {account, "EURUSD", dispatch::ManagedOpenSide::buy,
                               1, dispatch::ManagedOpenFilling::ioc}));
+    } else if (action.rfind("cancel:", 0) == 0) {
+        trace(session.cancel(7, std::stoull(action.substr(7))));
     } else if (action.rfind("close:", 0) == 0) {
         const auto split = action.find(':', 6);
         trace(session.close(7, std::stoull(action.substr(6, split - 6)),

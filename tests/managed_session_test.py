@@ -259,6 +259,64 @@ def returned(mode, deviation):
             audit(root, 2 if closing else 1)
 
 
+def cancel(mode, deviation, closing=False, scenario="ok", revision=0):
+    """Cancel only the broker-bound remainder. Restart between both terminal CASes."""
+    opts = dict(mode=mode, deviation=deviation, filling=2)
+    with tempfile.TemporaryDirectory() as root:
+        if closing:
+            check(child(root, "nano:30000000", **opts)[-1][0] == "filled")
+        action = "close:2:30000000" if closing else "nano:30000000"
+        row = child(root, action, "return-partial", **opts)[-1]
+        check(row[0] == "partial", row)
+        op = 3 if closing else 2
+        command = f"cancel:{op}"
+        crash = bool(revision) or scenario in ("entered", "lost-remove")
+        result = child(root, command, scenario, revision=revision, crash=crash, **opts)
+        calls = op - 1 if revision and revision <= 8 else op
+        requests = audit(root, calls)
+        if calls == op:
+            check(requests[-1] == dict(action=8, order=7020 if closing else 7010), requests)
+        replay = child(root, "recover", **opts)[-1]
+        duplicate = child(root, command, **opts)[-1]
+        audit(root, calls)
+        if scenario in ("remove-pending", "none", "entered", "reject") or (revision and revision <= 8):
+            expected = "rejected" if scenario == "reject" else (
+                "blocked" if revision and revision <= 6 else "reconciling")
+            check(replay[0] == expected, replay)
+            if scenario == "reject":
+                check(replay[5:8] == ["20000000" if closing else "10000000", "20000000", "10006"], replay)
+            check(duplicate[0] not in ("filled", "closed", "cancelled"), duplicate)
+            return
+        if result:
+            check(result[-1][0] == "cancelled", result)
+        amount = 10000000 if closing == (scenario == "racing-fill") else 20000000
+        check(replay[0] == "cancelled" and replay[5:7] == [str(amount), "0"], replay)
+        check(duplicate[:7] == replay[:7], duplicate)
+        final = child(root, f"close:{op + 1}:{amount}", **opts)[-1]
+        check(final[0] == "closed", final)
+        check(child(root, "recover", **opts)[-1][0] == "closed")
+        audit(root, op + 1)
+
+
+def cancellation_matrix():
+    for mode, deviation in ((1, 7), (0, 0), (3, "-")):
+        for closing in (False, True):
+            for scenario in ("ok", "racing-fill"):
+                cancel(mode, deviation, closing, scenario)
+    for scenario in ("lost-remove", "entered", "none", "reject", "remove-pending"):
+        cancel(3, "-", scenario=scenario)
+    cancel(3, "-", closing=True, scenario="reject")
+    for revision in (1, 7, 8, 9, 12, 13):
+        cancel(3, "-", scenario="racing-fill", revision=revision)
+    opts = dict(mode=3, filling=2)
+    for mutation in ("wrong-order", "wrong-rest", "lease", "ticket", "denied", "account"):
+        with tempfile.TemporaryDirectory() as root:
+            check(child(root, "nano:30000000", "return-partial", **opts)[-1][0] == "partial")
+            refused = child(root, "cancel:2", mutation=mutation, **opts)[0]
+            check(refused[0] in ("blocked", "conflict"), mutation, refused)
+            audit(root, 1)
+
+
 def execution(mode, deviation):
     """Audit the mapping at the broker and replay the same immutable identities."""
     for filling in (0, 1, 2):
@@ -299,6 +357,9 @@ def execution(mode, deviation):
 
 
 if __name__ == "__main__":
+    if sys.argv[3:] == ["cancel"]:
+        cancellation_matrix()
+        sys.exit(0)
     if sys.argv[3:] == ["execution"]:
         execution(1, 7)
         execution(0, 0)

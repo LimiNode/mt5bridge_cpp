@@ -194,6 +194,21 @@ def order_send(request):
         return None
     if _scenario == "malformed":
         return {"retcode": 10009}
+    if request["action"] == 8:
+        row, = _book["orders"]
+        if request != {"action": 8, "order": row["ticket"]} or row["type_filling"] != 2:
+            raise RuntimeError("unqualified cancellation")
+        if _scenario == "racing-fill":
+            _late_fill(0.01)
+        if _scenario not in ("reject", "remove-pending"):
+            _book["orders"].clear()
+            _book["history"].append(dict(row, state=2, time_done_msc=time.time_ns() // 1_000_000))
+            _save()
+        if _scenario == "lost-remove":
+            os._exit(73)
+        return dict(retcode=10006 if _scenario == "reject" else 10009,
+                    order=row["ticket"], deal=0, retcode_external=0, request_id=71,
+                    volume=0.0, price=0.0, bid=0.0, ask=0.0, comment="fake", request=request)
     order = 7000 + 10 * len(_book["requests"])
     deal = order + 1
     retcode = {"reject": 10006, "requote": 10004}.get(_scenario, 10009)

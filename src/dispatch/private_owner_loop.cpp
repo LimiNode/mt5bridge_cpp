@@ -2,6 +2,7 @@
 /// \brief Implements the private startup and recovery owner-loop coordinator.
 
 #include "private_owner_loop.hpp"
+#include "typed_managed_open_binding.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -75,7 +76,7 @@ PrivateOwnerLoopStepResult PrivateOwnerLoop::step() {
 }
 
 PrivateOwnerLoopIntentResult PrivateOwnerLoop::intent_admission(
-    const OperationKey &key) {
+    const OperationKey &key, const TypedManagedOpenBinding *removal) {
     if (!ready())
         return {PrivateOwnerLoopIntentStatus::not_ready};
     if (!key.valid() || key.account != account_)
@@ -90,6 +91,12 @@ PrivateOwnerLoopIntentResult PrivateOwnerLoop::intent_admission(
             continue;
         if (operation.record.key == key)
             return {PrivateOwnerLoopIntentStatus::duplicate};
+        if (removal && removal->key == key && removal->cancel &&
+            operation.record.operation_state == OperationState::partially_filled &&
+            !operation.record.remainder_final &&
+            operation.record.settled_volume == removal->cancel->executed &&
+            matches_return_source(*removal, operation.record))
+            continue;
         if (blocks_scope(operation))
             return {PrivateOwnerLoopIntentStatus::unresolved_block};
     }
@@ -140,6 +147,20 @@ OperationRecoveryResult PrivateOwnerLoop::refresh_recovery() {
 }
 
 bool PrivateOwnerLoop::blocks_scope(const RecoveredOperation &operation) const {
+    // A durable typed REMOVE owns observation of exactly its parent while in
+    // flight. The REMOVE itself still blocks any unrelated admission.
+    const auto &record = operation.record;
+    if (record.operation_state == OperationState::partially_filled &&
+        !record.remainder_final && record.request_encoding != RequestPayloadEncoding::opaque) {
+        const auto child = journal_.find({account_, record.key.trade_id, record.key.operation_id + 1});
+        if (child && child->request_encoding == RequestPayloadEncoding::typed_managed_cancel &&
+            OperationRecoveryCoordinator::classify(*child) != OperationRecoveryAction::terminal) {
+            const auto removal = decode_typed_managed_open_binding(child->request_payload);
+            if (removal && removal->cancel && removal->cancel->executed == record.settled_volume &&
+                matches_return_source(*removal, record))
+                return false;
+        }
+    }
     return operation.action != OperationRecoveryAction::terminal ||
            operation.record.operation_state == OperationState::ambiguous;
 }

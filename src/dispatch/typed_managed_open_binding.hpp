@@ -43,6 +43,17 @@ struct ManagedPositionTarget {
     }
 };
 
+/// \brief The exact observed remainder of the immediately preceding RETURN deal.
+struct ManagedRemainderTarget {
+    std::uint64_t order = 0; ///< Result-bound broker order, not a caller selector.
+    std::uint64_t result_revision = 0; ///< Immutable source of that binding.
+    std::uint64_t executed = 0; ///< Parent nanolots already confirmed at preparation.
+    std::uint64_t identifier = 0; ///< Stable position identifier of those fills.
+    std::uint64_t position_ticket = 0; ///< Prevents a changed book at admission.
+    std::uint64_t open = 0; ///< Position nanolots at preparation.
+    bool reducing = false; ///< Parent was a CLOSE rather than an OPEN.
+};
+
 /// \brief Historical immutable tuple; constructing this POD grants no authority.
 struct TypedManagedOpenBinding {
     OperationKey key; ///< Account and operation scope.
@@ -68,7 +79,27 @@ struct TypedManagedOpenBinding {
     std::uint64_t source_runtime_generation = 0; ///< Historical process lifecycle.
     std::vector<std::uint8_t> request_json; ///< Canonical JSON retained inside payload.
     std::optional<ManagedPositionTarget> close; ///< Only version 3+ position-targeted deals.
+    std::optional<ManagedRemainderTarget> cancel; ///< Version 5 REMOVE; retains parent DEAL terms.
+
+    /// \brief Quantity of this operation, not necessarily that of the source order.
+    std::uint64_t requested_volume() const {
+        return cancel ? logical_volume - cancel->executed : logical_volume;
+    }
+
+    /// \brief Dispatch and journal share one mapping of target to operation.
+    OperationKind operation_kind() const {
+        return cancel ? OperationKind::cancel : close ? OperationKind::close : OperationKind::open;
+    }
+
+    /// \brief Never classify an opaque payload by its leading bytes.
+    RequestPayloadEncoding encoding() const {
+        return cancel ? RequestPayloadEncoding::typed_managed_cancel :
+               close ? RequestPayloadEncoding::typed_managed_close : RequestPayloadEncoding::typed_managed_open;
+    }
 };
+
+/// \brief Matches a REMOVE to the unique preceding immutable result, allowing only later fills.
+bool matches_return_source(const TypedManagedOpenBinding &remove, const OperationRecord &source);
 
 /// \brief Recognizes typed-looking bytes only for blocking the raw manager seam.
 /// \return True for complete/partial reserved magic; never classifies disk encoding.

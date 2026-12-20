@@ -30,17 +30,24 @@ ObservationWindow current_window() {
 /// \brief The broker must bind both tickets; symbol, magic or timing alone never suffice.
 ReconciliationDescriptor make_descriptor(
     const OperationKey &key, const ReconciliationBaseline &baseline,
-    ObservationWindow window, const dispatch::TypedManagedOpenIntent &intent) {
+    ObservationWindow window, const dispatch::TypedManagedOpenBinding &binding) {
+    if (binding.cancel) {
+        auto absent = expect_reconciliation_transition(
+            ReconciliationPredicateKind::active_order_absent, binding.cancel->order, true,
+            ReconciliationTransition::present_to_absent, 0, std::nullopt);
+        return {key.account, baseline, {absent}, OperationState::cancelled,
+                key.trade_id, key.operation_id, binding.requested_volume()};
+    }
     const auto present = [&](ReconciliationPredicateKind kind, std::uint64_t correlation) {
         return expect_reconciliation_transition(kind, std::nullopt, false,
             ReconciliationTransition::absent_to_present, correlation, window);
     };
     return {key.account, baseline,
-            {present(intent.filling == dispatch::ManagedOpenFilling::return_order
+            {present(binding.filling == 2
                          ? ReconciliationPredicateKind::broker_order_present
                          : ReconciliationPredicateKind::history_order_present, 1),
              present(ReconciliationPredicateKind::history_deal_present, 2)},
-            OperationState::filled, key.trade_id, key.operation_id, intent.logical_volume};
+            OperationState::filled, key.trade_id, key.operation_id, binding.requested_volume()};
 }
 
 /// \brief Require one complete order/deal window and stable correlation identifiers.
@@ -108,6 +115,12 @@ SessionSnapshot ManagedSession::snapshot(SessionStatus status) {
             !state->slice.remainder_final)
             snapshot_.pending = state->slice.requested_volume - state->slice.result_volume;
         const auto record = journal_.find({account_, snapshot_.trade_id, snapshot_.operation_id});
+        if (record && record->operation_kind == OperationKind::cancel &&
+            state->slice.state != managed_trade::OperationState::cancelled) {
+            const auto parent = journal_.find({account_, snapshot_.trade_id, snapshot_.operation_id - 1});
+            if (parent && parent->reconciliation_descriptor && !parent->remainder_final)
+                snapshot_.pending = parent->reconciliation_descriptor->requested_volume - parent->settled_volume;
+        }
         snapshot_.barrier_reached = record && journal_at_least_dispatching(record->journal_state);
         if (record)
             snapshot_.operation = record->operation_kind;
@@ -183,7 +196,7 @@ SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord>
         snapshot_.operation_id = record.key.operation_id;
         snapshot_.operation = record.operation_kind;
         snapshot_.barrier_reached = journal_at_least_dispatching(record.journal_state);
-        snapshot_.requested = binding->logical_volume;
+        snapshot_.requested = binding->requested_volume();
         snapshot_.open = state.open_volume;
         snapshot_.domain = binding->quantity_domain;
         snapshot_.retcode = 0;
@@ -195,6 +208,28 @@ SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord>
         }
         if (!snapshot_.barrier_reached)
             return snapshot(Status::blocked);
+        if (binding->cancel) {
+            if (!scope || record.key.operation_id < 2 ||
+                !dispatch::matches_return_source(*binding, records[record.key.operation_id - 2]) ||
+                state.restore_cancel_reconciliation(record.key.operation_id, binding->requested_volume()) !=
+                    Applied::applied)
+                return snapshot(Status::conflict);
+            if (record.operation_state == OperationState::cancelled) {
+                if (!records[record.key.operation_id - 2].remainder_final ||
+                    state.record_cancel_accepted() != Applied::applied ||
+                    state.reconcile() != Applied::applied)
+                    return snapshot(Status::conflict);
+                status = Status::cancelled;
+            } else if (record.operation_state == OperationState::rejected && !record.result_payload.empty()) {
+                if (state.record_rejected() != Applied::applied || state.reconcile() != Applied::applied)
+                    return snapshot(Status::conflict);
+                status = Status::rejected;
+            } else {
+                status = record.operation_state == OperationState::ambiguous
+                    ? Status::conflict : Status::reconciling;
+            }
+            continue;
+        }
         scope = bound_window(record);
         if (!scope)
             return snapshot(Status::recovery_failed);
@@ -223,7 +258,8 @@ SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord>
     if (!scope || !bind(state, *scope))
         return snapshot(Status::recovery_failed);
     if (origin->quantity_domain == dispatch::ManagedQuantityDomain::nanolots &&
-        (status == Status::filled || status == Status::closed || records.back().remainder_final ||
+        (status == Status::filled || status == Status::closed || status == Status::cancelled ||
+         records.back().remainder_final ||
          (status == Status::rejected && state.open_volume))) {
         try {
             auto collection = manager_->collection_;
@@ -263,6 +299,7 @@ SessionSnapshot ManagedSession::close(
     if (operation_id != previous.operation_id + 1 || operation_id > 128 ||
         !nanolots || nanolots > previous.open || previous.pending ||
         !(previous.status == Status::filled || previous.status == Status::rejected ||
+          previous.status == Status::cancelled ||
           (previous.status == Status::partial && chain_.back().remainder_final)))
         return snapshot(Status::blocked);
 
@@ -290,6 +327,44 @@ SessionSnapshot ManagedSession::close(
     }
 }
 
+
+SessionSnapshot ManagedSession::cancel(std::uint64_t trade_id, std::uint64_t operation_id) {
+    const auto previous = recover();
+    if (!manager_ || !manager_->state() || chain_.empty() || !operation_id ||
+        previous.trade_id != trade_id || previous.status == Status::conflict)
+        return snapshot(Status::blocked);
+    if (operation_id <= previous.operation_id)
+        return chain_.at(operation_id - 1).operation_kind == OperationKind::cancel
+            ? previous : snapshot(Status::conflict);
+    const auto &parent = chain_.back();
+    const auto binding = dispatch::decode_typed_managed_open_binding(parent.request_payload);
+    if (previous.status != Status::partial || !previous.pending || !binding || binding->cancel ||
+        binding->filling != 2 || operation_id != previous.operation_id + 1 || operation_id > 128 ||
+        parent.reconciliation_bindings.size() != 2 || parent.remainder_final)
+        return snapshot(Status::blocked);
+    try {
+        const auto fresh = coordinator_.refresh(manager_->collection_);
+        if (!fresh.sample)
+            return snapshot(Status::conflict);
+        const auto &batch = fresh.sample->batch();
+        const auto target = ownership_.inspect(chain_, batch);
+        if (!target || !target->valid() || target->remaining != previous.open ||
+            dispatch::return_order_evidence(parent, batch, target->identifier, parent.settled_volume) !=
+                dispatch::ManagedOrderEvidence::active)
+            return snapshot(Status::conflict);
+        const dispatch::ManagedRemainderTarget cancel_target{
+            parent.reconciliation_bindings.front().broker_ticket, parent.result_source_revision,
+            parent.settled_volume, target->identifier, target->ticket, target->remaining,
+            binding->close.has_value()};
+        return prepare({account_, trade_id, operation_id},
+            {account_, binding->symbol, static_cast<dispatch::ManagedOpenSide>(binding->side),
+             binding->logical_volume, dispatch::ManagedOpenFilling::return_order, previous.domain,
+             static_cast<dispatch::ManagedExecution>(binding->execution_mode), binding->deviation_points},
+            std::nullopt, cancel_target);
+    } catch (const std::exception &) {
+        return snapshot(Status::conflict);
+    }
+}
 
 SessionSnapshot ManagedSession::open(
     std::uint64_t trade_id, const dispatch::TypedManagedOpenIntent &intent) {
@@ -325,14 +400,12 @@ SessionSnapshot ManagedSession::open(
 
 SessionSnapshot ManagedSession::prepare(
     const OperationKey &key, const dispatch::TypedManagedOpenIntent &intent,
-    std::optional<dispatch::ManagedPositionTarget> close) {
+    std::optional<dispatch::ManagedPositionTarget> close,
+    std::optional<dispatch::ManagedRemainderTarget> cancel) {
     const auto window = *manager_->collection_.history_deals_window;
     SessionSnapshot result{};
     const bool held = manager_->loop_.with_dispatch_capability([&] {
         result = snapshot(Status::blocked);
-        if (manager_->loop_.intent_admission(key).status !=
-                dispatch::PrivateOwnerLoopIntentStatus::accepted)
-            return;
         const auto source = collect_managed_open_capabilities(account_, intent.symbol, lease_);
         if (!source.snapshot || source.snapshot->runtime_generation() != runtime_.generation_)
             return;
@@ -345,16 +418,20 @@ SessionSnapshot ManagedSession::prepare(
                 static_cast<std::uint32_t>(data.account.trade_mode) != original->account_trade_mode)
                 return;
         }
-        const auto factory = CanonicalManagedOpenRequest::create(key, intent, *source.snapshot, lease_, close);
+        const auto factory = CanonicalManagedOpenRequest::create(key, intent, *source.snapshot,
+                                                                  lease_, close, cancel);
         if (!factory.request) {
             result = snapshot(Status::invalid_intent);
             return;
         }
+        const auto &binding = factory.request->binding();
+        if (!manager_->loop_.intent_admission(key, cancel ? &binding : nullptr).accepted())
+            return;
         const auto created = persist_typed_managed_open_request(store_, *factory.request, lease_);
         if (!created.accepted() || !created.record)
             return;
         const auto prepared = manager_->prepare_created(*created.record,
-            make_descriptor(key, coordinator_.capture_baseline(), window, intent));
+            make_descriptor(key, coordinator_.capture_baseline(), window, binding));
         if (prepared.status != Step::prepared || !prepared.record)
             return;
         snapshot(Status::prepared);
@@ -379,6 +456,17 @@ SessionSnapshot ManagedSession::submit(const OperationRecord &prepared) {
         if (binding->close) {
             const auto checked = ownership_.inspect(chain_, second.sample->batch());
             if (!checked || !(*checked == *binding->close))
+                return snapshot(Status::conflict);
+        }
+        if (binding->cancel) {
+            const auto &batch = second.sample->batch();
+            const auto checked = ownership_.inspect(chain_, batch);
+            if (!checked || checked->identifier != binding->cancel->identifier ||
+                checked->ticket != binding->cancel->position_ticket || checked->remaining != binding->cancel->open ||
+                !dispatch::matches_return_source(*binding, chain_.back()) ||
+                dispatch::return_order_evidence(chain_.back(), batch, checked->identifier,
+                                                 binding->cancel->executed) !=
+                    dispatch::ManagedOrderEvidence::active)
                 return snapshot(Status::conflict);
         }
         EnvironmentConsistencyRequest scope;
@@ -429,7 +517,7 @@ SessionSnapshot ManagedSession::observe() {
         return snapshot(Status::recovery_failed);
     if (record->remainder_final)
         return snapshot_;
-    if (record->reconciliation_bindings.empty())
+    if (record->reconciliation_bindings.empty() && record->operation_kind != OperationKind::cancel)
         return snapshot(Status::reconciling);
     try {
         const auto result = manager_->reconcile();
@@ -437,6 +525,8 @@ SessionSnapshot ManagedSession::observe() {
             return snapshot(Status::conflict);
         switch (result.owner->status) {
         case Step::completed:
+            if (record->operation_kind == OperationKind::cancel)
+                return snapshot(Status::cancelled);
             return snapshot(manager_->state() && manager_->state()->close_obligation.satisfied
                                 ? Status::closed : Status::filled);
         case Step::partially_filled: return snapshot(Status::partial);

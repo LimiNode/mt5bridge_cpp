@@ -62,6 +62,11 @@ struct ManagedOpenCapabilityData {
     std::uint64_t position_identifier = 0; ///< Populated only for an isolated position.
     std::uint64_t position_ticket = 0; ///< Current request target, not its stable identifier.
     std::uint64_t position_side = 0; ///< BUY/SELL when the symbol has exactly one position.
+    std::uint64_t position_units = 0; ///< Exact sole position, excluding active orders.
+    std::uint64_t remainder_order = 0; ///< Sole partially filled RETURN ticket or zero.
+    std::uint64_t remainder_identifier = 0; ///< Position joined by the live order.
+    std::uint64_t remainder_side = 0; ///< BUY/SELL of the pending quantity.
+    std::uint64_t remainder_units = 0; ///< Original step numerator still on the book.
 
     /// \brief A retained sample must satisfy both the tick and local collection deadlines.
     bool quote_current() const {

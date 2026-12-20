@@ -264,6 +264,11 @@ private:
         const OperationReconciliationWorker &worker,
         const OperationRecord &open_record) const;
 
+    /// \brief Reconciles a proved RETURN cancellation and any last racing fill.
+    OwnerStepResult settle_return_removal(const OperationRecord &remove,
+        const OperationRecord &parent, const OperationReconciliationCycle &cycle,
+        OperationReconciliationWorker &worker);
+
     /// \brief Moves the durable journal record to observation-only reconciliation.
     bool mark_journal_reconciling(const OperationKey &key);
 
@@ -287,7 +292,7 @@ private:
     /// \return The fenced durable transition, or empty when ownership moved.
     std::optional<JournalMutationResult> fenced_settlement_transition(
         const OperationKey &key, OperationState target_state,
-        std::uint64_t settled_volume, bool remainder_final = false,
+        std::optional<std::uint64_t> settled_volume, bool remainder_final = false,
         std::vector<ManagedExitDeal> exits = {}) const;
 
     /// \brief Validates the authoritative history-deal attribution context.

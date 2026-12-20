@@ -526,6 +526,10 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
                          "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" execution)
         set_tests_properties(mt5bridge_managed_execution PROPERTIES TIMEOUT 150)
+        add_test(NAME mt5bridge_managed_cancellation
+                 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
+                         "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" cancel)
+        set_tests_properties(mt5bridge_managed_cancellation PROPERTIES TIMEOUT 150)
         add_executable(mt5bridge_typed_managed_open_request_test
                        tests/typed_managed_open_request_test.cpp)
         target_compile_definitions(mt5bridge_typed_managed_open_request_test PRIVATE

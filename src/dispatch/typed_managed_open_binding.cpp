@@ -41,6 +41,8 @@ constexpr std::uint32_t kNanolotVersion = 2;
 constexpr std::uint32_t kCloseVersion = 3;
 /// \brief Non-Market DEAL: explicit quote, optional deviation and optional close target.
 constexpr std::uint32_t kPricedVersion = 4;
+/// \brief REMOVE one result-bound active RETURN remainder, never an arbitrary ticket.
+constexpr std::uint32_t kRemoveVersion = 5;
 
 /// \brief Checks exact bounded UTF-8 without NUL, controls, overlong forms or surrogates.
 bool valid_text(std::string_view text, std::size_t max_bytes) {
@@ -84,6 +86,15 @@ bool valid_text(std::string_view text, std::size_t max_bytes) {
 /// \brief Validates immutable policy, source metadata and exact quantities.
 bool valid_fields(const TypedManagedOpenBinding &binding) {
     const auto &volume = binding.broker_volume;
+    if (binding.cancel) {
+        const auto &rest = *binding.cancel;
+        if (binding.close || binding.filling != 2 || !binding.quote ||
+            binding.key.operation_id < 2 || !rest.order || !rest.result_revision ||
+            !rest.executed || rest.executed >= binding.logical_volume || !rest.identifier ||
+            !rest.position_ticket || !rest.open ||
+            (rest.reducing ? rest.open < binding.requested_volume() : rest.open != rest.executed))
+            return false;
+    }
     if (binding.quote.has_value() != (binding.execution_mode != 2) ||
         (binding.quote && (!binding.quote->valid() ||
                            binding.quantity_domain != ManagedQuantityDomain::nanolots)))
@@ -202,6 +213,11 @@ std::optional<std::vector<std::uint8_t>> canonical_managed_open_json(
     const TypedManagedOpenBinding &binding) {
     if (!valid_fields(binding))
         return std::nullopt;
+    if (binding.cancel) {
+        const auto remove = std::string("{\"action\":8,\"order\":") +
+                            std::to_string(binding.cancel->order) + "}";
+        return std::vector<std::uint8_t>(remove.begin(), remove.end());
+    }
     auto json = std::string("{\"action\":1,\"type\":") + std::to_string(binding.side) +
         ",\"symbol\":" + json_identity(binding.symbol) + ",\"volume\":" +
         decimal_volume(binding.broker_volume) + ",\"type_filling\":" +
@@ -226,7 +242,7 @@ std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
     if (!canonical || binding.request_json != *canonical)
         return std::nullopt;
     std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end());
-    append_u32(bytes, binding.quote ? kPricedVersion : binding.close ? kCloseVersion :
+    append_u32(bytes, binding.cancel ? kRemoveVersion : binding.quote ? kPricedVersion : binding.close ? kCloseVersion :
                       binding.quantity_domain == ManagedQuantityDomain::whole_lots
                           ? kWholeLotVersion : kNanolotVersion);
     append_u32(bytes, binding.quote && binding.close ? 1U : 0U);
@@ -275,6 +291,15 @@ std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
         append_u64(bytes, binding.close->evidence_digest);
         append_u64(bytes, binding.close->remaining);
     }
+    if (binding.cancel) {
+        append_u64(bytes, binding.cancel->order);
+        append_u64(bytes, binding.cancel->result_revision);
+        append_u64(bytes, binding.cancel->executed);
+        append_u64(bytes, binding.cancel->identifier);
+        append_u64(bytes, binding.cancel->position_ticket);
+        append_u64(bytes, binding.cancel->open);
+        append_u32(bytes, binding.cancel->reducing ? 1U : 0U);
+    }
     if (!append_payload(bytes, binding.request_json, kMaxBindingBytes) ||
         bytes.size() > kMaxBindingBytes)
         return std::nullopt;
@@ -294,11 +319,11 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
     std::uint32_t deviation_policy = 0;
     TypedManagedOpenBinding binding;
     if (!read_u32(payload, offset, version) ||
-        version < kWholeLotVersion || version > kPricedVersion ||
+        version < kWholeLotVersion || version > kRemoveVersion ||
         !read_u32(payload, offset, flags) || flags > (version == kPricedVersion ? 1U : 0U) ||
         !read_u32(payload, offset, quantity_domain) ||
         quantity_domain != (version == kWholeLotVersion ? kWholeLotVersion : kNanolotVersion) ||
-        !read_u32(payload, offset, price_policy) || price_policy != (version == kPricedVersion ? 1U : 0U) ||
+        !read_u32(payload, offset, price_policy) || price_policy != (version >= kPricedVersion ? 1U : 0U) ||
         !read_u32(payload, offset, deviation_policy) || deviation_policy > price_policy ||
         !read_string(payload, offset, binding.key.account.server,
                      sizeof(Mt5AccountInfo{}.server) - 1) ||
@@ -344,6 +369,19 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
             !read_u64(payload, offset, target.remaining))
             return std::nullopt;
     }
+    if (version == kRemoveVersion) {
+        auto &target = binding.cancel.emplace();
+        std::uint32_t reducing = 0;
+        if (!read_u64(payload, offset, target.order) ||
+            !read_u64(payload, offset, target.result_revision) ||
+            !read_u64(payload, offset, target.executed) ||
+            !read_u64(payload, offset, target.identifier) ||
+            !read_u64(payload, offset, target.position_ticket) ||
+            !read_u64(payload, offset, target.open) ||
+            !read_u32(payload, offset, reducing) || reducing > 1)
+            return std::nullopt;
+        target.reducing = reducing != 0;
+    }
     if (!read_payload(payload, offset, binding.request_json, kMaxBindingBytes) ||
         offset != payload.size())
         return std::nullopt;
@@ -354,12 +392,38 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
                : std::nullopt;
 }
 
+bool matches_return_source(const TypedManagedOpenBinding &remove, const OperationRecord &source) {
+    if (!remove.cancel || source.key.account != remove.key.account ||
+        source.key.trade_id != remove.key.trade_id ||
+        source.key.operation_id != remove.key.operation_id - 1 ||
+        !source.reconciliation_descriptor || source.reconciliation_bindings.size() != 2 ||
+        source.reconciliation_bindings[0].correlation_id != 1 ||
+        source.reconciliation_bindings[0].broker_ticket != remove.cancel->order ||
+        source.result_source_revision != remove.cancel->result_revision ||
+        source.settled_volume < remove.cancel->executed || source.result_payload.empty() ||
+        !typed_managed_open_record_valid(source))
+        return false;
+    const auto parent = decode_typed_managed_open_binding(source.request_payload);
+    if (!parent || parent->cancel || parent->filling != 2 ||
+        parent->close.has_value() != remove.cancel->reducing ||
+        parent->quantity_domain != remove.quantity_domain || parent->side != remove.side ||
+        parent->logical_volume != remove.logical_volume || !(parent->broker_volume == remove.broker_volume) ||
+        parent->symbol != remove.symbol || parent->execution_mode != remove.execution_mode ||
+        parent->account_margin_mode != remove.account_margin_mode ||
+        parent->account_trade_mode != remove.account_trade_mode ||
+        parent->source_directory != remove.source_directory)
+        return false;
+    return !parent->close ||
+        (parent->close->identifier == remove.cancel->identifier &&
+         parent->close->remaining - remove.cancel->executed == remove.cancel->open);
+}
+
 bool typed_managed_open_record_valid(const OperationRecord &record) {
     if (record.request_encoding == RequestPayloadEncoding::opaque)
         return true;
     const auto binding = decode_typed_managed_open_binding(record.request_payload);
     if (!binding || !record.valid() || record.key != binding->key ||
-        binding->close.has_value() != (record.operation_kind == OperationKind::close) ||
+        binding->operation_kind() != record.operation_kind || binding->encoding() != record.request_encoding ||
         record.settlement_mode != ManagedSettlementMode::legacy)
         return false;
     if (record.remainder_final && (binding->quantity_domain != ManagedQuantityDomain::nanolots ||
@@ -368,6 +432,18 @@ bool typed_managed_open_record_valid(const OperationRecord &record) {
     if (!record.reconciliation_descriptor)
         return true;
     const auto &descriptor = *record.reconciliation_descriptor;
+    if (descriptor.account != binding->key.account ||
+        descriptor.trade_id != binding->key.trade_id ||
+        descriptor.operation_id != binding->key.operation_id ||
+        descriptor.requested_volume != binding->requested_volume())
+        return false;
+    if (binding->cancel) {
+        const auto &p = descriptor.predicates.front();
+        return descriptor.settled_state == OperationState::cancelled &&
+               descriptor.predicates.size() == 1 && p.ticket == binding->cancel->order &&
+               p.kind == ReconciliationPredicateKind::active_order_absent &&
+               p.correlation_id == 0 && p.baseline_present && *p.baseline_present;
+    }
     const bool return_order = binding->filling == 2;
     if (return_order != (descriptor.predicates.front().kind ==
                          ReconciliationPredicateKind::broker_order_present))
@@ -375,10 +451,7 @@ bool typed_managed_open_record_valid(const OperationRecord &record) {
     for (std::size_t i = 1; i < descriptor.predicates.size(); ++i)
         if (descriptor.predicates[i].kind == ReconciliationPredicateKind::broker_order_present)
             return false;
-    return descriptor.account == binding->key.account &&
-           descriptor.trade_id == binding->key.trade_id &&
-           descriptor.operation_id == binding->key.operation_id &&
-           descriptor.requested_volume == binding->logical_volume;
+    return true;
 }
 
 bool typed_open_source_available(const OperationRecord &record) {

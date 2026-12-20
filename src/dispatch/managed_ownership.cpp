@@ -264,6 +264,17 @@ std::optional<ManagedPositionTarget> ManagedOwnership::inspect(
     for (std::size_t i = 1; i < records.size(); ++i) {
         const auto &record = records[i];
         const auto binding = decode_typed_managed_open_binding(record.request_payload);
+        if (binding && binding->cancel) {
+            const auto &parent = records[i - 1];
+            if (record.key.operation_id != i + 1 || record.key != binding->key ||
+                !matches_return_source(*binding, parent) ||
+                target.identifier != binding->cancel->identifier ||
+                (record.operation_state != OperationState::cancelled &&
+                 record.operation_state != OperationState::rejected) ||
+                (record.operation_state == OperationState::cancelled && !parent.remainder_final))
+                return std::nullopt;
+            continue;
+        }
         if (record.key.trade_id != opening.key.trade_id || record.key.account != batch.account ||
             record.key.operation_id != i + 1 || !binding || !binding->close ||
             binding->symbol != original->symbol || binding->side != 1 - original->side ||
@@ -294,7 +305,10 @@ std::optional<ManagedPositionTarget> ManagedOwnership::inspect(
     if (!consumed.empty())
         return std::nullopt;
 
-    const auto &latest = records.back();
+    // REMOVE has no fills of its own. A rejected cancellation can leave
+    // exactly the preceding RETURN order active; no other order is allowed.
+    const auto &latest = records.back().operation_kind == OperationKind::cancel
+        ? records[records.size() - 2] : records.back();
     const auto tail = decode_typed_managed_open_binding(latest.request_payload);
     std::uint64_t live_order = 0;
     if (!historical && tail && tail->filling == 2 && latest.settled_volume) {
@@ -340,6 +354,12 @@ std::optional<std::vector<ManagedExitDeal>> ManagedOwnership::prove_exits(
             chain.push_back(other);
     }
     std::sort(chain.begin(), chain.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+    if (!chain.empty() && chain.back().request_encoding == RequestPayloadEncoding::typed_managed_cancel) {
+        const auto removal = decode_typed_managed_open_binding(chain.back().request_payload);
+        if (!removal || !matches_return_source(*removal, record))
+            return std::nullopt;
+        chain.pop_back();
+    }
     if (chain.empty() || chain.back().key != record.key || chain.back().revision != record.revision)
         return std::nullopt;
     auto &candidate = chain.back();

@@ -36,7 +36,13 @@ side-effecting `order_send` to production callers; that primitive remains
 internal until stage 2 supplies durable intent, account/lease verification,
 and the non-resendable dispatch barrier.
 
-## Implemented Stage 1 slice
+## Installed manager and observation interfaces
+
+[TradeManager V1](managed-trade-manager.md) is a separate optional extension
+of ABI 8. It accepts typed DEMO commands only. Its retained state and host
+event delivery do not change the existing observation ABI.
+
+### Implemented Stage 1 slice
 
 The current ABI 8 implementation exposes the first bounded observation slice
 in [`include/mt5bridge/trade.h`](../include/mt5bridge/trade.h):
@@ -321,7 +327,7 @@ steps; `state()` is read-only and `shutdown()` discards only local state, not
 the caller-owned lease. A second `execute_pending()` after the durable
 dispatch barrier is blocked, including after process restart. Prepared intent
 recovery requires the complete persisted descriptor; ambiguous/incomplete
-records fail closed. The current manager does not schedule work, expose a
+records fail closed. This legacy entry point does not schedule work, expose a
 public ABI, admit another OPEN slice, or activate CLOSE/INOUT settlement.
 It is not a capability provider: the caller must already hold the account
 lease, enter through the trade-critical runtime lane, and supply a fresh
@@ -329,8 +335,9 @@ environment proof. The injected Python transport owns CPython/GIL and module
 lifetime plus decoding and a bounded pre-send request-shape gate (DEAL action,
 valid order type, positive volume, symbol, and no position-targeted OPEN).
 This MVP does not bind caller-selected symbol/side/volume to a typed managed
-request; that authority belongs to the future owner factory. The manager grants
-no public permission or ABI.
+request. The typed factory, runtime-owned collector and ManagedSession supply
+that authority on a separate checked path. The V1 worker uses this path and
+offers no way to supply a raw request, result, lease or dispatch permit.
 
 The current owner-loop slice is exposed by
 [`dispatch/operation_worker.hpp`](../include/mt5bridge/dispatch/operation_worker.hpp).
@@ -727,9 +734,9 @@ reversals and CloseBy, respectively.
 The current Python package has synchronous `order_check`, `order_send`,
 `history_orders_get`, `history_deals_get`, `orders_get`, and `positions_get`.
 The package's `order_send` is an implementation primitive, not a public raw
-bridge method until stage 2 supplies the journal barrier. The package also
+bridge method. Typed submission requires the journal barrier. The package also
 does not expose terminal `OrderSendAsync` or `OnTradeTransaction`. The first
-production manager can therefore be asynchronous to the C++ caller by running
+V1 manager is asynchronous to the C++ caller by running
 these calls on a dedicated worker and delivering bounded events, but it is not
 terminal-native async.
 
@@ -758,6 +765,9 @@ coalesce snapshots by logical ID or emit a `TRADE_EVENT_GAP` containing the
 last delivered revision. The preferred contract is an explicit GAP followed by
 an authoritative snapshot/query; state remains retained by TradeManager so a
 consumer can recover without replaying every intermediate notification.
+V1 implements this as MT5_MANAGER_GAP followed by MT5_MANAGER_SNAPSHOT;
+only the global callback receives GAP. The snapshot is also independently
+queryable while the session is alive.
 
 ## Required test matrix
 

@@ -55,7 +55,7 @@ def market():
         check(child(root, "recover")[-1][0] == "filled")
         check(child(root)[0][0] == "filled")
         audit(root, 1)
-    for mutation in ("lease", "account", "denied", "filling", "step", "exposure"):
+    for mutation in ("lease", "account", "real", "contest", "denied", "filling", "step", "exposure"):
         with tempfile.TemporaryDirectory() as root:
             check(child(root, mutation=mutation)[0][0] == "blocked", mutation)
             check(child(root, "recover")[0][0] == "blocked")

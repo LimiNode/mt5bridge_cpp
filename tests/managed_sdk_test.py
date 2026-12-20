@@ -1,0 +1,117 @@
+"""Black-box qualification of a C++17 application linked only to the installed SDK."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+FAKE = Path(__file__).parent / "fake_manager_mt5_module"
+
+
+def environment(home, root, scenario):
+    env = dict(os.environ, PYTHONHOME=str(home), PYTHONPATH=str(FAKE.resolve()),
+               PYTHONDONTWRITEBYTECODE="1", MT5BRIDGE_FAKE_SESSION=str(root),
+               MT5BRIDGE_FAKE_SCENARIO=scenario, MT5BRIDGE_FAKE_MODE="2")
+    env["PATH"] = os.pathsep.join((str(home), env["PATH"]))
+    return env
+
+
+def child(exe, dll, home, root, command, scenario="ok", expect=0):
+    env = environment(home, root, scenario)
+    result = subprocess.run([exe, dll, root, command], env=env, timeout=30,
+                            capture_output=True, text=True, errors="replace")
+    print(command, result.stdout, result.stderr, flush=True)
+    if result.returncode != expect:
+        raise AssertionError((command, result.returncode, result.stdout, result.stderr))
+    return result.stdout.splitlines()
+
+
+def example(exe, dll, home):
+    with tempfile.TemporaryDirectory() as root:
+        for command, expected, calls in (
+                ("open", "7 1 9 30000000 30000000 0 10009", 1),
+                ("reduce", "7 2 9 10000000 20000000 0 10009", 2),
+                ("recover", "7 2 9 10000000 20000000 0 10009", 2),
+                ("reduce", "7 2 9 10000000 20000000 0 10009", 2),
+                ("finish", "7 3 11 20000000 0 0 10009", 3),
+                ("recover", "7 3 11 20000000 0 0 10009", 3),
+                ("next", "8 1 9 10000000 10000000 0 10009", 4)):
+            rows = child(exe, dll, home, root, command)
+            events = [row for row in rows if row.startswith("event ")]
+            if not events or rows[-1] != "result " + expected:
+                raise AssertionError((expected, rows))
+            book = json.loads(Path(root, "broker.json").read_text())
+            if len(book["requests"]) != calls or len(Path(root, "calls.txt").read_text().splitlines()) != calls:
+                raise AssertionError((command, book))
+            if command == "open" and not events[-1].endswith("order=7010 deal=7011 position=7010 ticket=7110"):
+                raise AssertionError(events)
+
+
+def lifecycle(exe, dll, home):
+    runner = Path(exe).with_name("managed_sdk_lifecycle.exe")
+    for action in ("stop", "destroy", "shutdown", "events", "late", "reinitialize", "stop-race"):
+        with tempfile.TemporaryDirectory() as root:
+            if action == "late":
+                child(runner, dll, home, root, "late-start", "late-signal")
+            scenario = {"late": "late-signal", "events": "ok", "reinitialize": "reinitialize",
+                        "stop-race": "stop-race"}.get(action, "slow")
+            child(runner, dll, home, root, action, scenario)
+            rows = child(exe, dll, home, root, "recover")
+            if rows[-1] != "result 7 1 9 30000000 30000000 0 10009":
+                raise AssertionError((action, rows))
+            if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
+                raise AssertionError("repeated send after stop or replay")
+    for scenario in ("real", "contest", "account"):
+        with tempfile.TemporaryDirectory() as root:
+            child(runner, dll, home, root, "refuse", scenario)
+            if Path(root, "calls.txt").exists():
+                raise AssertionError("unpinned or non-demo session sent")
+    with tempfile.TemporaryDirectory() as root:
+        holder = subprocess.Popen([runner, dll, root, "holder"], env=environment(home, root, "ok"),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 15
+            while not Path(root, "held").exists():
+                if holder.poll() is not None or time.monotonic() > deadline:
+                    raise AssertionError("holder could not acquire shared directory")
+                time.sleep(0.02)
+            child(runner, dll, home, root, "refuse")
+            if Path(root, "calls.txt").exists():
+                raise AssertionError("contender sent")
+        finally:
+            Path(root, "release").touch()
+            output = holder.communicate(timeout=20)
+        if holder.returncode or Path(root, "calls.txt").read_text().splitlines() != ["1"]:
+            raise AssertionError(output)
+
+
+def installed(build, config, home, generator, platform):
+    """Use the package export, not the source build tree or private targets."""
+    with tempfile.TemporaryDirectory() as root:
+        prefix = Path(root, "sdk")
+        consumer = Path(root, "app")
+        project = Path(__file__).parent / "installed_manager"
+        subprocess.run(["cmake", "--install", build, "--config", config, "--prefix", prefix], check=True)
+        # Client restricts dependency search to safe locations, not %PATH%.
+        subprocess.run(["cmake", "-E", "copy_if_different", Path(home, "python311.dll"),
+                        prefix / "bin"], check=True)
+        architecture = ["-A", platform] if platform else []
+        subprocess.run(["cmake", "-S", project, "-B", consumer, "-G", generator, *architecture,
+                        f"-DCMAKE_PREFIX_PATH={prefix}", f"-DCMAKE_BUILD_TYPE={config}"], check=True)
+        subprocess.run(["cmake", "--build", consumer, "--config", config, "--parallel", "2"], check=True)
+        exe, = consumer.rglob("managed_trade_example.exe")
+        dll = prefix / "bin" / "mt5_bridge.dll"
+        example(exe, dll, home)
+        lifecycle(exe, dll, home)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--install":
+        installed(*sys.argv[2:])
+    else:
+        example(*sys.argv[1:4])
+        lifecycle(*sys.argv[1:4])

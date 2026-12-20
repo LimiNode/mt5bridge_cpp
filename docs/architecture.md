@@ -474,8 +474,12 @@ worker process.
    terminal closure is distinct from an absent position. Tests use an
    embedded fake terminal and real Windows stores; see the
    [campaign ledger](trade-manager-campaign-progress.md).
-   The next public-facing layer is the high-level asynchronous `TradeManager`;
-   its side-effecting methods must follow [ADR-0004](adr/0004-trade-reconciliation.md).
+   V10 adds typed REMOVE against an identified RETURN remainder.
+   The [TradeManager V1 SDK](managed-trade-manager.md) exposes a single
+   optional table through ABI 8. Its worker owns one session and its lease;
+   the host polls copied events and runs callbacks outside the DLL. Shutdown
+   closes admission, joins workers outside the lifecycle mutex and drains
+   runtime calls before finalizing CPython. No worker survives DLL unload.
 9. Add timed close obligations, then a separate execution planner for sliced
    entry/exit. Slicing must not be hidden inside a single-trade manager.
 10. Add hybrid virtual/broker exit policies and a risk engine only after the

@@ -122,8 +122,30 @@ SessionSnapshot ManagedSession::snapshot(SessionStatus status) {
                 snapshot_.pending = parent->reconciliation_descriptor->requested_volume - parent->settled_volume;
         }
         snapshot_.barrier_reached = record && journal_at_least_dispatching(record->journal_state);
-        if (record)
+        if (record) {
             snapshot_.operation = record->operation_kind;
+            snapshot_.order_ticket = snapshot_.deal_ticket = 0;
+            if (record->operation_kind == OperationKind::cancel) {
+                const auto removal = dispatch::decode_typed_managed_open_binding(record->request_payload);
+                if (removal && removal->cancel) {
+                    snapshot_.order_ticket = removal->cancel->order;
+                    snapshot_.position_identifier = removal->cancel->identifier;
+                }
+            } else if (record->reconciliation_bindings.size() == 2) {
+                snapshot_.order_ticket = record->reconciliation_bindings[0].broker_ticket;
+                snapshot_.deal_ticket = record->reconciliation_bindings[1].broker_ticket;
+                for (const auto &deal : coordinator_.graph().history_deals()) {
+                    if (deal.ticket == snapshot_.deal_ticket && deal.order_ticket == snapshot_.order_ticket)
+                        snapshot_.position_identifier = deal.position_id;
+                }
+            }
+            snapshot_.position_ticket = 0;
+            if (snapshot_.open && snapshot_.position_identifier) {
+                for (const auto &position : coordinator_.graph().positions())
+                    if (position.identifier == snapshot_.position_identifier)
+                        snapshot_.position_ticket = position.ticket;
+            }
+        }
     }
     return snapshot_;
 }
@@ -407,7 +429,8 @@ SessionSnapshot ManagedSession::prepare(
     const bool held = manager_->loop_.with_dispatch_capability([&] {
         result = snapshot(Status::blocked);
         const auto source = collect_managed_open_capabilities(account_, intent.symbol, lease_);
-        if (!source.snapshot || source.snapshot->runtime_generation() != runtime_.generation_)
+        if (!source.snapshot || source.snapshot->runtime_generation() != runtime_.generation_ ||
+            source.snapshot->data().account.trade_mode != 0)
             return;
         if (close) {
             const auto original = dispatch::decode_typed_managed_open_binding(chain_.front().request_payload);

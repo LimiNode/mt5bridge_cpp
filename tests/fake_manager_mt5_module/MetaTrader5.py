@@ -27,6 +27,7 @@ def _save():
 
 
 def initialize(*args, **kwargs):
+    (_root / f"fake-session-{os.getpid()}").write_text("test-only", encoding="ascii")
     return True
 
 
@@ -44,7 +45,8 @@ def account_info():
     return dict(server="Manager-Demo", login=111 if _scenario == "account" else 424242,
                 currency="USD", balance=1000.0, equity=1000.0,
                 margin_mode=0 if _scenario == "netting" else 2,
-                trade_mode=0, trade_allowed=_scenario != "denied", trade_expert=True,
+                trade_mode=2 if _scenario == "real" else 1 if _scenario == "contest" else 0,
+                trade_allowed=_scenario != "denied", trade_expert=True,
                 fifo_close=False, hedge_allowed=True, leverage=100)
 
 
@@ -109,10 +111,14 @@ def orders_total():
 
 
 def history_orders_get(start, end):
+    if _scenario == "late-signal" and not (_root / "history.ready").exists():
+        return []
     return [] if _scenario == "late" else _book["history"]
 
 
 def history_deals_get(start, end):
+    if _scenario == "late-signal" and not (_root / "history.ready").exists():
+        return []
     if _scenario == "late-close":
         return [row for row in _book["deals"] if row["entry"] == 0]
     if _scenario == "inout" and _book["deals"]:
@@ -188,6 +194,18 @@ def order_send(request):
         os.fsync(stream.fileno())
     if _scenario == "entered":
         os._exit(73)
+    if _scenario == "slow":
+        time.sleep(0.5)
+    if _scenario == "reinitialize":
+        deadline = time.monotonic() + 3
+        while not (_root / "initialized").exists():
+            if time.monotonic() > deadline:
+                (_root / "init-timeout").touch()
+                break
+            time.sleep(0.01)
+    if _scenario == "stop-race":
+        time.sleep(0.5)
+        (_root / "transport-returning").touch()
     if _scenario == "exception":
         raise RuntimeError("transport unavailable")
     if _scenario == "none":

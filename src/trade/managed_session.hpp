@@ -6,6 +6,7 @@
 #include "private_trade_manager.hpp"
 #include "managed_ownership.hpp"
 #include "typed_managed_open_request.hpp"
+#include <mt5bridge/trade/manager.h>
 
 #include <functional>
 #include <memory>
@@ -50,8 +51,12 @@ namespace mt5bridge::trade {
 
 /// \brief Outcomes distinguish a durable blocker from a broker refusal or pending evidence.
 enum class SessionStatus {
-    unavailable, idle, prepared, blocked, invalid_intent, recovery_failed,
-    rejected, reconciling, partial, filled, conflict, closed, cancelled
+    unavailable = MT5_MANAGER_OFFLINE, idle = MT5_MANAGER_IDLE, prepared = MT5_MANAGER_PREPARED,
+    blocked = MT5_MANAGER_BLOCKED, invalid_intent = MT5_MANAGER_INVALID_INTENT,
+    recovery_failed = MT5_MANAGER_RECOVERY_FAILED, rejected = MT5_MANAGER_REJECTED,
+    reconciling = MT5_MANAGER_RECONCILING, partial = MT5_MANAGER_PARTIAL,
+    filled = MT5_MANAGER_FILLED, conflict = MT5_MANAGER_CONFLICT, closed = MT5_MANAGER_CLOSED,
+    cancelled = MT5_MANAGER_CANCELLED
 };
 
 /// \brief Logical quantities use the immutable request's units, not current broker metadata.
@@ -67,6 +72,10 @@ struct SessionSnapshot {
     bool barrier_reached = false;
     dispatch::ManagedQuantityDomain domain = dispatch::ManagedQuantityDomain::whole_lots;
     OperationKind operation = OperationKind::unspecified;
+    std::uint64_t order_ticket = 0;
+    std::uint64_t deal_ticket = 0;
+    std::uint64_t position_identifier = 0;
+    std::uint64_t position_ticket = 0;
 };
 
 /// \brief Single-owner synchronous core. Only a fresh explicit command can dispatch.

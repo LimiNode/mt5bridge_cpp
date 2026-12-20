@@ -159,8 +159,10 @@ std::optional<AccountKey> decode_account(PyObject *object) {
         PyErr_Clear();
         return std::nullopt;
     }
-    const char *server_text = PyUnicode_AsUTF8(server.get());
-    if (!server_text) {
+    Py_ssize_t length = 0;
+    const char *server_text = PyUnicode_AsUTF8AndSize(server.get(), &length);
+    if (!server_text || length <= 0 ||
+        std::char_traits<char>::length(server_text) != static_cast<std::size_t>(length)) {
         PyErr_Clear();
         return std::nullopt;
     }
@@ -542,6 +544,9 @@ std::optional<AccountKey> Mt5PythonAccountProbe::current_account() {
     PyRef snapshot(PyObject_CallMethod(reinterpret_cast<PyObject *>(mt5_), "account_info",
                                        nullptr));
     if (!snapshot)
+        return std::nullopt;
+    std::uint32_t mode = 0;
+    if (require_demo_ && (!read_uint32(snapshot.get(), "trade_mode", &mode) || mode != 0))
         return std::nullopt;
     return decode_account(snapshot.get());
 }

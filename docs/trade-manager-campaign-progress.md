@@ -1,9 +1,8 @@
 # TradeManager campaign checkpoint
 
-Updated 2026-11-30. Evidence is separated from future acceptance criteria.
-Current scope follows the specific reviewed handoff: collector integration,
-then request/binding Draft for independent review, then separate manager wiring.
-The broader campaign does not bypass that checkpoint or enable demo orders.
+Updated 2026-12-20. The integration branch is `integration/bounded-trade-manager`.
+Dependent drafts qualify one isolated symbol and one active TradeId per account.
+They are review checkpoints, not automatic permission to merge or trade.
 
 ## Completed baseline
 
@@ -17,14 +16,18 @@ The broader campaign does not bypass that checkpoint or enable demo orders.
   OperationJournal/Windows store/lease -> existing admission/one-shot/Python
   transport -> existing reconciliation/owner. No parallel execution engine.
 
-## Current independently reviewable slice
+## Accepted request binding
 
 [Typed request/binding v1](typed-managed-open-request-binding.md) implements
 canonical Market FOK/IOC request bytes, actual shared Python decoding and immutable
-existing-journal payloads. The feature PR records exact final HEAD and both CI
-run IDs; they must match that HEAD before review/merge. Local full Release CTest
-passes 51/51; new native codec/factory/test use /W4 /WX. Newly discovered findings
-and final evidence belong to that review, not an assumption of completion.
+existing-journal payloads. #87 merged reviewed `eebed4a9acc71d7499028219980fb81014cbbd75`
+as `df48820ea7dae624e2d170516c4bf07864a8e907` (both parents verified).
+[Push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/46413250785),
+[PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/46413259080) and
+[post-merge](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50561388787)
+each passed four jobs and Windows Release CTest 51/51. Journal v7 explicitly
+tags typed requests. Versions 1-6 remain opaque; the raw manager cannot acquire
+typed submission authority. The 45 exported C names are the compatibility baseline.
 
 The final full run passed 51/51. An earlier full run had one transient failure
 in the existing realtime multiplicity test (duplicate `[7,8,9]` delivery); it
@@ -44,17 +47,24 @@ Finding ledger:
 | Internal audit: raw CAS could revive a terminal typed record or rewind dispatching without changing payload | Terminal-revival regression reproduced before fix; typed-only state-machine/fencing guard now rejects both, preserves durable frontier and legal result progression |
 | Reused B2 header under Windows macro environment | Native codec defines NOMINMAX before SDK includes; exact numeric algorithm unchanged |
 
-## Next measurable milestones, not implemented claims
+## Campaign acceptance gates
 
-1. Independent review of request/binding Draft. No auto-merge.
-2. Separate private-manager PR: typed BUY/SELL -> authentic source -> validation ->
-   durable preparation -> pre-barrier recollection -> one fake send -> evidence
-   reconciliation -> restart with total order_send count 1. Rejection, partial
-   IOC, timeout/exception, malformed result, lease/account/capability changes,
-   incomplete history and pre/post-barrier crash cases remain mandatory.
-3. Only after that Market milestone: execution policy expansion INSTANT ->
-   REQUEST -> EXCHANGE through the same pipeline, with reviewed source-owned
-   price/deviation/filling. RETURN needs residual-order semantics, not just enum support.
+| Slice | Required observation |
+| --- | --- |
+| 1. Market | One preparation, fresh account/lease and policy before admission, real embedded Python, authoritative history. Process death after barrier permits zero sends, never a retry. Once entered, exactly one call per OperationId survives restart. |
+| 2. Quantity | Versioned exact units from intent through every deal and replay. Whole-lot legacy bytes retain their interpretation. Distinguish exposure, unfilled request and active remainder. |
+| 3. Ownership and CLOSE | Durable source set plus fresh position/history, no external residue. BUY/SELL 0.03 -> close 0.01 -> restart -> close 0.02 -> next trade. Keep POSITION_IDENTIFIER distinct from the current ticket. |
+| 4. Execution | INSTANT, REQUEST, EXCHANGE using the same admission path. Quote freshness, points, filling, RETURN remainder/cancellation and restart. |
+| 5. SDK | Installed C++17 consumer through Client, old consumer with new DLL, bounded host-thread events/GAP, stop and recovery. |
+| 6. Qualification | Release, strict native/production, formal models, fault and concurrency matrix, independent review. Demo evidence is separate from all fake results. |
+
+Two proposed notes used 0045. Keep [#78](https://github.com/LimiNode/mt5bridge_cpp/pull/78)
+as the dated readiness inventory (0045), retain the existing [0046](adr/0046-managed-open-restart-reconciliation.md),
+and use 0047 for the ownership decision derived from [#82](https://github.com/LimiNode/mt5bridge_cpp/pull/82).
+The inventory predates the owner loop, collector and typed binding; it is not
+a statement that these are still missing. A B3D proof attests an allocation,
+not exclusive current ownership or permission to close. Both source PRs remain
+separate; no historical proposal overrides a current test or durable contract.
 
 ## Real-trading blockers / gap assessment
 

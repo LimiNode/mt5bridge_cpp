@@ -275,7 +275,7 @@ private:
     /// \return The fenced durable transition, or empty when ownership moved.
     std::optional<JournalMutationResult> fenced_settlement_transition(
         const OperationKey &key, OperationState target_state,
-        std::uint64_t settled_volume) const;
+        std::uint64_t settled_volume, bool remainder_final = false) const;
 
     /// \brief Validates the authoritative history-deal attribution context.
     /// \param cycle Confirmed observation cycle carrying the graph sample.
@@ -288,24 +288,13 @@ private:
         const OperationReconciliationWorker &worker,
         const OperationRecord &record, DealDirection direction) const;
 
-    /// \brief Aggregates post-baseline entry deals for initial OPEN settlement.
+    /// \brief Aggregates each unique attributed deal for initial and late settlement.
     /// \param cycle Confirmed observation cycle carrying the graph sample.
     /// \param worker Worker that produced the cycle and its baseline.
     /// \param record Durable operation record with result-derived bindings.
     /// \return Fresh logical executed volume, or empty when attribution is
     ///         incomplete or the broker volume cannot be represented safely.
     std::optional<managed_trade::Volume> history_deal_volume(
-        const OperationReconciliationCycle &cycle,
-        const OperationReconciliationWorker &worker,
-        const OperationRecord &record, DealDirection direction) const;
-
-    /// \brief Aggregates cumulative attributed volume for a late OPEN or CLOSE fill.
-    /// \param cycle Confirmed observation cycle carrying a complete history window.
-    /// \param worker Worker that produced the cycle and its baseline.
-    /// \param record Durable operation record with result-derived bindings.
-    /// \return Cumulative logical entry volume, or empty when the authoritative
-    ///         window or deal fields are incomplete.
-    std::optional<managed_trade::Volume> history_deal_cumulative_volume(
         const OperationReconciliationCycle &cycle,
         const OperationReconciliationWorker &worker,
         const OperationRecord &record, DealDirection direction) const;

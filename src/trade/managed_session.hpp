@@ -62,6 +62,7 @@ struct SessionSnapshot {
     std::uint64_t pending = 0;
     std::uint32_t retcode = 0;
     bool barrier_reached = false;
+    dispatch::ManagedQuantityDomain domain = dispatch::ManagedQuantityDomain::whole_lots;
 };
 
 /// \brief Single-owner synchronous core. Only a fresh explicit command can dispatch.

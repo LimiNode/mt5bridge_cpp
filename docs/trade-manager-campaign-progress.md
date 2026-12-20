@@ -83,6 +83,32 @@ the outcome remains unresolved, even if a similar trade appears in history.
 The scenario also changes account, lease, permissions, filling, grid and
 exposure between preparation and admission. No real terminal is used.
 
+[Draft #88](https://github.com/LimiNode/mt5bridge_cpp/pull/88) at
+`0348199dd129d61c5239c3d9a1543b63ddca9fae` passed
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50563445798) and
+[PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50563452068) CI.
+
+## 2. Exact quantities
+
+The immutable MT5TOPEN version/domain pair 1/1 keeps whole lots. Pair 2/2 uses
+integer nanolots (1 lot = 1,000,000,000). Descriptor, operation, owner and
+snapshot quantities are in the bound domain. A step at scale S is worth
+step_units × 10^(9−S) nanolots. No rounding to step or multiplication of a
+binary64 aggregate: B2 checks each ticket's unique grid value before addition.
+An old operation is replayed with its own grid even when the symbol step changes.
+
+Journal v8 adds one terminal-remainder bit for typed records; opaque writes
+remain v7 and v1–7 readers default the bit to false. An IOC remains partial
+with its execution retained when a cancelled historical order, its exact
+unexecuted volume and the complete active book prove no outstanding remainder.
+An incomplete fill history is still observation-only. The fake separately
+exercises a late second fill and terminal partial IOC across process restarts.
+The first strict test compile exposed the Windows max macro after Python.h;
+the B2 numeric_limits calls now use macro-safe spelling.
+An initial validator run rejected the legacy positive control 9007199254740994
+whole lots because a new check scaled it into nanolots. V1 now keeps its
+original whole-lot round trip, with the old boundary regression unchanged.
+
 ## Real-trading blockers / gap assessment
 
 | Gap | Minimal controlled demo OPEN | Mature manager |

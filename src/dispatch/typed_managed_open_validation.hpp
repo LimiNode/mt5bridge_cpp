@@ -3,6 +3,7 @@
 /// \file typed_managed_open_validation.hpp
 /// \brief Checks supplied OPEN quantities and policy without granting authority.
 
+#include "managed_opening_quantity_contract.hpp"
 #include <mt5bridge/dispatch/broker_reversal_reconciliation.hpp>
 #include <mt5bridge/reconciliation/graph.hpp>
 #include <mt5bridge/trade/symbol.h>
@@ -19,13 +20,14 @@ enum class ManagedOpenSide { unspecified = -1, buy = 0, sell = 1 };
 /// \brief Explicit market-execution policies; values are ORDER_FILLING enums.
 enum class ManagedOpenFilling { unspecified = -1, fok = 0, ioc = 1 };
 
-/// \brief Desired whole-lot OPEN, not an authenticated or dispatchable request.
+/// \brief Desired OPEN in an explicit unit domain, not dispatch authority.
 struct TypedManagedOpenIntent {
     AccountKey account; ///< Desired server/login scope.
     std::string symbol; ///< Exact, bounded UTF-8 symbol identity.
     ManagedOpenSide side = ManagedOpenSide::unspecified; ///< Required direction.
-    std::uint64_t logical_volume = 0; ///< Legacy units: one unit is one lot.
+    std::uint64_t logical_volume = 0; ///< Exact units of quantity_domain.
     ManagedOpenFilling filling = ManagedOpenFilling::unspecified; ///< No default.
+    ManagedQuantityDomain quantity_domain = ManagedQuantityDomain::whole_lots;
 };
 
 /// \brief Unauthenticated inputs used only for pure consistency checks.

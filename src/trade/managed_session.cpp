@@ -136,6 +136,7 @@ SessionSnapshot ManagedSession::recover() {
     if (!binding || binding->source_directory != store_.directory().u8string())
         return snapshot(Status::conflict);
     snapshot_.requested = binding->logical_volume;
+    snapshot_.domain = binding->quantity_domain;
     // A restart never reuses a process-local sealed command, even before the barrier.
     if (!snapshot_.barrier_reached)
         return snapshot(Status::blocked);
@@ -155,6 +156,8 @@ SessionSnapshot ManagedSession::recover() {
             state.reconcile() != Applied::applied)
             return snapshot(Status::recovery_failed);
         status = full ? Status::filled : Status::partial;
+        if (record.remainder_final)
+            state.pending_remainder_volume = 0;
     } else if (record.operation_state == OperationState::ambiguous) {
         status = Status::conflict;
     }
@@ -174,6 +177,7 @@ SessionSnapshot ManagedSession::open(
         return snapshot(Status::invalid_intent);
     if (!bind(initial, window))
         return snapshot(Status::unavailable);
+    snapshot_.domain = intent.quantity_domain;
     SessionSnapshot result{};
     const bool held = manager_->loop_.with_dispatch_capability([&] {
         result = snapshot(Status::blocked);
@@ -260,6 +264,8 @@ SessionSnapshot ManagedSession::observe() {
     const auto record = journal_.find({account_, snapshot_.trade_id, snapshot_.operation_id});
     if (!record || !record->reconciliation_descriptor)
         return snapshot(Status::recovery_failed);
+    if (record->remainder_final)
+        return snapshot_;
     if (record->reconciliation_bindings.empty())
         return snapshot(Status::reconciling);
     try {

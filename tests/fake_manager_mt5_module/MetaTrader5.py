@@ -49,6 +49,10 @@ def terminal_info():
 
 
 def symbol_info(symbol):
+    if _scenario == "quarter":
+        return dict(name=symbol, trade_mode=4, trade_exemode=2, order_mode=127,
+                    filling_mode=3, volume_min=0.25, volume_max=100.0,
+                    volume_step=0.25, volume_limit=0.0)
     return dict(name=symbol, trade_mode=4, trade_exemode=2, order_mode=127,
                 filling_mode=1 if _scenario == "filling" else 3,
                 volume_min=0.01, volume_max=100.0,
@@ -85,6 +89,10 @@ def history_orders_get(start, end):
 
 
 def history_deals_get(start, end):
+    if _scenario == "first":
+        return _book["deals"][:1]
+    if _scenario == "reverse":
+        return list(reversed(_book["deals"]))
     return [] if _scenario == "late" else _book["deals"]
 
 
@@ -126,6 +134,19 @@ def order_send(request):
     retcode = 10006 if _scenario == "reject" else 10009
     if retcode == 10009:
         _fill(request, order, deal)
+        if _scenario in ("split", "first"):
+            first = _book["deals"][-1]
+            first["volume"] = 0.01
+            _book["deals"].append(dict(first, ticket=deal + 1, volume=0.02))
+        elif _scenario == "ioc":
+            retcode = 10010
+            _book["history"][-1].update(state=2, volume_current=0.02)
+            _book["deals"][-1]["volume"] = 0.01
+            _book["positions"][-1]["volume"] = 0.01
+        elif _scenario == "invalid-deal":
+            _book["deals"][-1]["volume"] = 0.015
+        elif _scenario == "overfill":
+            _book["deals"][-1]["volume"] = 0.04
         _save()
     else:
         order = deal = 0

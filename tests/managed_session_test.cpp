@@ -82,6 +82,10 @@ void run(const std::filesystem::path &root, const std::string &action, const std
     if (action == "open") {
         trace(session.open(7, {account, "EURUSD", dispatch::ManagedOpenSide::buy,
                               1, dispatch::ManagedOpenFilling::ioc}));
+    } else if (action.rfind("nano:", 0) == 0) {
+        trace(session.open(7, {account, "EURUSD", dispatch::ManagedOpenSide::buy,
+                              std::stoull(action.substr(5)), dispatch::ManagedOpenFilling::ioc,
+                              dispatch::ManagedQuantityDomain::nanolots}));
     } else {
         trace(session.recover());
     }

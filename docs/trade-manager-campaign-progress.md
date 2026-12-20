@@ -66,6 +66,23 @@ a statement that these are still missing. A B3D proof attests an allocation,
 not exclusive current ownership or permission to close. Both source PRs remain
 separate; no historical proposal overrides a current test or durable contract.
 
+## 1. Typed Market session
+
+The private session holds the account lease, enters the existing owner loop,
+creates exactly one queued factory record, and lets the owner complete its
+preparation. Two accepted graph samples, the rebased descriptor, a fresh
+collector read and the shared Python decoder precede the durable barrier.
+The factory never runs inside an already held Python lane. The final dispatch
+frame retains no Python objects afterwards. No raw send entry point was added.
+
+The file-backed fake records requests before any result. The process test
+interrupts revisions 1–6 (blocked preparation), 7–8 (non-resendable, zero
+calls), fake entry (one call without a result) and 9–12 (result through
+settlement). Restart observes but never sends. Without result-bound identities
+the outcome remains unresolved, even if a similar trade appears in history.
+The scenario also changes account, lease, permissions, filling, grid and
+exposure between preparation and admission. No real terminal is used.
+
 ## Real-trading blockers / gap assessment
 
 | Gap | Minimal controlled demo OPEN | Mature manager |

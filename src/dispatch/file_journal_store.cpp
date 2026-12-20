@@ -1057,6 +1057,10 @@ StoreCommitStatus WindowsFileJournalStore::commit(
         DeleteFileW(temp_path.c_str());
         return StoreCommitStatus::io_error;
     }
+#if defined(MT5BRIDGE_LEASE_TEST_HOOKS)
+    if (WindowsSingleWriterLeaseTestAccess::after_commit)
+        WindowsSingleWriterLeaseTestAccess::after_commit(record);
+#endif
     return StoreCommitStatus::committed;
 #else
     (void)record;

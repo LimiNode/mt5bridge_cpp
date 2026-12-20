@@ -540,6 +540,12 @@ OwnerStepResult ManagedTradeOwner::prepare_durable_operation(
         key, std::move(intent.request_payload), kind, intent.settlement_mode);
     if (!created.accepted())
         return result_for(OwnerStepStatus::durable_failure, key, created.record);
+    return finish_preparation(std::move(candidate), std::move(intent.reconciliation_descriptor));
+}
+
+OwnerStepResult ManagedTradeOwner::finish_preparation(
+    managed_trade::ManagedTradeState candidate, ReconciliationDescriptor contract) {
+    const OperationKey key{account_, candidate.trade_id.value, candidate.slice.operation_id};
     const auto prechecking = journal_.transition_operation(
         key, OperationState::prechecking);
     if (!prechecking.accepted())
@@ -553,7 +559,7 @@ OwnerStepResult ManagedTradeOwner::prepare_durable_operation(
         return result_for(OwnerStepStatus::durable_failure, key,
                           intent_persisted.record);
     const auto descriptor = journal_.persist_reconciliation_descriptor(
-        key, std::move(intent.reconciliation_descriptor));
+        key, std::move(contract));
     if (!descriptor.accepted())
         return result_for(OwnerStepStatus::durable_failure, key, descriptor.record);
     state_ = std::move(candidate);
@@ -601,6 +607,16 @@ OwnerStepResult ManagedTradeOwner::prepare_cancel(ManagedTradeIntent intent) {
 
 OwnerStepResult ManagedTradeOwner::execute_pending(
     const DispatchAdmissionRequest &request) {
+    const auto key = current_key();
+    const auto pending = key ? journal_.find(*key) : std::nullopt;
+    if (pending && (pending->request_encoding != RequestPayloadEncoding::opaque ||
+                    is_typed_managed_open_payload(pending->request_payload)))
+        return result_for(OwnerStepStatus::invalid_request, key, pending);
+    return dispatch_prepared(request);
+}
+
+OwnerStepResult ManagedTradeOwner::dispatch_prepared(
+    const DispatchAdmissionRequest &request) {
     if (!state_.valid())
         return result_for(OwnerStepStatus::invalid_request);
     if (state_.slice.state != managed_trade::OperationState::dispatching)
@@ -608,10 +624,8 @@ OwnerStepResult ManagedTradeOwner::execute_pending(
     const auto key = current_key();
     if (!key)
         return result_for(OwnerStepStatus::invalid_request);
-    const auto pending = journal_.find(*key);
-    if (!pending || pending->request_encoding != RequestPayloadEncoding::opaque ||
-        is_typed_managed_open_payload(pending->request_payload))
-        return result_for(OwnerStepStatus::invalid_request, key, pending);
+    if (!journal_.find(*key))
+        return result_for(OwnerStepStatus::invalid_request, key);
     if (!lease_held()) {
         auto result = result_for(OwnerStepStatus::admission_rejected, key,
                                  journal_.find(*key));

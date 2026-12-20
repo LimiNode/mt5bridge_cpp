@@ -2,6 +2,7 @@
 /// \brief Implements the bounded private OPEN manager composition.
 
 #include "private_trade_manager.hpp"
+#include "typed_managed_open_binding.hpp"
 
 #include <utility>
 
@@ -88,10 +89,41 @@ PrivateTradeManagerResult PrivateTradeManager::start() {
             }
         }
     }
+    if (!bind_session_state(std::move(restored)))
+        return {PrivateTradeManagerStatus::recovery_failed, std::nullopt};
+    return {PrivateTradeManagerStatus::ready, std::nullopt};
+}
+
+bool PrivateTradeManager::bind_session_state(managed_trade::ManagedTradeState restored) {
+    if (!restored.valid() || !loop_.ready() ||
+        restored.trade_id.value != initial_.trade_id.value)
+        return false;
     owner_ = std::make_unique<ManagedTradeOwner>(
         std::move(restored), account_, journal_, admission_, backend_, account_probe_,
         lease_, transport_);
-    return {PrivateTradeManagerStatus::ready, std::nullopt};
+    return true;
+}
+
+OwnerStepResult PrivateTradeManager::prepare_created(
+    const OperationRecord &created, ReconciliationDescriptor descriptor) {
+    if (!owner_ || !loop_.ready() || !descriptor.valid() ||
+        created.request_encoding != RequestPayloadEncoding::typed_managed_open ||
+        !typed_managed_open_record_valid(created) ||
+        created.key.account != account_ || created.key.trade_id != initial_.trade_id.value ||
+        descriptor.account != account_ || descriptor.trade_id != created.key.trade_id ||
+        descriptor.operation_id != created.key.operation_id ||
+        !journal_.recover(created.key).accepted())
+        return {};
+    const auto pending = journal_.find(created.key);
+    auto candidate = owner_->state();
+    if (!pending || pending->revision != 1 || pending->revision != created.revision ||
+        pending->request_encoding != created.request_encoding ||
+        pending->request_payload != created.request_payload ||
+        candidate.start_open_slice(descriptor.requested_volume) !=
+            managed_trade::MutationStatus::applied ||
+        candidate.slice.operation_id != created.key.operation_id)
+        return {};
+    return owner_->finish_preparation(std::move(candidate), std::move(descriptor));
 }
 
 PrivateTradeManagerResult PrivateTradeManager::prepare_open(
@@ -143,6 +175,11 @@ PrivateTradeManagerResult PrivateTradeManager::check_action(
 
 PrivateTradeManagerResult PrivateTradeManager::execute_pending(
     const DispatchAdmissionRequest &request) {
+    return execute_pending(request, nullptr);
+}
+
+PrivateTradeManagerResult PrivateTradeManager::execute_pending(
+    const DispatchAdmissionRequest &request, const OperationRecord *checked) {
     if (!owner_)
         return {PrivateTradeManagerStatus::stopped, std::nullopt};
     std::optional<PrivateTradeManagerResult> result;
@@ -164,8 +201,17 @@ PrivateTradeManagerResult PrivateTradeManager::execute_pending(
             result = check;
             return;
         }
+        if (checked) {
+            const auto pending = journal_.find(key);
+            if (!pending || checked->key != key || checked->revision != pending->revision ||
+                checked->request_encoding != RequestPayloadEncoding::typed_managed_open ||
+                !typed_managed_open_payload_cas_compatible(*checked, *pending)) {
+                result = {PrivateTradeManagerStatus::blocked, std::nullopt};
+                return;
+            }
+        }
         result = {PrivateTradeManagerStatus::owner_result,
-                  owner_->execute_pending(request)};
+                  checked ? owner_->dispatch_prepared(request) : owner_->execute_pending(request)};
     });
     if (!fenced)
         return {PrivateTradeManagerStatus::lease_lost, std::nullopt};

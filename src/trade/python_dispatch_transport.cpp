@@ -246,7 +246,7 @@ bool validate_request_echo(PyObject *result) {
 /// \param record Durable operation carrying the managed contract.
 /// \return True for a bounded request shape.
 /// \note This is deliberately not a managed symbol/side authority. That
-/// binding belongs to the future owner factory; this gate rejects malformed,
+/// binding belongs to the sealed factory; this gate rejects malformed,
 /// non-DEAL, and close-only OPEN payloads before any broker call.
 bool validate_request_shape(PyObject *request, const OperationRecord &record) {
     if (!request || !PyDict_Check(request))
@@ -495,7 +495,10 @@ BackendCallResult Mt5PythonDispatchTransport::submit_once(const OperationRecord 
         dispatch::is_typed_managed_open_payload(record.request_payload) ||
         record.request_payload.size() > static_cast<std::size_t>(PY_SSIZE_T_MAX))
         return transport_failure();
+    return submit_checked(record);
+}
 
+BackendCallResult Mt5PythonDispatchTransport::submit_checked(const OperationRecord &record) {
     try {
         PyRef request(decode_dispatch_request(record));
         if (!request)

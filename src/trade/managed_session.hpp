@@ -1,0 +1,115 @@
+#pragma once
+
+/// \file managed_session.hpp
+/// \brief Runtime-owned orchestration of a single, isolated managed trade.
+
+#include "private_trade_manager.hpp"
+#include "typed_managed_open_request.hpp"
+
+#include <functional>
+#include <memory>
+
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+#define MT5BRIDGE_SESSION_API MT5BRIDGE_EXPORT
+#else
+#define MT5BRIDGE_SESSION_API
+#endif
+
+namespace mt5bridge::runtime {
+
+/// \brief Interpreter adapter bound to one runtime generation. No retained Python references.
+class ManagedRuntime final : public ObservationProvider, public CurrentAccountProbe,
+                             public DispatchTransport {
+    friend class trade::ManagedSession;
+
+    /// \brief Captures the running generation, or zero when unavailable.
+    ManagedRuntime();
+    /// \brief Collects a complete native batch, bracketing the reads with account probes.
+    ObservationBatch collect(const ObservationCollectionRequest &request) override;
+    /// \brief Runs the barrier and one-shot backend in one critical lane and GIL scope.
+    bool with_dispatch(const OperationRecord &checked,
+                       const trade::ManagedOpenCapabilitySnapshot &source,
+                       const WindowsSingleWriterLease &lease,
+                       const std::function<void()> &dispatch);
+    /// \brief Available only inside with_dispatch.
+    std::optional<AccountKey> current_account() override;
+    /// \brief Rejects any record not matching this scope's exact checked operation.
+    BackendCallResult submit_once(const OperationRecord &record) override;
+
+    std::uint64_t generation_ = 0;
+    _object *module_ = nullptr; ///< Borrowed only for the synchronous dispatch frame.
+    const OperationRecord *checked_ = nullptr;
+};
+
+} // namespace mt5bridge::runtime
+
+namespace mt5bridge::trade {
+
+/// \brief Outcomes distinguish a durable blocker from a broker refusal or pending evidence.
+enum class SessionStatus {
+    unavailable, idle, prepared, blocked, invalid_intent, recovery_failed,
+    rejected, reconciling, partial, filled, conflict
+};
+
+/// \brief Logical quantities use the immutable request's units, not current broker metadata.
+struct SessionSnapshot {
+    SessionStatus status = SessionStatus::unavailable;
+    std::uint64_t trade_id = 0;
+    std::uint64_t operation_id = 0;
+    std::uint64_t requested = 0;
+    std::uint64_t executed = 0;
+    std::uint64_t open = 0;
+    std::uint64_t pending = 0;
+    std::uint32_t retcode = 0;
+    bool barrier_reached = false;
+};
+
+/// \brief Single-owner synchronous core. Only a fresh explicit command can dispatch.
+/// \note Recovery and observation can never call the transport.
+class ManagedSession final {
+public:
+    /// \brief Acquires the account lease in the stable shared journal directory.
+    MT5BRIDGE_SESSION_API ManagedSession(std::filesystem::path directory, AccountKey account);
+    MT5BRIDGE_SESSION_API ~ManagedSession();
+    ManagedSession(const ManagedSession &) = delete;
+    ManagedSession &operator=(const ManagedSession &) = delete;
+
+    /// \brief Reconstructs from a complete journal scan, without creating a send right.
+    MT5BRIDGE_SESSION_API SessionSnapshot recover();
+    /// \brief Creates, rechecks and submits at most one typed OPEN.
+    MT5BRIDGE_SESSION_API SessionSnapshot open(
+        std::uint64_t trade_id, const dispatch::TypedManagedOpenIntent &intent);
+    /// \brief Runs one observation-only reconciliation step.
+    MT5BRIDGE_SESSION_API SessionSnapshot observe();
+
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+    /// \brief Installs a thread-local observer in the DLL's test journal build.
+    static MT5BRIDGE_SESSION_API void observe_commits(void (*hook)(const OperationRecord &));
+
+    /// \brief Test-only boundary between complete preparation and fresh admission.
+    std::function<void(WindowsSingleWriterLease &)> after_prepare;
+#endif
+
+private:
+    /// \brief Creates the existing native manager for this operation's history scope.
+    bool bind(const managed_trade::ManagedTradeState &state, ObservationWindow window);
+    /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.
+    SessionSnapshot submit(const OperationRecord &prepared);
+    /// \brief Mirrors committed facts without synthesizing sends or broker fills.
+    SessionSnapshot snapshot(SessionStatus status);
+
+    AccountKey account_;
+    WindowsFileJournalStore store_;
+    WindowsSingleWriterLease lease_;
+    OperationJournal journal_;
+    runtime::ManagedRuntime runtime_;
+    ObservationCoordinator coordinator_;
+    DispatchAdmissionBarrier admission_;
+    runtime::OneShotDispatchBackend backend_;
+    std::unique_ptr<dispatch::PrivateTradeManager> manager_;
+    SessionSnapshot snapshot_;
+};
+
+} // namespace mt5bridge::trade
+
+#undef MT5BRIDGE_SESSION_API

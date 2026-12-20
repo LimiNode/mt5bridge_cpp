@@ -56,6 +56,11 @@ public:
     BackendCallResult submit_once(const OperationRecord &record) override;
 
 private:
+    friend class ManagedRuntime;
+
+    /// \brief Common decoder and Python call after the applicable authority gate.
+    BackendCallResult submit_checked(const OperationRecord &record);
+
     _object *mt5_ = nullptr;
     CurrentAccountProbe &account_probe_;
 };

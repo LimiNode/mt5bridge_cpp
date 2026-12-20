@@ -1,0 +1,134 @@
+"""File-backed fake terminal for the manager's ordinary embedded Python path."""
+
+import json
+import os
+import time
+from pathlib import Path
+
+
+_root = Path(os.environ["MT5BRIDGE_FAKE_SESSION"])
+_file = _root / "broker.json"
+_scenario = os.environ.get("MT5BRIDGE_FAKE_SCENARIO", "ok")
+_book = (json.loads(_file.read_text(encoding="utf-8")) if _file.exists() else
+         dict(requests=[], positions=[], orders=[], history=[], deals=[]))
+
+
+def _save():
+    """Publish a complete broker image before returning or terminating the child."""
+    temp = _file.with_suffix(".tmp")
+    with temp.open("w", encoding="utf-8") as stream:
+        json.dump(_book, stream, allow_nan=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, _file)
+
+
+def initialize(*args, **kwargs):
+    return True
+
+
+def shutdown():
+    pass
+
+
+def configure(name):
+    """Change one observed fact after journal preparation."""
+    global _scenario
+    _scenario = name
+
+
+def account_info():
+    return dict(server="Manager-Demo", login=111 if _scenario == "account" else 424242,
+                currency="USD", balance=1000.0, equity=1000.0, margin_mode=2,
+                trade_mode=0, trade_allowed=_scenario != "denied", trade_expert=True,
+                fifo_close=False, hedge_allowed=True, leverage=100)
+
+
+def terminal_info():
+    return dict(connected=True, trade_allowed=True, tradeapi_disabled=False)
+
+
+def symbol_info(symbol):
+    return dict(name=symbol, trade_mode=4, trade_exemode=2, order_mode=127,
+                filling_mode=1 if _scenario == "filling" else 3,
+                volume_min=0.01, volume_max=100.0,
+                volume_step=0.001 if _scenario == "step" else 0.01, volume_limit=0.0)
+
+
+def _position(identity, side, volume, now, symbol):
+    return dict(ticket=identity + 100, identifier=identity, type=side, symbol=symbol,
+                volume=volume, magic=0, reason=0, price_open=1.2, price_current=1.2,
+                sl=0.0, tp=0.0, profit=0.0, swap=0.0, time_msc=now,
+                time_update_msc=now, comment="")
+
+
+def positions_get():
+    if _scenario == "exposure":
+        return [_position(555, 1, 0.01, 1700000000000, "EURUSD")]
+    return _book["positions"]
+
+
+def positions_total():
+    return len(positions_get())
+
+
+def orders_get():
+    return _book["orders"]
+
+
+def orders_total():
+    return len(orders_get())
+
+
+def history_orders_get(start, end):
+    return [] if _scenario == "late" else _book["history"]
+
+
+def history_deals_get(start, end):
+    return [] if _scenario == "late" else _book["deals"]
+
+
+def _fill(request, order, deal):
+    now = time.time_ns() // 1_000_000
+    symbol, side, volume = request["symbol"], request["type"], request["volume"]
+    identity = order
+    _book["positions"].append(_position(identity, side, volume, now, symbol))
+    _book["history"].append(dict(
+        ticket=order, position_id=identity, position_by_id=0, magic=0, type=side,
+        state=4, reason=0, type_time=0, type_filling=request["type_filling"],
+        volume_initial=volume, volume_current=0.0, price_open=1.2, price_current=1.2,
+        price_stoplimit=0.0, sl=0.0, tp=0.0, time_setup_msc=now, time_done_msc=now,
+        time_expiration_msc=0, symbol=symbol, comment=""))
+    _book["deals"].append(dict(
+        ticket=deal, order=order, position_id=identity, type=side, symbol=symbol,
+        magic=0, entry=0, reason=0, volume=volume, price=1.2, profit=0.0,
+        commission=0.0, swap=0.0, fee=0.0, time_msc=now, comment=""))
+
+
+def order_send(request):
+    """Count even malformed requests and failures; no retry is invisible to the audit."""
+    _book["requests"].append(dict(request))
+    _save()
+    with (_root / "calls.txt").open("a", encoding="ascii") as stream:
+        stream.write(f"{len(_book['requests'])}\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    if _scenario == "entered":
+        os._exit(73)
+    if _scenario == "exception":
+        raise RuntimeError("transport unavailable")
+    if _scenario == "none":
+        return None
+    if _scenario == "malformed":
+        return {"retcode": 10009}
+    order = 7000 + 10 * len(_book["requests"])
+    deal = order + 1
+    retcode = 10006 if _scenario == "reject" else 10009
+    if retcode == 10009:
+        _fill(request, order, deal)
+        _save()
+    else:
+        order = deal = 0
+    return dict(retcode=retcode, order=order, deal=deal, retcode_external=0,
+                request_id=71, volume=request["volume"], price=1.2, bid=1.19,
+                ask=1.2, comment="fake", request=request)

@@ -190,6 +190,15 @@ public:
         bool deadline_expired = false);
 
 private:
+    friend class PrivateTradeManager;
+
+    /// \brief Continues the unique queued creation, never replacing its request bytes.
+    OwnerStepResult finish_preparation(managed_trade::ManagedTradeState candidate,
+                                       ReconciliationDescriptor descriptor);
+
+    /// \brief Runs the shared barrier after the raw or sealed manager gate.
+    OwnerStepResult dispatch_prepared(const DispatchAdmissionRequest &request);
+
     enum class DealDirection { entry, exit };
 
     /// \struct HistoryDealAttributionContext

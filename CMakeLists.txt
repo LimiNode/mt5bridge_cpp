@@ -455,6 +455,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
 
     add_library(mt5_bridge SHARED
                 src/bridge/mt5_bridge.cpp
+                src/trade/managed_session.cpp
                 src/trade/managed_open_capability_collector.cpp
                 src/trade/typed_managed_open_request.cpp
                 src/trade/python_dispatch_transport.cpp)
@@ -467,9 +468,11 @@ if(MT5BRIDGE_BUILD_RUNTIME)
     target_compile_definitions(mt5_bridge PRIVATE MT5BRIDGE_BUILD_DLL)
     target_link_libraries(mt5_bridge PRIVATE Python3::Python mt5bridge::runtime_lane
                                             mt5bridge::journal
+                                            mt5bridge::private_trade_manager
                                             mt5bridge_typed_managed_open_validation)
     if(MSVC)
         set_source_files_properties(src/trade/managed_open_capability_collector.cpp
+                                    src/trade/managed_session.cpp
                                     src/trade/typed_managed_open_request.cpp
                                     src/trade/python_dispatch_transport.cpp
                                     src/dispatch/typed_managed_open_binding.cpp
@@ -500,6 +503,20 @@ if(MT5BRIDGE_BUILD_RUNTIME)
 
     if(BUILD_TESTING)
         target_compile_definitions(mt5_bridge PRIVATE MT5BRIDGE_INTERNAL_TESTING)
+        add_executable(mt5bridge_managed_session_test tests/managed_session_test.cpp)
+        target_compile_definitions(mt5bridge_managed_session_test PRIVATE MT5BRIDGE_INTERNAL_TESTING)
+        target_include_directories(mt5bridge_managed_session_test PRIVATE
+                                   ${PROJECT_SOURCE_DIR}/src/trade
+                                   ${PROJECT_SOURCE_DIR}/src/dispatch)
+        target_link_libraries(mt5bridge_managed_session_test PRIVATE
+                              mt5_bridge mt5bridge::private_trade_manager mt5bridge::client Python3::Python)
+        if(MSVC)
+            target_compile_options(mt5bridge_managed_session_test PRIVATE /W4 /WX)
+        endif()
+        add_test(NAME mt5bridge_managed_session
+                 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
+                         "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}")
+        set_tests_properties(mt5bridge_managed_session PROPERTIES TIMEOUT 150)
         add_executable(mt5bridge_typed_managed_open_request_test
                        tests/typed_managed_open_request_test.cpp)
         target_compile_definitions(mt5bridge_typed_managed_open_request_test PRIVATE

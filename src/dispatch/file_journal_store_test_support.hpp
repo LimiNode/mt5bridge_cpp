@@ -11,6 +11,12 @@ namespace mt5bridge {
 
 /// \brief Observes contention without providing or replacing the lease mutex.
 struct WindowsSingleWriterLeaseTestAccess {
+    /// \brief Simulates a revoked capability without releasing the OS lock early.
+    static void revoke(WindowsSingleWriterLease &lease) { lease.ready_ = false; }
+
+    /// \brief Per-thread fault injection point after successful write-through replacement.
+    inline static thread_local void (*after_commit)(const OperationRecord &) = nullptr;
+
     /// \brief Installs a notification after failed try_lock, before blocking lock.
     /// \param lease Real Windows lease used by the concurrency regression.
     /// \param hook Notification only; must not invoke lease or journal operations.

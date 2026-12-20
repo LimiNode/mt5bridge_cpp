@@ -57,6 +57,9 @@ struct ManagedOpenCapabilityData {
     std::size_t account_order_count = 0; ///< Complete unfiltered collection size.
     std::size_t symbol_position_count = 0; ///< Positions in the requested symbol.
     std::size_t symbol_order_count = 0; ///< Active orders in the requested symbol.
+    std::uint64_t position_identifier = 0; ///< Populated only for an isolated position.
+    std::uint64_t position_ticket = 0; ///< Current request target, not its stable identifier.
+    std::uint64_t position_side = 0; ///< BUY/SELL when the symbol has exactly one position.
 };
 
 struct ManagedOpenCollectionResult;

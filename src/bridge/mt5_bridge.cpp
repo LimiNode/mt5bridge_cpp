@@ -2732,7 +2732,7 @@ bool ManagedRuntime::with_dispatch(
     RuntimeCallAdmission call(RuntimeCallLane::trade_critical);
     if (!call || call.generation() != generation_ || source.runtime_generation() != generation_ ||
         !trade::managed_open_capabilities_current(source, lease) ||
-        checked.request_encoding != RequestPayloadEncoding::typed_managed_open ||
+        checked.request_encoding == RequestPayloadEncoding::opaque ||
         checked.journal_state != JournalState::dispatch_intent_persisted ||
         checked.operation_state != OperationState::prechecking)
         return false;

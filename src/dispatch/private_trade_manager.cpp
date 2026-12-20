@@ -48,7 +48,7 @@ PrivateTradeManagerResult PrivateTradeManager::start() {
     }
     auto restored = initial_;
     if (own_record) {
-        if (own_record->request_encoding == RequestPayloadEncoding::typed_managed_open)
+        if (own_record->request_encoding != RequestPayloadEncoding::opaque)
             return {PrivateTradeManagerStatus::recovery_failed, std::nullopt};
         if (own_record->key.operation_id != 1 || !own_record->valid() ||
             own_record->operation_kind != OperationKind::open ||
@@ -94,20 +94,22 @@ PrivateTradeManagerResult PrivateTradeManager::start() {
     return {PrivateTradeManagerStatus::ready, std::nullopt};
 }
 
-bool PrivateTradeManager::bind_session_state(managed_trade::ManagedTradeState restored) {
+bool PrivateTradeManager::bind_session_state(managed_trade::ManagedTradeState restored,
+                                              ManagedOwnership *ownership) {
     if (!restored.valid() || !loop_.ready() ||
         restored.trade_id.value != initial_.trade_id.value)
         return false;
     owner_ = std::make_unique<ManagedTradeOwner>(
         std::move(restored), account_, journal_, admission_, backend_, account_probe_,
         lease_, transport_);
+    owner_->ownership_ = ownership;
     return true;
 }
 
 OwnerStepResult PrivateTradeManager::prepare_created(
     const OperationRecord &created, ReconciliationDescriptor descriptor) {
     if (!owner_ || !loop_.ready() || !descriptor.valid() ||
-        created.request_encoding != RequestPayloadEncoding::typed_managed_open ||
+        created.request_encoding == RequestPayloadEncoding::opaque ||
         !typed_managed_open_record_valid(created) ||
         created.key.account != account_ || created.key.trade_id != initial_.trade_id.value ||
         descriptor.account != account_ || descriptor.trade_id != created.key.trade_id ||
@@ -118,10 +120,16 @@ OwnerStepResult PrivateTradeManager::prepare_created(
     auto candidate = owner_->state();
     if (!pending || pending->revision != 1 || pending->revision != created.revision ||
         pending->request_encoding != created.request_encoding ||
-        pending->request_payload != created.request_payload ||
-        candidate.start_open_slice(descriptor.requested_volume) !=
-            managed_trade::MutationStatus::applied ||
-        candidate.slice.operation_id != created.key.operation_id)
+        pending->request_payload != created.request_payload)
+        return {};
+    if (created.operation_kind == OperationKind::close) {
+        if (!ManagedTradeOwner::start_close(candidate, descriptor.requested_volume))
+            return {};
+    } else if (candidate.start_open_slice(descriptor.requested_volume) !=
+               managed_trade::MutationStatus::applied) {
+        return {};
+    }
+    if (candidate.slice.operation_id != created.key.operation_id)
         return {};
     return owner_->finish_preparation(std::move(candidate), std::move(descriptor));
 }
@@ -204,7 +212,7 @@ PrivateTradeManagerResult PrivateTradeManager::execute_pending(
         if (checked) {
             const auto pending = journal_.find(key);
             if (!pending || checked->key != key || checked->revision != pending->revision ||
-                checked->request_encoding != RequestPayloadEncoding::typed_managed_open ||
+                checked->request_encoding == RequestPayloadEncoding::opaque ||
                 !typed_managed_open_payload_cas_compatible(*checked, *pending)) {
                 result = {PrivateTradeManagerStatus::blocked, std::nullopt};
                 return;
@@ -229,9 +237,12 @@ PrivateTradeManagerResult PrivateTradeManager::reconcile(bool trade_event_gap,
     const auto check = check_action(key, PrivateOwnerLoopStepStatus::reconcile_only);
     if (check.status != PrivateTradeManagerStatus::ready)
         return check;
+    OperationReconciliationWorker worker(journal_, key, coordinator_, collection_);
+    if (state.slice.kind == managed_trade::OperationKind::close)
+        return {PrivateTradeManagerStatus::owner_result,
+                owner_->settle_close_reconciliation(worker, trade_event_gap, deadline_expired)};
     if (state.slice.kind != managed_trade::OperationKind::open)
         return {PrivateTradeManagerStatus::invalid_state, std::nullopt};
-    OperationReconciliationWorker worker(journal_, key, coordinator_, collection_);
     if (state.slice.state == managed_trade::OperationState::partially_filled)
         return {PrivateTradeManagerStatus::owner_result,
                 owner_->settle_pending_remainder(worker, trade_event_gap,

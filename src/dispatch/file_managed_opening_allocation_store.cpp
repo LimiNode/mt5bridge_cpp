@@ -2,6 +2,7 @@
 /// \brief Implements durable source-derived OPEN allocation publication.
 
 #include "managed_opening_allocation.hpp"
+#include "typed_managed_open_binding.hpp"
 
 #include "managed_opening_fact_store.hpp"
 #include "managed_opening_source_verifier.hpp"
@@ -474,7 +475,8 @@ SourceValidation validate_entry_sources(
     if (journal.status != StoreLoadStatus::found || !journal.record ||
         !journal.record->valid() || journal.record->operation_kind != OperationKind::open ||
         journal.record->result_source_revision != entry.key.operation_revision ||
-        journal.record->journal_state != JournalState::result_persisted ||
+        (journal.record->journal_state != JournalState::result_persisted &&
+         !typed_open_source_available(*journal.record)) ||
         journal.record->result_payload.empty() || !journal.record->reconciliation_descriptor) {
         error = "managed opening allocation journal source is invalid";
         return SourceValidation::invalid_source;

@@ -85,6 +85,7 @@ add_library(mt5bridge::managed_trade ALIAS mt5bridge_managed_trade)
 # durable journal, admission barrier, and one-shot backend.  It remains
 # Python-free and exposes no public send API.
 add_library(mt5bridge_managed_trade_owner STATIC
+            src/dispatch/managed_ownership.cpp
             src/dispatch/managed_trade_owner.cpp)
 target_include_directories(mt5bridge_managed_trade_owner PRIVATE
                            ${PROJECT_SOURCE_DIR}/include
@@ -478,6 +479,10 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                                     src/dispatch/typed_managed_open_binding.cpp
                                     src/dispatch/file_journal_store.cpp
                                     src/dispatch/managed_trade_owner.cpp
+                                    src/dispatch/managed_ownership.cpp
+                                    src/dispatch/managed_opening_source_verifier.cpp
+                                    src/dispatch/managed_opening_provenance_producer.cpp
+                                    src/dispatch/file_managed_opening_allocation_store.cpp
                                     src/dispatch/private_trade_manager.cpp
                                     tests/file_journal_store_test.cpp
                                     tests/managed_trade_python_integration_test.cpp

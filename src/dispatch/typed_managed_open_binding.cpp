@@ -35,6 +35,8 @@ constexpr std::size_t kMaxSourceDirectoryBytes = 2048;
 constexpr std::uint32_t kWholeLotVersion = 1;
 /// \brief Exact nanolot requests preserve broker scale and step separately.
 constexpr std::uint32_t kNanolotVersion = 2;
+/// \brief A position-targeted deal references its immutable opening allocation.
+constexpr std::uint32_t kCloseVersion = 3;
 
 /// \brief Checks exact bounded UTF-8 without NUL, controls, overlong forms or surrogates.
 bool valid_text(std::string_view text, std::size_t max_bytes) {
@@ -78,6 +80,10 @@ bool valid_text(std::string_view text, std::size_t max_bytes) {
 /// \brief Validates immutable policy, source metadata and exact whole-lot quantities.
 bool valid_fields(const TypedManagedOpenBinding &binding) {
     const auto &volume = binding.broker_volume;
+    if (binding.close &&
+        (!binding.close->valid() || binding.quantity_domain != ManagedQuantityDomain::nanolots ||
+         binding.key.operation_id < 2 || binding.logical_volume > binding.close->remaining))
+        return false;
     if (!binding.key.valid() ||
         !valid_text(binding.key.account.server, sizeof(Mt5AccountInfo{}.server) - 1) ||
         !valid_text(binding.symbol, sizeof(Mt5SymbolCapabilities{}.symbol) - 1) ||
@@ -161,7 +167,8 @@ std::optional<std::vector<std::uint8_t>> canonical_managed_open_json(
     const auto json = std::string("{\"action\":1,\"type\":") + std::to_string(binding.side) +
         ",\"symbol\":" + json_identity(binding.symbol) + ",\"volume\":" +
         decimal_volume(binding.broker_volume) + ",\"type_filling\":" +
-        std::to_string(binding.filling) + "}";
+        std::to_string(binding.filling) +
+        (binding.close ? ",\"position\":" + std::to_string(binding.close->ticket) : "") + "}";
     return std::vector<std::uint8_t>(json.begin(), json.end());
 }
 
@@ -171,7 +178,8 @@ std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
     if (!canonical || binding.request_json != *canonical)
         return std::nullopt;
     std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end());
-    append_u32(bytes, binding.quantity_domain == ManagedQuantityDomain::whole_lots
+    append_u32(bytes, binding.close ? kCloseVersion :
+                      binding.quantity_domain == ManagedQuantityDomain::whole_lots
                           ? kWholeLotVersion : kNanolotVersion);
     append_u32(bytes, 0); // Reserved flags.
     append_u32(bytes, static_cast<std::uint32_t>(binding.quantity_domain));
@@ -204,6 +212,14 @@ std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
         return std::nullopt;
     append_u64(bytes, binding.source_fencing_token);
     append_u64(bytes, binding.source_runtime_generation);
+    if (binding.close) {
+        append_u64(bytes, binding.close->identifier);
+        append_u64(bytes, binding.close->ticket);
+        append_u64(bytes, binding.close->opening_result_revision);
+        append_u64(bytes, binding.close->frontier_revision);
+        append_u64(bytes, binding.close->evidence_digest);
+        append_u64(bytes, binding.close->remaining);
+    }
     if (!append_payload(bytes, binding.request_json, kMaxBindingBytes) ||
         bytes.size() > kMaxBindingBytes)
         return std::nullopt;
@@ -223,10 +239,10 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
     std::uint32_t deviation_policy = 0;
     TypedManagedOpenBinding binding;
     if (!read_u32(payload, offset, version) ||
-        (version != kWholeLotVersion && version != kNanolotVersion) ||
+        (version != kWholeLotVersion && version != kNanolotVersion && version != kCloseVersion) ||
         !read_u32(payload, offset, flags) || flags != 0 ||
         !read_u32(payload, offset, quantity_domain) ||
-        quantity_domain != version ||
+        quantity_domain != (version == kCloseVersion ? kNanolotVersion : version) ||
         !read_u32(payload, offset, price_policy) || price_policy != 0 ||
         !read_u32(payload, offset, deviation_policy) || deviation_policy != 0 ||
         !read_string(payload, offset, binding.key.account.server,
@@ -253,8 +269,19 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
         !read_u64(payload, offset, binding.directional_limit_units) ||
         !read_string(payload, offset, binding.source_directory, kMaxSourceDirectoryBytes) ||
         !read_u64(payload, offset, binding.source_fencing_token) ||
-        !read_u64(payload, offset, binding.source_runtime_generation) ||
-        !read_payload(payload, offset, binding.request_json, kMaxBindingBytes) ||
+        !read_u64(payload, offset, binding.source_runtime_generation))
+        return std::nullopt;
+    if (version == kCloseVersion) {
+        auto &target = binding.close.emplace();
+        if (!read_u64(payload, offset, target.identifier) ||
+            !read_u64(payload, offset, target.ticket) ||
+            !read_u64(payload, offset, target.opening_result_revision) ||
+            !read_u64(payload, offset, target.frontier_revision) ||
+            !read_u64(payload, offset, target.evidence_digest) ||
+            !read_u64(payload, offset, target.remaining))
+            return std::nullopt;
+    }
+    if (!read_payload(payload, offset, binding.request_json, kMaxBindingBytes) ||
         offset != payload.size())
         return std::nullopt;
     binding.quantity_domain = static_cast<ManagedQuantityDomain>(quantity_domain);
@@ -267,11 +294,9 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
 bool typed_managed_open_record_valid(const OperationRecord &record) {
     if (record.request_encoding == RequestPayloadEncoding::opaque)
         return true;
-    if (record.request_encoding != RequestPayloadEncoding::typed_managed_open)
-        return false;
     const auto binding = decode_typed_managed_open_binding(record.request_payload);
     if (!binding || !record.valid() || record.key != binding->key ||
-        record.operation_kind != OperationKind::open ||
+        binding->close.has_value() != (record.operation_kind == OperationKind::close) ||
         record.settlement_mode != ManagedSettlementMode::legacy)
         return false;
     if (record.remainder_final && (binding->quantity_domain != ManagedQuantityDomain::nanolots ||
@@ -286,14 +311,28 @@ bool typed_managed_open_record_valid(const OperationRecord &record) {
            descriptor.requested_volume == binding->logical_volume;
 }
 
+bool typed_open_source_available(const OperationRecord &record) {
+    if (record.request_encoding != RequestPayloadEncoding::typed_managed_open ||
+        record.journal_state != JournalState::reconciling ||
+        record.operation_kind != OperationKind::open || !record.result_source_revision ||
+        record.result_payload.empty() || !record.reconciliation_descriptor ||
+        record.reconciliation_bindings.size() != 2 ||
+        (record.operation_state != OperationState::reconciling &&
+         record.operation_state != OperationState::partially_filled &&
+         record.operation_state != OperationState::filled))
+        return false;
+    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    return binding && binding->quantity_domain == ManagedQuantityDomain::nanolots &&
+           typed_managed_open_record_valid(record);
+}
+
 bool typed_managed_open_payload_cas_compatible(
     const OperationRecord &previous, const OperationRecord &next) {
     if (previous.request_encoding != next.request_encoding)
         return false;
     if (previous.request_encoding == RequestPayloadEncoding::opaque)
         return true;
-    return previous.request_encoding == RequestPayloadEncoding::typed_managed_open &&
-           previous.key == next.key &&
+    return previous.key == next.key &&
            previous.request_payload == next.request_payload &&
            typed_managed_open_record_valid(previous) && typed_managed_open_record_valid(next);
 }

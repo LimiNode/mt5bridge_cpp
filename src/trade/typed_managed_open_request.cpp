@@ -2,12 +2,28 @@
 /// \brief Joins authentic source to canonical durable intent without dispatching.
 
 #include "typed_managed_open_request.hpp"
+#include "managed_quantity.hpp"
 
 namespace mt5bridge::trade {
 namespace {
 
 using Status = TypedManagedOpenRequestStatus;
 using Binding = dispatch::TypedManagedOpenBinding;
+
+/// \brief Requires a matching isolated book on both collection passes.
+bool book_matches(const ManagedOpenCapabilitySnapshot &source,
+                  const std::optional<dispatch::ManagedPositionTarget> &close,
+                  std::uint32_t side) {
+    if (!close)
+        return !source.blocks_unencumbered_open();
+    const auto &data = source.data();
+    const auto expected = dispatch::managed_broker_volume(
+        dispatch::ManagedQuantityDomain::nanolots, close->remaining, data.normalization);
+    return expected && data.symbol_order_count == 0 && data.symbol_position_count == 1 &&
+           data.position_identifier == close->identifier && data.position_ticket == close->ticket &&
+           data.position_side == 1U - side &&
+           expected->units == (side == 1 ? data.buy_exposure_units : data.sell_exposure_units);
+}
 
 /// \brief Copies relevant source facts into a historical versioned tuple.
 Binding bind_source(const OperationKey &key, const dispatch::ManagedOpenCandidate &candidate,
@@ -72,13 +88,20 @@ bool same_policy(const Binding &left, const Binding &right) {
 TypedManagedOpenRequestResult make_typed_managed_open_request(
     const OperationKey &key, const dispatch::TypedManagedOpenIntent &intent,
     const ManagedOpenCapabilitySnapshot &snapshot, const WindowsSingleWriterLease &lease) {
+    return CanonicalManagedOpenRequest::create(key, intent, snapshot, lease, std::nullopt);
+}
+
+TypedManagedOpenRequestResult CanonicalManagedOpenRequest::create(
+    const OperationKey &key, const dispatch::TypedManagedOpenIntent &intent,
+    const ManagedOpenCapabilitySnapshot &snapshot, const WindowsSingleWriterLease &lease,
+    std::optional<dispatch::ManagedPositionTarget> close) {
     TypedManagedOpenRequestResult result{Status::source_not_current, std::nullopt};
     if (!key.valid() || key.account != intent.account)
         return {Status::invalid_intent, std::nullopt};
     const bool held = lease.with_fencing_capability(key.account, snapshot.fencing_token(), [&] {
         if (!managed_open_capabilities_current(snapshot, lease))
             return;
-        if (snapshot.blocks_unencumbered_open()) {
+        if (!book_matches(snapshot, close, static_cast<std::uint32_t>(intent.side))) {
             result.status = Status::exposure_blocked;
             return;
         }
@@ -88,6 +111,7 @@ TypedManagedOpenRequestResult make_typed_managed_open_request(
             return;
         }
         auto binding = bind_source(key, *validated.candidate, snapshot, lease);
+        binding.close = close;
         const auto json = dispatch::canonical_managed_open_json(binding);
         if (!json) {
             result.status = Status::invalid_binding;
@@ -101,10 +125,11 @@ TypedManagedOpenRequestResult make_typed_managed_open_request(
         }
         OperationRecord record;
         record.key = key;
-        record.operation_kind = OperationKind::open;
+        record.operation_kind = close ? OperationKind::close : OperationKind::open;
         record.revision = 1;
         record.request_payload = *payload;
-        record.request_encoding = RequestPayloadEncoding::typed_managed_open;
+        record.request_encoding = close ? RequestPayloadEncoding::typed_managed_close :
+                                          RequestPayloadEncoding::typed_managed_open;
         if (!detail::typed_managed_open_decodes_in_runtime(record, snapshot.runtime_generation())) {
             result.status = Status::python_decode_failed;
             return;
@@ -131,8 +156,11 @@ JournalMutationResult persist_typed_managed_open_request(
             // One handle to the existing journal, not another store/protocol. Only
             // queued creation is enabled; owner/descriptor/admission stay separate.
             OperationJournal journal(store);
-            result = journal.create(request.binding().key, request.payload(), OperationKind::open,
-                ManagedSettlementMode::legacy, RequestPayloadEncoding::typed_managed_open);
+            const auto close = request.binding().close.has_value();
+            result = journal.create(request.binding().key, request.payload(),
+                close ? OperationKind::close : OperationKind::open, ManagedSettlementMode::legacy,
+                close ? RequestPayloadEncoding::typed_managed_close :
+                        RequestPayloadEncoding::typed_managed_open);
         });
     return held ? result : JournalMutationResult{JournalMutationStatus::conflict, std::nullopt};
 }
@@ -140,7 +168,7 @@ JournalMutationResult persist_typed_managed_open_request(
 TypedManagedOpenRequestStatus revalidate_typed_managed_open_record(
     const OperationRecord &record, const ManagedOpenCapabilitySnapshot &snapshot,
     const WindowsSingleWriterLease &lease) {
-    if (record.request_encoding != RequestPayloadEncoding::typed_managed_open ||
+    if (record.request_encoding == RequestPayloadEncoding::opaque ||
         !record.valid() || !dispatch::typed_managed_open_record_valid(record))
         return Status::invalid_binding;
     const auto binding = dispatch::decode_typed_managed_open_binding(record.request_payload);
@@ -156,7 +184,7 @@ TypedManagedOpenRequestStatus revalidate_typed_managed_open_record(
     const bool held = lease.with_fencing_capability(record.key.account, snapshot.fencing_token(), [&] {
         if (!managed_open_capabilities_current(snapshot, lease))
             return;
-        if (snapshot.blocks_unencumbered_open()) {
+        if (!book_matches(snapshot, binding->close, binding->side)) {
             result = Status::exposure_blocked;
             return;
         }

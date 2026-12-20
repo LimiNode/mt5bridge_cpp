@@ -132,7 +132,112 @@ def quantities():
             audit(root, 1)
 
 
+def round_trip():
+    for opening in ("nano", "sell"):
+        for margin in ("ok", "netting"):
+            with tempfile.TemporaryDirectory() as root:
+                opened = child(root, opening + ":30000000", margin)[-1]
+                check(opened[0] == "filled", opened)
+                reduced = child(root, "close:2:10000000", margin)[-1]
+                check(reduced[0:6] == ["filled", "7", "2", "10000000",
+                                       "10000000", "20000000"], reduced)
+                recovered = child(root, "recover", margin)[-1]
+                check(recovered[:7] == reduced[:7], recovered, reduced)
+                child(root, "close:2:10000000", margin)
+                check(child(root, "close:2:20000000", margin)[0][0] == "conflict")
+                check(child(root, "close:3:30000000", margin)[0][0] == "blocked")
+                audit(root, 2)
+                closed = child(root, "close:3:20000000", margin)[-1]
+                check(closed[0] == "closed" and closed[5] == "0", closed)
+                check(child(root, "recover", margin)[-1][0] == "closed")
+                calls = audit(root, 3)
+                for request, lots in zip(calls[1:], (0.01, 0.02)):
+                    check(request == dict(action=1, type=int(opening != "sell"),
+                                         type_filling=1, symbol="EURUSD", volume=lots,
+                                         position=7110), request)
+                check(child(root, "next:10000000", margin)[-1][:2] == ["filled", "8"])
+                check(child(root, "recover", margin)[0][1] == "8")
+                audit(root, 4)
+
+
+def close_failures():
+    with tempfile.TemporaryDirectory() as root:
+        child(root, "nano:30000000")
+        partial = child(root, "close:2:30000000", "ioc-close")[-1]
+        check(partial[0] == "partial" and partial[4:6] == ["10000000", "20000000"], partial)
+        check(child(root, "recover")[-1][0] == "partial")
+        check(child(root, "close:3:20000000")[-1][0] == "closed")
+        audit(root, 3)
+    for scenario in ("mixed", "extra", "external", "inout", "ticket", "step", "reject",
+                     "netting", "none", "exception", "malformed", "late-close", "entered", "lost-close"):
+        with tempfile.TemporaryDirectory() as root:
+            check(child(root, "nano:30000000")[-1][0] == "filled")
+            interrupted = scenario in ("entered", "lost-close")
+            row = child(root, "close:2:30000000", scenario, crash=interrupted)
+            if scenario in ("mixed", "extra", "external", "inout", "step", "netting"):
+                check(row[-1][0] in ("conflict", "blocked"), scenario, row)
+                audit(root, 1)
+                continue
+            if scenario == "ticket":
+                check(row[-1][0] == "closed", row)
+                check(audit(root, 2)[-1]["position"] == 7887)
+            elif scenario == "reject":
+                check(row[0][0] == "rejected" and row[0][5] == "30000000")
+                check(child(root, "recover")[-1][5] == "30000000")
+                check(child(root, "close:3:30000000")[-1][0] == "closed")
+                audit(root, 3)
+            else:
+                if not interrupted:
+                    check(row[-1][0] == "reconciling", row)
+                restored = child(root, "recover")[-1]
+                check(restored[0] == ("closed" if scenario == "late-close" else "reconciling"),
+                      restored)
+                child(root, "close:2:30000000")
+                audit(root, 2)
+    for revision in (1, 5, 7, 8, 9, 12):
+        with tempfile.TemporaryDirectory() as root:
+            check(child(root, "sell:30000000")[-1][0] == "filled")
+            child(root, "close:2:10000000", revision=revision, crash=True)
+            expected = "blocked" if revision < 7 else "reconciling" if revision < 9 else "filled"
+            restored = child(root, "recover")[-1]
+            check(restored[0] == expected, revision, restored)
+            child(root, "close:2:10000000")
+            audit(root, 1 + int(revision >= 9))
+    for mutation in ("ticket", "extra", "lease", "step"):
+        with tempfile.TemporaryDirectory() as root:
+            child(root, "nano:30000000")
+            rejected = child(root, "close:2:10000000", mutation=mutation)[0]
+            check(rejected[0] in ("blocked", "conflict"), rejected)
+            audit(root, 1)
+
+
+def missing_evidence():
+    for pattern in ("open-*", "alloc-*"):
+        with tempfile.TemporaryDirectory() as root:
+            check(child(root, "nano:30000000")[-1][0] == "filled")
+            evidence, = [p for p in Path(root, "journal").rglob(pattern) if p.is_file()]
+            held = Path(root, "withheld")
+            evidence.rename(held)
+            check(child(root, "close:2:10000000")[-1][0] == "conflict")
+            audit(root, 1)
+            held.rename(evidence)
+            check(child(root, "close:2:10000000")[-1][5] == "20000000")
+            audit(root, 2)
+    with tempfile.TemporaryDirectory() as root:
+        child(root, "nano:30000000")
+        child(root, "close:2:10000000")
+        book = Path(root, "broker.json")
+        data = json.loads(book.read_text(encoding="utf-8"))
+        data["deals"][-1]["ticket"] += 12
+        book.write_text(json.dumps(data), encoding="utf-8")
+        check(child(root, "close:3:10000000")[-1][0] == "conflict")
+        audit(root, 2)
+
+
 if __name__ == "__main__":
+    round_trip()
+    close_failures()
+    missing_evidence()
     market()
     interruptions()
     quantities()

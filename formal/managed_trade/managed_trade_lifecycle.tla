@@ -13,10 +13,10 @@ CONSTANTS TargetVolume, MaxSliceVolume, MaxOperations, MaxObservationEpoch
 PlanStates == {"running", "stopped"}
 OperationKinds == {"none", "open", "close", "cancel"}
 OperationStates == {"idle", "dispatching", "submitting", "reconciling",
-                    "partially_filled", "filled", "cancelled", "rejected",
+                    "partially_filled", "terminal_partial", "filled", "cancelled", "rejected",
                     "ambiguous"}
 BrokerOutcomes == {"none", "partial", "full", "rejected", "unknown"}
-TerminalOperationStates == {"idle", "partially_filled", "filled", "cancelled",
+TerminalOperationStates == {"idle", "partially_filled", "terminal_partial", "filled", "cancelled",
                             "rejected"}
 TradeStates == {"pending", "partially_open", "open", "reducing", "closing",
                 "closed"}
@@ -91,6 +91,7 @@ StartOpenSlice(volume) ==
 
 StartClose(volume) ==
     /\ closeObligation
+    /\ ~(operationKind = "close" /\ operationState = "partially_filled")
     /\ ~obligationSatisfied
     /\ CanStartOperation
     /\ (operationKind = "none" \/ operationState # "ambiguous")
@@ -330,6 +331,20 @@ ReconcileCancelUnknown ==
                     lastAttemptEpoch, operationId, operationKind,
                     operationVolume, resultVolume, brokerOutcome, sendCount>>
 
+(* Abstracts a broker-proven cancelled remainder. No new send, no loss of  *)
+(* executed quantity. A merely absent order is not this observation.      *)
+FinalizePartialRemainder ==
+    /\ operationKind \in {"open", "close"}
+    /\ operationState = "partially_filled"
+    /\ brokerOutcome = "partial"
+    /\ openVolume > 0
+    /\ operationState' = "terminal_partial"
+    /\ pendingRemainderVolume' = 0
+    /\ UNCHANGED <<planState, sliceCount, openVolume, closeObligation,
+                    obligationSatisfied, observationEpoch, lastAttemptEpoch,
+                    operationId, operationKind, operationVolume, resultVolume,
+                    brokerOutcome, sendCount>>
+
 ObservePendingRemainder(volume) ==
     /\ pendingRemainderVolume > 0
     /\ volume \in 1..pendingRemainderVolume
@@ -417,6 +432,7 @@ LifecycleNext ==
     \/ ReconcileOpenUnknown
     \/ ReconcileCloseFull
     \/ ReconcileClosePartial
+    \/ FinalizePartialRemainder
     \/ ReconcileCloseRejected
     \/ ReconcileCloseUnknown
     \/ ReconcileCancelFull
@@ -499,6 +515,10 @@ ZeroExposureObligationIsSatisfied ==
 UnsatisfiedZeroExposureObligationIsNotIdle ==
     closeObligation /\ ~obligationSatisfied /\
         openVolume = 0 /\ pendingRemainderVolume = 0 => operationState # "idle"
+
+TerminalPartialPreservesFill ==
+    operationState = "terminal_partial" =>
+        resultVolume > 0 /\ resultVolume < operationVolume /\ sendCount = 1
 
 Spec == Init /\ [][Next]_vars
 

@@ -4,6 +4,7 @@
 /// \brief Runtime-owned orchestration of a single, isolated managed trade.
 
 #include "private_trade_manager.hpp"
+#include "managed_ownership.hpp"
 #include "typed_managed_open_request.hpp"
 
 #include <functional>
@@ -48,7 +49,7 @@ namespace mt5bridge::trade {
 /// \brief Outcomes distinguish a durable blocker from a broker refusal or pending evidence.
 enum class SessionStatus {
     unavailable, idle, prepared, blocked, invalid_intent, recovery_failed,
-    rejected, reconciling, partial, filled, conflict
+    rejected, reconciling, partial, filled, conflict, closed
 };
 
 /// \brief Logical quantities use the immutable request's units, not current broker metadata.
@@ -63,6 +64,7 @@ struct SessionSnapshot {
     std::uint32_t retcode = 0;
     bool barrier_reached = false;
     dispatch::ManagedQuantityDomain domain = dispatch::ManagedQuantityDomain::whole_lots;
+    OperationKind operation = OperationKind::unspecified;
 };
 
 /// \brief Single-owner synchronous core. Only a fresh explicit command can dispatch.
@@ -80,6 +82,10 @@ public:
     /// \brief Creates, rechecks and submits at most one typed OPEN.
     MT5BRIDGE_SESSION_API SessionSnapshot open(
         std::uint64_t trade_id, const dispatch::TypedManagedOpenIntent &intent);
+    /// \brief Reduces only the proved remainder of the selected trade, in nanolots.
+    MT5BRIDGE_SESSION_API SessionSnapshot close(
+        std::uint64_t trade_id, std::uint64_t operation_id, std::uint64_t nanolots,
+        dispatch::ManagedOpenFilling filling);
     /// \brief Runs one observation-only reconciliation step.
     MT5BRIDGE_SESSION_API SessionSnapshot observe();
 
@@ -94,6 +100,11 @@ public:
 private:
     /// \brief Creates the existing native manager for this operation's history scope.
     bool bind(const managed_trade::ManagedTradeState &state, ObservationWindow window);
+    /// \brief Shared factory and unique publication path for OPEN and CLOSE commands.
+    SessionSnapshot prepare(const OperationKey &key, const dispatch::TypedManagedOpenIntent &intent,
+                            std::optional<dispatch::ManagedPositionTarget> close);
+    /// \brief Reconstructs one chronological trade chain without issuing a permit.
+    SessionSnapshot restore_trade(const std::vector<OperationRecord> &records);
     /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.
     SessionSnapshot submit(const OperationRecord &prepared);
     /// \brief Mirrors committed facts without synthesizing sends or broker fills.
@@ -103,11 +114,13 @@ private:
     WindowsFileJournalStore store_;
     WindowsSingleWriterLease lease_;
     OperationJournal journal_;
+    dispatch::ManagedOwnership ownership_;
     runtime::ManagedRuntime runtime_;
     ObservationCoordinator coordinator_;
     DispatchAdmissionBarrier admission_;
     runtime::OneShotDispatchBackend backend_;
     std::unique_ptr<dispatch::PrivateTradeManager> manager_;
+    std::vector<OperationRecord> chain_;
     SessionSnapshot snapshot_;
 };
 

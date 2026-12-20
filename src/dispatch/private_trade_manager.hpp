@@ -103,7 +103,8 @@ private:
     friend class trade::ManagedSession;
 
     /// \brief Installs a state reconstructed by the lease-owning session.
-    bool bind_session_state(managed_trade::ManagedTradeState state);
+    bool bind_session_state(managed_trade::ManagedTradeState state,
+                            ManagedOwnership *ownership = nullptr);
 
     /// \brief Continues the unique queued operation created by the sealed factory.
     OwnerStepResult prepare_created(const OperationRecord &created,

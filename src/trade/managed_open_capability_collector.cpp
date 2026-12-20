@@ -409,10 +409,14 @@ bool accumulate(const std::vector<ExposureRow> &rows, bool positions,
         if (*volume > (std::numeric_limits<std::uint64_t>::max)() - units)
             return false;
         units += *volume;
-        if (positions)
-            ++data.symbol_position_count;
-        else
+        if (positions) {
+            const auto one = ++data.symbol_position_count == 1;
+            data.position_identifier = one ? row.identifier : 0;
+            data.position_ticket = one ? row.ticket : 0;
+            data.position_side = one ? row.type : 0;
+        } else {
             ++data.symbol_order_count;
+        }
     }
     return true;
 }

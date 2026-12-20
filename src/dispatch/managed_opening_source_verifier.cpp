@@ -2,6 +2,7 @@
 /// \brief Implements fenced authoritative OPEN source verification.
 
 #include "managed_opening_source_verifier.hpp"
+#include "typed_managed_open_binding.hpp"
 
 #include "managed_opening_source_digest.hpp"
 
@@ -88,15 +89,16 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     if (!journal.record || !journal.record->valid())
         return invalid_evidence();
     const auto &record = *journal.record;
+    const bool managed = typed_open_source_available(record);
     if (record.key != request.operation_key || record.operation_kind != OperationKind::open ||
         record.revision != request.operation_revision ||
         !journal_at_least_result_persisted(record.journal_state) ||
         record.result_payload.empty() ||
-        record.journal_state != JournalState::result_persisted ||
         record.result_source_revision == 0 ||
         record.result_source_revision > record.revision ||
-        (record.operation_state != OperationState::accepted &&
-         record.operation_state != OperationState::reconciling) ||
+        (!managed && (record.journal_state != JournalState::result_persisted ||
+                      (record.operation_state != OperationState::accepted &&
+                       record.operation_state != OperationState::reconciling))) ||
         !record.reconciliation_descriptor)
         return invalid_evidence();
     const auto &descriptor = *record.reconciliation_descriptor;
@@ -287,7 +289,10 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
         // A restarted graph may contribute only a receipt that it can prove
         // from its own first complete observation. It cannot claim the old
         // graph's baseline by selecting a matching numeric revision.
-        if ((!original_graph_receipt && !current_graph_receipt) ||
+        // A typed operation may have crashed after writing a receipt in an
+        // intermediate process. Never compare its clock with this graph's:
+        // require the same immutable result and a fresh complete source set.
+        if ((!original_graph_receipt && !current_graph_receipt && !managed) ||
             receipt.history_coverage_revision != receipt.source_revision ||
             (original_graph_receipt &&
              receipt.source_revision <= descriptor.baseline.history_deals_revision()) ||
@@ -323,6 +328,9 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     if (descriptor.requested_volume == 0 ||
         frontier->cumulative_managed_logical_units() > descriptor.requested_volume ||
         (record.settled_volume != 0 &&
+         !(managed && record.operation_state == OperationState::partially_filled &&
+           !record.remainder_final &&
+           record.settled_volume < frontier->cumulative_managed_logical_units()) &&
          record.settled_volume != frontier->cumulative_managed_logical_units()))
         return invalid_evidence();
 

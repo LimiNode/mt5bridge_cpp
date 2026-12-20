@@ -2,6 +2,7 @@
 /// \brief Implements the private managed-trade owner-loop bridge.
 
 #include "managed_trade_owner.hpp"
+#include "managed_ownership.hpp"
 #include "managed_quantity.hpp"
 #include "typed_managed_open_binding.hpp"
 
@@ -52,7 +53,7 @@ bool is_result_pending(const OperationRecord &record) {
 
 /// \brief Rejects the factory-owned typed path at the legacy owner boundary.
 bool is_typed_managed_open_record(const OperationRecord &record) {
-    return record.request_encoding == RequestPayloadEncoding::typed_managed_open;
+    return record.request_encoding != RequestPayloadEncoding::opaque;
 }
 
 /// \brief A partial IOC is terminal only after history accounts for the entire order.
@@ -229,72 +230,83 @@ ManagedTradeOwner::recover_settled_trade(
                   return left->key.operation_id < right->key.operation_id;
               });
 
-    auto candidate = std::move(initial_state);
     for (const auto *record : records) {
-        if (candidate.slice.operation_id ==
-                (std::numeric_limits<std::uint64_t>::max)() ||
-            record->key.operation_id != candidate.slice.operation_id + 1)
-            return std::nullopt;
-
-        const auto requested = record->reconciliation_descriptor->requested_volume;
-        managed_trade::MutationStatus status = managed_trade::MutationStatus::invalid_state;
-        switch (record->operation_kind) {
-        case OperationKind::open:
-            if (requested == 0 || requested > candidate.plan.max_slice_volume ||
-                record->settled_volume > requested ||
-                record->operation_state !=
-                    (record->settled_volume == requested ? OperationState::filled
-                                                          : OperationState::partially_filled) ||
-                candidate.start_open_slice(requested) !=
-                    managed_trade::MutationStatus::applied ||
-                candidate.enter_submitting() != managed_trade::MutationStatus::applied ||
-                candidate.record_fill(record->settled_volume) !=
-                    managed_trade::MutationStatus::applied)
-                return std::nullopt;
-            status = candidate.reconcile();
-            break;
-        case OperationKind::close:
-            if (requested == 0 || requested > candidate.open_volume ||
-                record->settled_volume > requested ||
-                record->operation_state !=
-                    (record->settled_volume == requested ? OperationState::filled
-                                                          : OperationState::partially_filled) ||
-                (!candidate.close_obligation.requested &&
-                 candidate.request_close() != managed_trade::MutationStatus::applied) ||
-                candidate.start_close(requested) !=
-                    managed_trade::MutationStatus::applied ||
-                candidate.enter_submitting() != managed_trade::MutationStatus::applied ||
-                candidate.record_fill(record->settled_volume) !=
-                    managed_trade::MutationStatus::applied)
-                return std::nullopt;
-            status = candidate.reconcile();
-            break;
-        case OperationKind::cancel:
-            {
-                if (candidate.restore_cancel_reconciliation(
-                        record->key.operation_id, requested) !=
-                    managed_trade::MutationStatus::applied) {
-                    return std::nullopt;
-                }
-                if (record->operation_state == OperationState::cancelled) {
-                    if (candidate.record_cancel_accepted() !=
-                            managed_trade::MutationStatus::applied ||
-                        candidate.reconcile() !=
-                            managed_trade::MutationStatus::applied)
-                        return std::nullopt;
-                }
-                status = managed_trade::MutationStatus::applied;
-                break;
-            }
-        case OperationKind::unspecified:
-            return std::nullopt;
-        }
-        if (status != managed_trade::MutationStatus::applied ||
-            candidate.slice.operation_id != record->key.operation_id ||
-            !candidate.valid())
+        if (!replay_settlement(initial_state, *record))
             return std::nullopt;
     }
-    return candidate;
+    return initial_state;
+}
+
+bool ManagedTradeOwner::replay_settlement(
+    managed_trade::ManagedTradeState &candidate, const OperationRecord &record) {
+    if (!valid_settled_record_shape(record))
+        return false;
+    if (candidate.slice.operation_id ==
+            (std::numeric_limits<std::uint64_t>::max)() ||
+        record.key.operation_id != candidate.slice.operation_id + 1)
+        return false;
+
+    const auto requested = record.reconciliation_descriptor->requested_volume;
+    managed_trade::MutationStatus status = managed_trade::MutationStatus::invalid_state;
+    switch (record.operation_kind) {
+    case OperationKind::open:
+        if (requested == 0 || requested > candidate.plan.max_slice_volume ||
+            record.settled_volume > requested ||
+            record.operation_state !=
+                (record.settled_volume == requested ? OperationState::filled
+                                                      : OperationState::partially_filled) ||
+            candidate.start_open_slice(requested) !=
+                managed_trade::MutationStatus::applied ||
+            candidate.enter_submitting() != managed_trade::MutationStatus::applied ||
+            candidate.record_fill(record.settled_volume) !=
+                managed_trade::MutationStatus::applied)
+            return false;
+        status = candidate.reconcile();
+        break;
+    case OperationKind::close:
+        if (requested == 0 || requested > candidate.open_volume ||
+            record.settled_volume > requested ||
+            record.operation_state !=
+                (record.settled_volume == requested ? OperationState::filled
+                                                      : OperationState::partially_filled) ||
+            (!candidate.close_obligation.requested &&
+             candidate.request_close() != managed_trade::MutationStatus::applied) ||
+            candidate.start_close(requested) !=
+                managed_trade::MutationStatus::applied ||
+            candidate.enter_submitting() != managed_trade::MutationStatus::applied ||
+            candidate.record_fill(record.settled_volume) !=
+                managed_trade::MutationStatus::applied)
+            return false;
+        status = candidate.reconcile();
+        break;
+    case OperationKind::cancel:
+        {
+            if (candidate.restore_cancel_reconciliation(
+                    record.key.operation_id, requested) !=
+                managed_trade::MutationStatus::applied) {
+                return false;
+            }
+            if (record.operation_state == OperationState::cancelled) {
+                if (candidate.record_cancel_accepted() !=
+                        managed_trade::MutationStatus::applied ||
+                    candidate.reconcile() !=
+                        managed_trade::MutationStatus::applied)
+                    return false;
+            }
+            status = managed_trade::MutationStatus::applied;
+            break;
+        }
+    case OperationKind::unspecified:
+        return false;
+    }
+    if (status != managed_trade::MutationStatus::applied ||
+        candidate.slice.operation_id != record.key.operation_id ||
+        !candidate.valid())
+        return false;
+    candidate.slice.remainder_final = record.remainder_final;
+    if (record.remainder_final && record.operation_kind == OperationKind::open)
+        candidate.pending_remainder_volume = 0;
+    return candidate.valid();
 }
 
 std::optional<managed_trade::ManagedTradeState>
@@ -617,15 +629,19 @@ OwnerStepResult ManagedTradeOwner::prepare_open(managed_trade::Volume volume,
                                      std::move(intent));
 }
 
+bool ManagedTradeOwner::start_close(managed_trade::ManagedTradeState &state,
+                                     managed_trade::Volume volume) {
+    return (state.close_obligation.requested ||
+            state.request_close() == managed_trade::MutationStatus::applied) &&
+           state.start_close(volume) == managed_trade::MutationStatus::applied;
+}
+
 OwnerStepResult ManagedTradeOwner::prepare_close(managed_trade::Volume volume,
                                                  ManagedTradeIntent intent) {
     if (!state_.valid() || !valid_managed_intent(intent))
         return result_for(OwnerStepStatus::invalid_request);
     auto candidate = state_;
-    if (!candidate.close_obligation.requested &&
-        candidate.request_close() != managed_trade::MutationStatus::applied)
-        return result_for(OwnerStepStatus::invalid_state);
-    if (candidate.start_close(volume) != managed_trade::MutationStatus::applied)
+    if (!start_close(candidate, volume))
         return result_for(OwnerStepStatus::invalid_state);
     return prepare_durable_operation(std::move(candidate), OperationKind::close,
                                      std::move(intent));
@@ -833,7 +849,10 @@ OwnerStepResult ManagedTradeOwner::settle_reconciliation(
                     managed_trade::MutationStatus::applied ||
                 candidate.reconcile() != managed_trade::MutationStatus::applied)
                 break;
+            if (!publish_open(*cycle.record, worker.graph(), *executed))
+                return result;
             const auto final = final_partial(*cycle.record, cycle, *executed);
+            candidate.slice.remainder_final = final;
             if (final)
                 candidate.pending_remainder_volume = 0;
             const auto transitioned =
@@ -923,12 +942,15 @@ OwnerStepResult ManagedTradeOwner::settle_pending_remainder(
             if (delta && candidate.observe_pending_remainder(delta) !=
                 managed_trade::MutationStatus::applied)
                 break;
+            candidate.slice.remainder_final = final;
             if (final)
                 candidate.pending_remainder_volume = 0;
             const auto target_state = candidate.slice.state ==
                                               managed_trade::OperationState::filled
                                           ? OperationState::filled
                                           : OperationState::partially_filled;
+            if (!publish_open(*cycle.record, worker.graph(), *cumulative))
+                return result;
             const auto transitioned =
                 fenced_settlement_transition(*key, target_state, *cumulative, final);
             if (!transitioned || !transitioned->accepted())
@@ -1058,12 +1080,24 @@ OwnerStepResult ManagedTradeOwner::settle_close_reconciliation(
                                    ? OperationState::filled
                                    : OperationState::partially_filled;
             }
-            const auto transitioned =
-                journal_.transition_operation(*key, target_state, durable_volume);
-            if (!transitioned.accepted())
-                break;
+            std::vector<ManagedExitDeal> exits;
+            if (cycle.record->request_encoding == RequestPayloadEncoding::typed_managed_close) {
+                if (!ownership_ || !cycle.observation || !cycle.observation->refresh.sample)
+                    return result;
+                auto consumed = ownership_->prove_exits(
+                    *cycle.record, cycle.observation->refresh.sample->batch(), durable_volume);
+                if (!consumed)
+                    return result;
+                exits = std::move(*consumed);
+            }
+            const auto final = final_partial(*cycle.record, cycle, durable_volume);
+            candidate.slice.remainder_final = final;
+            const auto transitioned = fenced_settlement_transition(
+                *key, target_state, durable_volume, final, std::move(exits));
+            if (!transitioned || !transitioned->accepted())
+                return result;
             state_ = std::move(candidate);
-            result.record = transitioned.record;
+            result.record = transitioned->record;
             result.status = target_state == OperationState::filled
                                  ? OwnerStepStatus::completed
                                  : OwnerStepStatus::partially_filled;
@@ -1251,7 +1285,7 @@ bool ManagedTradeOwner::lease_held() const {
 std::optional<JournalMutationResult>
 ManagedTradeOwner::fenced_settlement_transition(
     const OperationKey &key, OperationState target_state,
-    std::uint64_t settled_volume, bool remainder_final) const {
+    std::uint64_t settled_volume, bool remainder_final, std::vector<ManagedExitDeal> exits) const {
     if (!lease_held())
         return std::nullopt;
 
@@ -1259,7 +1293,7 @@ ManagedTradeOwner::fenced_settlement_transition(
     const bool fenced = lease_.with_fencing_capability(
         account_, session_fencing_token_, [&] {
             transitioned = journal_.transition_operation(key, target_state,
-                                                         settled_volume, remainder_final);
+                                                         settled_volume, remainder_final, std::move(exits));
         });
     if (!fenced || !transitioned)
         return std::nullopt;
@@ -1388,6 +1422,21 @@ ManagedTradeOwner::history_deal_attribution_context(
 
     return HistoryDealAttributionContext{*requested_window, order_ticket,
                                          position_id};
+}
+
+bool ManagedTradeOwner::publish_open(const OperationRecord &record, const ObservationGraph &graph,
+                                     std::uint64_t executed) const {
+    if (record.request_encoding == RequestPayloadEncoding::opaque)
+        return true;
+    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    if (!ownership_ || !binding || !lease_held())
+        return false;
+    if (binding->quantity_domain == ManagedQuantityDomain::whole_lots)
+        return true;
+    bool published = false;
+    return lease_.with_fencing_capability(account_, session_fencing_token_, [&] {
+        published = ownership_->publish_open(record, graph, executed);
+    }) && published;
 }
 
 std::optional<managed_trade::Volume> ManagedTradeOwner::history_deal_volume(

@@ -161,6 +161,18 @@ def journal_formats():
             check(child(root, action)[-1][:6] == ["filled", "7", "1", "1", "1", "1"])
         audit(root, 1)
 
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "nano:30000000", "reject")[-1][0] == "rejected")
+        path, data = image(root, 8)
+        check(child(root, "next:10000000")[-1][0] == "filled")
+        check(data.count(b"10006") == 1, "expected one rejection code in the receipt")
+        path.write_bytes(frame(8, data.replace(b"10006", b"10009")))
+        replay = child(root, "recover")[-1]
+        check(replay[0] == "conflict", replay)
+        path.write_bytes(frame(8, data))
+        check(child(root, "recover")[-1][:3] == ["filled", "8", "1"])
+        audit(root, 2)
+
     for version in (8, 9, 10):
         with tempfile.TemporaryDirectory() as root:
             if version == 10:

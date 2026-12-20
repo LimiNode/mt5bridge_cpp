@@ -193,8 +193,12 @@ SessionSnapshot ManagedSession::recover() {
     for (auto it = trades.begin(); it != trades.end(); ++it) {
         const auto &last = it->second.back();
         if (last.operation_kind == OperationKind::open &&
-            last.operation_state == OperationState::rejected && !last.result_payload.empty())
+            last.operation_state == OperationState::rejected && !last.result_payload.empty()) {
+            // A historical refusal stops blocking only after replay validates its receipt.
+            if (it->second.size() != 1 || restore_trade(it->second).status != Status::rejected)
+                return snapshot(Status::conflict);
             continue;
+        }
         const bool refused = last.operation_kind == OperationKind::cancel &&
                              last.operation_state == OperationState::rejected && it->second.size() >= 2;
         const auto &exit = refused ? it->second[it->second.size() - 2] : last;

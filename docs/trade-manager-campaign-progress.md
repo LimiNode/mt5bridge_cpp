@@ -286,6 +286,11 @@ These runs predate the following additional tests:
   handle before returning to the pump. The initial strict build of the
   new assertion failed on a signed/unsigned comparison (C4389); its test
   now compares the V1 flag with an unsigned value.
+- A prior rejected OPEN used to be skipped on recovery while a different
+  trade was active. Changing the retained receipt from REJECT to DONE
+  with a valid record checksum incorrectly returned the newer FILLED
+  snapshot. Even inactive refusals now go through receipt validation.
+  Restoring the original record recovers the newer trade without a send.
 
 ## Remaining qualification
 

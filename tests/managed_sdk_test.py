@@ -17,7 +17,7 @@ def environment(home, root, scenario):
                PYTHONDONTWRITEBYTECODE="1", MT5BRIDGE_FAKE_SESSION=str(root),
                MT5BRIDGE_FAKE_SCENARIO=scenario,
                MT5BRIDGE_FAKE_MODE="3" if scenario in (
-                   "refused-remove", "uncertain-remove", "return-partial") else "2")
+                   "refused-remove", "uncertain-remove", "blocked-remove", "return-partial") else "2")
     env["PATH"] = os.pathsep.join((str(home), env["PATH"]))
     return env
 
@@ -67,10 +67,11 @@ def lifecycle(exe, dll, home):
                 raise AssertionError((action, rows))
             if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
                 raise AssertionError("repeated send after stop or replay")
-    for action in ("refused-remove", "uncertain-remove"):
+    for action in ("refused-remove", "uncertain-remove", "blocked-remove"):
         with tempfile.TemporaryDirectory() as root:
             child(runner, dll, home, root, action, action)
-            if Path(root, "calls.txt").read_text().splitlines() != ["1", "2"]:
+            expected = ["1"] if action == "blocked-remove" else ["1", "2"]
+            if Path(root, "calls.txt").read_text().splitlines() != expected:
                 raise AssertionError("observation repeated a broker command")
     with tempfile.TemporaryDirectory() as root:
         child(runner, dll, home, root, "after-remove", "return-partial")

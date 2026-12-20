@@ -56,7 +56,8 @@ dispatch::ManagedExecution execution(std::uint32_t mode) {
 bool needs_observation(const SessionSnapshot &state) {
     return state.status == Status::reconciling ||
            ((state.status == Status::partial ||
-             (state.status == Status::rejected && state.operation == OperationKind::cancel)) &&
+             ((state.status == Status::blocked || state.status == Status::rejected) &&
+              state.operation == OperationKind::cancel)) &&
             state.pending != 0);
 }
 

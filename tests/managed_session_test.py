@@ -499,11 +499,12 @@ def cancel(mode, deviation, closing=False, scenario="ok", revision=0):
         audit(root, op + 1)
 
 
-def continuing_return(scenario):
+def continuing_return(scenario, revision=0):
     """A refused or unresolved REMOVE cannot hide executions of the original RETURN."""
     opts = dict(mode=3, filling=2)
     rejected = scenario == "reject"
-    status = "rejected" if rejected else "reconciling"
+    blocked = scenario in ("slow-admission", "wrong-order") or 0 < revision <= 6
+    status = "blocked" if blocked else "rejected" if rejected else "reconciling"
     code = "10006" if rejected else "10009" if scenario == "remove-pending" else "0"
     for closing in (False, True):
         with tempfile.TemporaryDirectory() as root:
@@ -513,8 +514,13 @@ def continuing_return(scenario):
             check(child(root, parent, "return-partial", **opts)[-1][0] == "partial")
             op = 3 if closing else 2
             cancel_cmd = f"cancel:{op}"
-            removed = child(root, cancel_cmd, scenario, **opts)[-1]
-            check(removed[0] == status and removed[6:8] == ["20000000", code], removed)
+            calls = op - 1 if blocked or revision else op
+            mutation = "wrong-order" if scenario == "wrong-order" else ""
+            child(root, cancel_cmd, "ok" if mutation else scenario, mutation=mutation,
+                  revision=revision, crash=bool(revision), **opts)
+            removed = child(root, "recover", **opts)[-1]
+            check(removed[0] == status and removed[6:] == [
+                "20000000", code, "0" if blocked else "1"], removed)
             for pending in (10000000, 0):
                 row = child(root, "recover", "late-return", **opts)[-1]
                 remaining = pending if closing else 30000000 - pending
@@ -523,16 +529,23 @@ def continuing_return(scenario):
                 check(child(root, cancel_cmd, **opts)[-1] == row)
                 if pending or not rejected:
                     check(child(root, f"close:{op + 1}:10000000", **opts)[0][0] == "blocked")
-                audit(root, op)
+                audit(root, calls)
             if not rejected:
                 check(child(root, "next:10000000", **opts)[0][0] == "blocked")
-                audit(root, op)
+                audit(root, calls)
                 continue
             if not closing:
                 check(child(root, "close:3:30000000", **opts)[-1][0] == "closed")
             check(child(root, "next:10000000", **opts)[-1][0] == "filled")
             check(child(root, "recover", **opts)[-1][:3] == ["filled", "8", "1"])
             audit(root, 4)
+
+
+def interrupted_removals():
+    for revision in range(1, 9):
+        continuing_return("ok", revision)
+    for scenario in ("slow-admission", "wrong-order"):
+        continuing_return(scenario)
 
 
 def cancellation_matrix():
@@ -610,6 +623,7 @@ if __name__ == "__main__":
             returned(mode, deviation)
         sys.exit(0)
     if sys.argv[3:] == ["evidence"]:
+        interrupted_removals()
         receipt_echo()
         journal_formats()
         publication_interruptions()

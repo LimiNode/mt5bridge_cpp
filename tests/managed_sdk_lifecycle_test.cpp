@@ -252,21 +252,29 @@ int wmain(int argc, wchar_t **argv) try {
     } else if (action == L"after-remove" || action == L"after-reject" || action == L"after-close") {
         auto manager = client.start_trade_manager(options);
         command_outcomes(manager, action);
-    } else if (action == L"refused-remove" || action == L"uncertain-remove") {
+    } else if (action == L"refused-remove" || action == L"uncertain-remove" || action == L"blocked-remove") {
         const bool refused = action == L"refused-remove";
+        const bool blocked = action == L"blocked-remove";
+        const std::uint32_t expected = blocked ? MT5_MANAGER_BLOCKED :
+            refused ? MT5_MANAGER_REJECTED : MT5_MANAGER_RECONCILING;
         auto manager = client.start_trade_manager(options);
         const DealPolicy policy{ExecutionMode::exchange, FillingPolicy::return_order, {}};
         await(manager, manager.open(7, "EURUSD", TradeSide::buy, 30000000, policy));
         require(manager.snapshot().pending_nanolots == 20000000, "missing RETURN remainder");
         await(manager, manager.cancel(7, 2));
+        const auto initial = manager.snapshot();
+        require(initial.status == expected && initial.pending_nanolots == 20000000 &&
+                initial.needs_reconciliation && initial.barrier_reached == (blocked ? 0U : 1U),
+                "REMOVE hid the live RETURN order");
         for (const auto pending : {10000000u, 0u}) {
             std::ofstream(root / "fill.now") << "1";
             until([&] { return manager.snapshot().pending_nanolots == pending; });
             const auto state = manager.snapshot();
             require(state.open_nanolots == 30000000 - pending && state.operation_id == 2 &&
-                    state.status == static_cast<std::uint32_t>(refused ? MT5_MANAGER_REJECTED : MT5_MANAGER_RECONCILING) &&
+                    state.status == expected && state.barrier_reached == (blocked ? 0U : 1U) &&
                     state.retcode == (refused ? 10006U : 0U) &&
-                    state.needs_reconciliation == (!refused || pending ? 1U : 0U), "REMOVE or late deal lost");
+                    state.needs_reconciliation == ((!refused && !blocked) || pending ? 1U : 0U),
+                    "REMOVE or late deal lost");
         }
     } else if (action == L"late") {
         auto manager = client.start_trade_manager(options);

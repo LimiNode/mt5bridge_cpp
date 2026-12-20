@@ -63,6 +63,9 @@ An unresolved or conflicting snapshot is **not** permission to send.
   RETURN order update the open and pending quantities even if REMOVE is
   unresolved or rejected. A retained refusal keeps its code. An unresolved
   REMOVE still blocks new operations, even when the exposure reaches zero.
+  An interrupted pre-barrier REMOVE remains BLOCKED with no broker receipt.
+  The worker still observes its original RETURN while that order has a
+  pending quantity. Zero pending does not resume a blocked command.
   V1 does not automatically retry cancellation or
   issue a second REMOVE for a non-adjacent order. A missing result or missing
   broker identifiers can leave the operation unresolved indefinitely.

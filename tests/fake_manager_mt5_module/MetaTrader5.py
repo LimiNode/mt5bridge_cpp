@@ -46,8 +46,9 @@ def configure(name):
 
 def account_info():
     global _probes
-    delayed = {"slow-admission": (2, 1.2), "slow-transport": (5, 2.2), "aging-quote": (5, 0.75)}
-    if _scenario in delayed and _ticks == 2:
+    delayed = {"slow-admission": (2, 1.2), "slow-transport": (5, 2.2), "aging-quote": (5, 0.75),
+               "blocked-remove": (2, 1.2)}
+    if _scenario in delayed and _ticks == (4 if _scenario == "blocked-remove" else 2):
         _probes += 1
         probe, delay = delayed[_scenario]
         if _probes == probe:
@@ -119,7 +120,8 @@ def positions_total():
 
 
 def orders_get():
-    if _scenario in ("refused-remove", "uncertain-remove") and _book["orders"] and (_root / "fill.now").exists():
+    if _scenario in ("refused-remove", "uncertain-remove", "blocked-remove") and (
+            _book["orders"] and (_root / "fill.now").exists()):
         (_root / "fill.now").unlink()
         _late_fill(0.01)
     if _scenario == "wrong-order":
@@ -264,14 +266,14 @@ def order_send(request):
     deal = order + 1
     retcode = {"reject": 10006, "requote": 10004}.get(_scenario, 10009)
     if retcode == 10009:
-        fill = (dict(request, volume=0.01)
-                if _scenario in ("ioc-close", "return-partial", "refused-remove", "uncertain-remove") else request)
+        returning = _scenario in ("return-partial", "refused-remove", "uncertain-remove", "blocked-remove")
+        fill = dict(request, volume=0.01) if returning or _scenario == "ioc-close" else request
         _fill(fill, order, deal)
         if _scenario in ("split", "first"):
             first = _book["deals"][-1]
             first["volume"] = 0.01
             _book["deals"].append(dict(first, ticket=deal + 1, volume=0.02))
-        elif _scenario in ("return-partial", "refused-remove", "uncertain-remove"):
+        elif returning:
             retcode = 10010
             row = _book["history"].pop()
             row.update(state=3, volume_initial=request["volume"], time_done_msc=0,

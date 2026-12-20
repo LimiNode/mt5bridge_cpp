@@ -325,6 +325,20 @@ the previous fixes but put that revision on hold:
   The cancellation matrix, installed worker test and lifecycle model
   separate pending exits from pending entries and from cancellation status.
 
+The 04448f2 follow-up passed the original four reproductions, local
+56/56 and native 36/36. Its #93
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50578101317)
+and [PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50578105414)
+and #94 [push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50578107026)
+and [PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50578110537)
+passed all four jobs and 56 tests each. A subsequent review reproduced
+loss of 0.02 pending on restart **before** the REMOVE barrier. The recovery
+test now interrupts REMOVE revisions 1–8, changes the current ticket or
+delays admission. Both entry and exit fills must progress in spite of a
+blocked REMOVE. The installed worker independently observes the two later
+fills, retaining the zero barrier flag and exactly one OPEN call. This is
+an observation-only exception for the bound parent, never a new permit.
+
 ## Remaining qualification
 
 - Isolated ownership does not imply exclusion of external traders. All

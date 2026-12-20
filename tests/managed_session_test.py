@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,65 @@ def quantities():
                     check(final[0] == "filled" and final[4:7] ==
                           ["30000000", "30000000", "0"], final)
             audit(root, 1)
+
+
+def journal_formats():
+    """Rewrite individual fields without relying on a checksum failure."""
+    header = struct.Struct("<8sIQQ")
+
+    def frame(version, data):
+        checksum = 1469598103934665603
+        for value in data:
+            checksum = ((checksum ^ value) * 1099511628211) % (1 << 64)
+        return header.pack(b"MT5JNL01", version, len(data), checksum) + data
+
+    def image(root, version):
+        path, = [p for p in Path(root, "journal").glob("op-*.bin")
+                 if header.unpack_from(p.read_bytes())[1] == version]
+        original = path.read_bytes()
+        data = bytearray(original[header.size:])
+        check(frame(version, data) == original, "fixture header drift")
+        return path, data
+
+    with tempfile.TemporaryDirectory() as root:
+        child(root, "open")
+        path, data = image(root, 8)
+        path.write_bytes(frame(7, data[:-4]))
+        for action in ("recover", "open"):
+            check(child(root, action)[-1][:6] == ["filled", "7", "1", "1", "1", "1"])
+        audit(root, 1)
+
+    for version in (8, 9, 10):
+        with tempfile.TemporaryDirectory() as root:
+            if version == 10:
+                child(root, "nano:30000000", "return-partial", mode=3, filling=2)
+                child(root, "cancel:2", mode=3, filling=2)
+            else:
+                child(root, "nano:30000000")
+                if version == 9:
+                    child(root, "close:2:10000000")
+            path, data = image(root, version)
+            calls = 1 if version == 8 else 2
+            cases = [(11, data)]
+            if version == 8:
+                cases += [(7, data[:-4]), (8, data[:-4] + struct.pack("<I", 2))]
+            elif version == 9:
+                cases += [(9, data[:-16] + struct.pack("<Q", 20000000) + data[-8:])]
+            else:
+                cases += [(8, data), (10, data[:-4] + struct.pack("<I", 1))]
+            payload = data.index(b"MT5TOPEN")
+            for offset, value in ((8, 99), (16, 1)):
+                altered = data.copy()
+                struct.pack_into("<I", altered, payload + offset, value)
+                cases.append((version, altered))
+            for index, (outer, altered) in enumerate(cases):
+                path.write_bytes(frame(outer, altered))
+                result = child(root, "recover")[-1]
+                check(result[0] == "failed", version, index, result)
+                audit(root, calls)
+            path.write_bytes(frame(version, data))
+            check(child(root, "recover")[-1][0] == ("cancelled" if version == 10 else "filled"))
+            audit(root, calls)
 
 
 def publication_interruptions():
@@ -397,8 +457,11 @@ if __name__ == "__main__":
         for mode, deviation in ((1, 7), (0, 0), (3, "-")):
             returned(mode, deviation)
         sys.exit(0)
-    publication_interruptions()
-    incomplete_evidence()
+    if sys.argv[3:] == ["evidence"]:
+        journal_formats()
+        publication_interruptions()
+        incomplete_evidence()
+        sys.exit(0)
     round_trip()
     close_failures()
     missing_evidence()

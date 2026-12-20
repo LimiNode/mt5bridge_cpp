@@ -532,6 +532,13 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     record.operation_state = static_cast<OperationState>(operation_state);
     record.journal_state = static_cast<JournalState>(journal_state);
     record.request_encoding = static_cast<RequestPayloadEncoding>(request_encoding);
+    if (version == kRequestEncodingFormatVersion &&
+        record.request_encoding == RequestPayloadEncoding::typed_managed_open) {
+        // V7 predates nanolots and cannot represent a terminal partial.
+        const auto binding = dispatch::decode_typed_managed_open_binding(record.request_payload);
+        if (!binding || binding->quantity_domain != dispatch::ManagedQuantityDomain::whole_lots)
+            return std::nullopt;
+    }
     if (version >= kOperationKindFormatVersion)
         record.operation_kind = static_cast<OperationKind>(operation_kind);
     if (version >= kSettlementModeFormatVersion)

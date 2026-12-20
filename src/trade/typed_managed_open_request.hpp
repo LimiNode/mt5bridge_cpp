@@ -57,6 +57,14 @@ public:
     const ManagedOpenCapabilitySnapshot &source() const { return source_; }
 
 private:
+    friend class ManagedSession;
+
+    /// \brief Only the lease-owning session may supply a verified reduction target.
+    static TypedManagedOpenRequestResult create(
+        const OperationKey &key, const dispatch::TypedManagedOpenIntent &intent,
+        const ManagedOpenCapabilitySnapshot &snapshot, const WindowsSingleWriterLease &lease,
+        std::optional<dispatch::ManagedPositionTarget> close);
+
     CanonicalManagedOpenRequest(dispatch::TypedManagedOpenBinding binding,
                                std::vector<std::uint8_t> payload,
                                ManagedOpenCapabilitySnapshot source)

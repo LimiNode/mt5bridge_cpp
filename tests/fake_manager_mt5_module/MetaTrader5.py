@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -39,7 +40,8 @@ def configure(name):
 
 def account_info():
     return dict(server="Manager-Demo", login=111 if _scenario == "account" else 424242,
-                currency="USD", balance=1000.0, equity=1000.0, margin_mode=2,
+                currency="USD", balance=1000.0, equity=1000.0,
+                margin_mode=0 if _scenario == "netting" else 2,
                 trade_mode=0, trade_allowed=_scenario != "denied", trade_expert=True,
                 fifo_close=False, hedge_allowed=True, leverage=100)
 
@@ -67,6 +69,12 @@ def _position(identity, side, volume, now, symbol):
 
 
 def positions_get():
+    if _scenario == "ticket":
+        return [dict(row, ticket=row["ticket"] + 777) for row in _book["positions"]]
+    if _scenario == "external":
+        return [dict(row, volume=0.04) for row in _book["positions"]]
+    if _scenario == "mixed":
+        return _book["positions"] + [_position(555, 1, 0.01, 1700000000000, "EURUSD")]
     if _scenario == "exposure":
         return [_position(555, 1, 0.01, 1700000000000, "EURUSD")]
     return _book["positions"]
@@ -89,6 +97,12 @@ def history_orders_get(start, end):
 
 
 def history_deals_get(start, end):
+    if _scenario == "late-close":
+        return [row for row in _book["deals"] if row["entry"] == 0]
+    if _scenario == "inout" and _book["deals"]:
+        return [dict(row, entry=2) for row in _book["deals"]]
+    if _scenario == "extra" and _book["deals"]:
+        return _book["deals"] + [dict(_book["deals"][0], ticket=999, order=888)]
     if _scenario == "first":
         return _book["deals"][:1]
     if _scenario == "reverse":
@@ -100,7 +114,17 @@ def _fill(request, order, deal):
     now = time.time_ns() // 1_000_000
     symbol, side, volume = request["symbol"], request["type"], request["volume"]
     identity = order
-    _book["positions"].append(_position(identity, side, volume, now, symbol))
+    closing = "position" in request
+    if closing:
+        position, = positions_get()
+        if (position["ticket"] != request["position"] or position["type"] == side or
+                position["symbol"] != symbol or position["volume"] < volume):
+            raise RuntimeError("unqualified position close")
+        identity = position["identifier"]
+        remaining = Decimal(str(position["volume"])) - Decimal(str(volume))
+        _book["positions"] = [dict(position, volume=float(remaining))] if remaining else []
+    else:
+        _book["positions"].append(_position(identity, side, volume, now, symbol))
     _book["history"].append(dict(
         ticket=order, position_id=identity, position_by_id=0, magic=0, type=side,
         state=4, reason=0, type_time=0, type_filling=request["type_filling"],
@@ -109,7 +133,7 @@ def _fill(request, order, deal):
         time_expiration_msc=0, symbol=symbol, comment=""))
     _book["deals"].append(dict(
         ticket=deal, order=order, position_id=identity, type=side, symbol=symbol,
-        magic=0, entry=0, reason=0, volume=volume, price=1.2, profit=0.0,
+        magic=0, entry=int(closing), reason=0, volume=volume, price=1.2, profit=0.0,
         commission=0.0, swap=0.0, fee=0.0, time_msc=now, comment=""))
 
 
@@ -133,11 +157,16 @@ def order_send(request):
     deal = order + 1
     retcode = 10006 if _scenario == "reject" else 10009
     if retcode == 10009:
-        _fill(request, order, deal)
+        fill = dict(request, volume=0.01) if _scenario == "ioc-close" else request
+        _fill(fill, order, deal)
         if _scenario in ("split", "first"):
             first = _book["deals"][-1]
             first["volume"] = 0.01
             _book["deals"].append(dict(first, ticket=deal + 1, volume=0.02))
+        elif _scenario == "ioc-close":
+            retcode = 10010
+            _book["history"][-1].update(state=2, volume_initial=request["volume"],
+                                         volume_current=0.02)
         elif _scenario == "ioc":
             retcode = 10010
             _book["history"][-1].update(state=2, volume_current=0.02)
@@ -148,6 +177,8 @@ def order_send(request):
         elif _scenario == "overfill":
             _book["deals"][-1]["volume"] = 0.04
         _save()
+        if _scenario == "lost-close":
+            os._exit(73)
     else:
         order = deal = 0
     return dict(retcode=retcode, order=order, deal=deal, retcode_external=0,

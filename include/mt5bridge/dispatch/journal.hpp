@@ -493,7 +493,8 @@ public:
 private:
     JournalMutationResult transition_operation(
         const OperationKey &key, OperationState next_state,
-        std::optional<std::uint64_t> settled_volume, bool remainder_final = false) {
+        std::optional<std::uint64_t> settled_volume, bool remainder_final = false,
+        std::vector<ManagedExitDeal> exits = {}) {
         const auto it = records_.find(key);
         if (it == records_.end())
             return {JournalMutationStatus::not_found, std::nullopt};
@@ -538,6 +539,7 @@ private:
         OperationRecord candidate = it->second;
         candidate.operation_state = next_state;
         candidate.remainder_final = remainder_final;
+        candidate.exit_deals = std::move(exits);
         if (settled_volume)
             candidate.settled_volume = *settled_volume;
         else if (!fill_state)

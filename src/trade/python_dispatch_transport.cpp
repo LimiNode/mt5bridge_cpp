@@ -418,7 +418,7 @@ std::optional<std::vector<std::uint8_t>> serialize_result(PyObject *result) {
 
 PyObject *decode_dispatch_request(const OperationRecord &record) {
     try {
-        const auto typed = record.request_encoding == RequestPayloadEncoding::typed_managed_open;
+        const auto typed = record.request_encoding != RequestPayloadEncoding::opaque;
         if (!valid_request_payload_encoding(record.request_encoding))
             return nullptr;
         const auto binding = typed
@@ -462,7 +462,9 @@ PyObject *decode_dispatch_request(const OperationRecord &record) {
                 binding->broker_volume.units,
                 binding->broker_volume.units / binding->broker_volume.step_units,
                 binding->logical_volume);
-            if (!PyDict_CheckExact(request.get()) || PyDict_Size(request.get()) != 5 ||
+            if (!PyDict_CheckExact(request.get()) ||
+                PyDict_Size(request.get()) != (binding->close ? 6 : 5) ||
+                (binding->close && !integer_equals("position", binding->close->ticket)) ||
                 !integer_equals("action", 1) || !integer_equals("type", binding->side) ||
                 !integer_equals("type_filling", binding->filling) || !text || length < 0 ||
                 std::string(text, static_cast<std::size_t>(length)) != binding->symbol ||

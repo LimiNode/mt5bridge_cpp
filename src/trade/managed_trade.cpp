@@ -98,6 +98,8 @@ bool CloseObligation::valid(Volume open_volume, Volume pending_remainder_volume,
 }
 
 bool ExecutionSlice::valid(Volume target_volume) const {
+    if (remainder_final && state != OperationState::partially_filled)
+        return false;
     if (!valid_operation_kind(kind) || !valid_operation_state(state) ||
         !valid_broker_outcome(broker_outcome))
         return false;
@@ -270,7 +272,7 @@ MutationStatus ManagedTradeState::start_close(Volume volume) {
     if (!close_obligation.requested || close_obligation.satisfied ||
         !slice.can_start_next() ||
         (slice.kind == OperationKind::close &&
-         slice.state == OperationState::partially_filled) ||
+         slice.state == OperationState::partially_filled && !slice.remainder_final) ||
         open_volume == 0 || pending_remainder_volume != 0 ||
         volume == 0 || volume > open_volume)
         return slice.state == OperationState::ambiguous ? MutationStatus::ambiguous

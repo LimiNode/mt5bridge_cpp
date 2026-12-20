@@ -45,6 +45,7 @@ const char *name(SessionStatus status) {
     case SessionStatus::partial: return "partial";
     case SessionStatus::filled: return "filled";
     case SessionStatus::conflict: return "conflict";
+    case SessionStatus::closed: return "closed";
     }
     throw std::runtime_error("unknown session status");
 }
@@ -82,8 +83,16 @@ void run(const std::filesystem::path &root, const std::string &action, const std
     if (action == "open") {
         trace(session.open(7, {account, "EURUSD", dispatch::ManagedOpenSide::buy,
                               1, dispatch::ManagedOpenFilling::ioc}));
-    } else if (action.rfind("nano:", 0) == 0) {
-        trace(session.open(7, {account, "EURUSD", dispatch::ManagedOpenSide::buy,
+    } else if (action.rfind("close:", 0) == 0) {
+        const auto split = action.find(':', 6);
+        trace(session.close(7, std::stoull(action.substr(6, split - 6)),
+                            std::stoull(action.substr(split + 1)), dispatch::ManagedOpenFilling::ioc));
+    } else if (action.rfind("nano:", 0) == 0 || action.rfind("sell:", 0) == 0 ||
+               action.rfind("next:", 0) == 0) {
+        const auto sell = action.rfind("sell:", 0) == 0;
+        const auto next = action.rfind("next:", 0) == 0;
+        trace(session.open(next ? 8 : 7, {account, "EURUSD", sell ? dispatch::ManagedOpenSide::sell :
+                                                    dispatch::ManagedOpenSide::buy,
                               std::stoull(action.substr(5)), dispatch::ManagedOpenFilling::ioc,
                               dispatch::ManagedQuantityDomain::nanolots}));
     } else {

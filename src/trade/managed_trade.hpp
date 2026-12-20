@@ -99,6 +99,7 @@ struct ExecutionSlice {
     OperationState state = OperationState::idle;
     Volume requested_volume = 0;
     Volume result_volume = 0;
+    bool remainder_final = false; ///< Order history proves the unfilled part cannot execute.
     BrokerOutcome broker_outcome = BrokerOutcome::none;
     std::uint64_t send_count = 0;
     std::uint64_t last_attempt_epoch = 0;

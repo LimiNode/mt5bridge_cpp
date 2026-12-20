@@ -40,7 +40,9 @@ constexpr std::uint32_t kResultSourceAnchorFormatVersion = 6;
 /// \brief Adds an explicit request encoding; older payloads remain opaque.
 constexpr std::uint32_t kRequestEncodingFormatVersion = 7;
 /// \brief Typed records preserve terminal partial execution separately from volume.
-constexpr std::uint32_t kFormatVersion = 8;
+constexpr std::uint32_t kTerminalRemainderVersion = 8;
+/// \brief Exit consumption records carry the exact cumulative broker ticket set.
+constexpr std::uint32_t kFormatVersion = 9;
 constexpr std::array<char, 8> kEpochMagic{{'M', 'T', '5', 'E', 'P', 'C', '0', '1'}};
 constexpr std::uint32_t kEpochFormatVersion = 1;
 constexpr std::uint32_t kMaxReconciliationPredicates = 1U << 20;
@@ -124,8 +126,14 @@ bool same_result_source_tuple(const OperationRecord &left,
 /// \brief Keeps typed state/fencing monotonic even when a writer bypasses OperationJournal.
 bool typed_state_cas_compatible(const OperationRecord &previous,
                                 const OperationRecord &next) {
-    if (previous.request_encoding != RequestPayloadEncoding::typed_managed_open)
+    if (previous.request_encoding == RequestPayloadEncoding::opaque)
         return true;
+    for (const auto &exit : previous.exit_deals) {
+        const auto found = std::lower_bound(next.exit_deals.begin(), next.exit_deals.end(), exit.ticket,
+            [](const ManagedExitDeal &deal, std::uint64_t ticket) { return deal.ticket < ticket; });
+        if (found == next.exit_deals.end() || !(*found == exit))
+            return false;
+    }
     if (previous.remainder_final ||
         (previous.settled_volume && next.settled_volume < previous.settled_volume))
         return false;
@@ -169,7 +177,7 @@ bool typed_state_cas_compatible(const OperationRecord &previous,
 /// \brief Preserves typed evidence contract with the existing pre-barrier baseline rebase.
 bool typed_descriptor_cas_compatible(const OperationRecord &previous,
                                      const OperationRecord &next) {
-    if (previous.request_encoding != RequestPayloadEncoding::typed_managed_open)
+    if (previous.request_encoding == RequestPayloadEncoding::opaque)
         return true;
     if (!previous.reconciliation_descriptor) {
         return !next.reconciliation_descriptor ||
@@ -381,6 +389,14 @@ std::optional<std::vector<std::uint8_t>> serialize_body(const OperationRecord &r
         return std::nullopt;
     if (record.request_encoding != RequestPayloadEncoding::opaque)
         append_u32(body, record.remainder_final ? 1U : 0U);
+    if (record.request_encoding == RequestPayloadEncoding::typed_managed_close) {
+        append_u32(body, static_cast<std::uint32_t>(record.exit_deals.size()));
+        for (const auto &deal : record.exit_deals) {
+            append_u64(body, deal.ticket);
+            append_u64(body, deal.nanolots);
+            append_u64(body, static_cast<std::uint64_t>(deal.time_msc));
+        }
+    }
     return body;
 }
 
@@ -394,7 +410,9 @@ std::optional<std::vector<std::uint8_t>> serialize_record(const OperationRecord 
                    body->size());
     result.insert(result.end(), kMagic.begin(), kMagic.end());
     append_u32(result, record.request_encoding == RequestPayloadEncoding::opaque
-                          ? kRequestEncodingFormatVersion : kFormatVersion);
+                          ? kRequestEncodingFormatVersion :
+                      record.request_encoding == RequestPayloadEncoding::typed_managed_open
+                          ? kTerminalRemainderVersion : kFormatVersion);
     append_u64(result, static_cast<std::uint64_t>(body->size()));
     append_u64(result, checksum(*body));
     result.insert(result.end(), body->begin(), body->end());
@@ -412,7 +430,8 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     std::uint64_t expected_checksum = 0;
     if (!read_u32(bytes, offset, version) || !read_u64(bytes, offset, body_size) ||
         !read_u64(bytes, offset, expected_checksum) ||
-        (version != kFormatVersion && version != kRequestEncodingFormatVersion &&
+        (version != kFormatVersion && version != kTerminalRemainderVersion &&
+         version != kRequestEncodingFormatVersion &&
          version != kResultSourceAnchorFormatVersion &&
          version != kSettlementModeFormatVersion &&
          version != kOperationKindFormatVersion &&
@@ -475,11 +494,31 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
             record.reconciliation_bindings.push_back(binding);
         }
     }
-    if (version == kFormatVersion) {
+    if (version >= kTerminalRemainderVersion) {
         std::uint32_t final = 0;
         if (!read_u32(body, body_offset, final) || final > 1 || request_encoding == 0)
             return std::nullopt;
         record.remainder_final = final == 1;
+    }
+    const bool close = request_encoding ==
+        static_cast<std::uint32_t>(RequestPayloadEncoding::typed_managed_close);
+    if (close != (version == kFormatVersion))
+        return std::nullopt;
+    if (close) {
+        std::uint32_t count = 0;
+        if (!read_u32(body, body_offset, count) || count > kMaxManagedExitDeals)
+            return std::nullopt;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            ManagedExitDeal deal;
+            std::uint64_t time = 0;
+            if (!read_u64(body, body_offset, deal.ticket) ||
+                !read_u64(body, body_offset, deal.nanolots) ||
+                !read_u64(body, body_offset, time) ||
+                time > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()))
+                return std::nullopt;
+            deal.time_msc = static_cast<std::int64_t>(time);
+            record.exit_deals.push_back(deal);
+        }
     }
     if (body_offset != body.size())
         return std::nullopt;
@@ -982,7 +1021,7 @@ StoreCommitStatus WindowsFileJournalStore::commit(
         set_error(last_error_, "record revision does not follow compare-and-commit expectation");
         return StoreCommitStatus::io_error;
     }
-    if (!expected_revision && record.request_encoding == RequestPayloadEncoding::typed_managed_open &&
+    if (!expected_revision && record.request_encoding != RequestPayloadEncoding::opaque &&
         (record.journal_state != JournalState::created ||
          record.operation_state != OperationState::queued ||
          record.result_source_revision != 0 || record.fencing_token != 0 ||

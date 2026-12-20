@@ -13,7 +13,11 @@
 #include <optional>
 #include <vector>
 
+namespace mt5bridge::trade { class ManagedSession; }
+
 namespace mt5bridge::dispatch {
+
+class ManagedOwnership;
 
 /// \enum OwnerStepStatus
 /// \brief Reports one bounded owner-loop progression step.
@@ -191,6 +195,14 @@ public:
 
 private:
     friend class PrivateTradeManager;
+    friend class trade::ManagedSession;
+
+    /// \brief Replays one validated durable settlement through the logical owner.
+    static bool replay_settlement(managed_trade::ManagedTradeState &state,
+                                  const OperationRecord &record);
+
+    /// \brief Shared candidate transition for typed and opaque preparation.
+    static bool start_close(managed_trade::ManagedTradeState &state, managed_trade::Volume volume);
 
     /// \brief Continues the unique queued creation, never replacing its request bytes.
     OwnerStepResult finish_preparation(managed_trade::ManagedTradeState candidate,
@@ -275,7 +287,8 @@ private:
     /// \return The fenced durable transition, or empty when ownership moved.
     std::optional<JournalMutationResult> fenced_settlement_transition(
         const OperationKey &key, OperationState target_state,
-        std::uint64_t settled_volume, bool remainder_final = false) const;
+        std::uint64_t settled_volume, bool remainder_final = false,
+        std::vector<ManagedExitDeal> exits = {}) const;
 
     /// \brief Validates the authoritative history-deal attribution context.
     /// \param cycle Confirmed observation cycle carrying the graph sample.
@@ -287,6 +300,10 @@ private:
         const OperationReconciliationCycle &cycle,
         const OperationReconciliationWorker &worker,
         const OperationRecord &record, DealDirection direction) const;
+
+    /// \brief Requires fresh B3D publication before any exact OPEN settlement.
+    bool publish_open(const OperationRecord &record, const ObservationGraph &graph,
+                      std::uint64_t executed) const;
 
     /// \brief Aggregates each unique attributed deal for initial and late settlement.
     /// \param cycle Confirmed observation cycle carrying the graph sample.
@@ -308,6 +325,7 @@ private:
     const SingleWriterLease &lease_;
     runtime::DispatchTransport &transport_;
     std::uint64_t session_fencing_token_ = 0;
+    ManagedOwnership *ownership_ = nullptr; ///< Only installed by the typed session.
 };
 
 } // namespace mt5bridge::dispatch

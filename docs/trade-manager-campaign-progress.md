@@ -109,6 +109,36 @@ An initial validator run rejected the legacy positive control 9007199254740994
 whole lots because a new check scaled it into nanolots. V1 now keeps its
 original whole-lot round trip, with the old boundary regression unchanged.
 
+[Draft #89](https://github.com/LimiNode/mt5bridge_cpp/pull/89), commit
+`bdb73f39efbe3c7db7f997f6f2a136d34e4a4a88`, passed
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50565022706) and
+[PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50565032013) CI.
+
+## 3. Isolated ownership and consumption
+
+[ADR-0047](adr/0047-managed-opening-ownership-authority.md) defines the durable
+boundary. The verified OPEN is published through existing B3A–D components.
+The session makes reductions with an immutable v3 inner request; the v9 outer
+record adds cumulative exit details. Recovery replays the complete trade chain
+and rechecks current broker observations. An early negative test reproduced a
+CLOSE after an account's step changed from 0.01 to 0.001. The new intent now
+requires the original grid, margin and account mode; historical reads keep
+the original grid. The same test now records zero CLOSE calls.
+
+Observed fake trace (nanolots, BUY/SELL × isolated hedging/netting):
+
+| Trade / operation | Result | Open | Total sends |
+| --- | --- | ---: | ---: |
+| 7 / 1 OPEN | filled | 30000000 | 1 |
+| 7 / 2 CLOSE | filled | 20000000 | 2 |
+| restart, duplicate 7 / 2 | unchanged | 20000000 | 2 |
+| 7 / 3 CLOSE | closed | 0 | 3 |
+| 8 / 1 OPEN | filled | 10000000 | 4 |
+
+A deal substitution preserving the total, a missing fact/allocation, extra
+history, an INOUT, mixed positions and unexplained external size changes all
+block further sends. Tests run without connecting to a real MT5 instance.
+
 ## Real-trading blockers / gap assessment
 
 | Gap | Minimal controlled demo OPEN | Mature manager |

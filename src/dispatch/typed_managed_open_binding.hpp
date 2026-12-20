@@ -14,6 +14,34 @@
 
 namespace mt5bridge::dispatch {
 
+/// \brief Typed source authority survives the worker's move to observation-only state.
+/// \note Opaque records retain the original result_persisted-only B3B contract.
+bool typed_open_source_available(const OperationRecord &record);
+
+/// \brief Immutable starting point for consuming one verified opening allocation.
+struct ManagedPositionTarget {
+    std::uint64_t identifier = 0; ///< Stable position identity from history.
+    std::uint64_t ticket = 0; ///< Current POSITION_TICKET captured before admission.
+    std::uint64_t opening_result_revision = 0;
+    std::uint64_t frontier_revision = 0;
+    std::uint64_t evidence_digest = 0;
+    std::uint64_t remaining = 0; ///< Managed nanolots before this operation.
+
+    /// \brief No partial identity may be serialized.
+    bool valid() const {
+        return identifier && ticket && opening_result_revision && frontier_revision &&
+               evidence_digest && remaining;
+    }
+
+    /// \brief Compares the complete evidence reference, not the digest alone.
+    bool operator==(const ManagedPositionTarget &other) const {
+        return identifier == other.identifier && ticket == other.ticket &&
+               opening_result_revision == other.opening_result_revision &&
+               frontier_revision == other.frontier_revision &&
+               evidence_digest == other.evidence_digest && remaining == other.remaining;
+    }
+};
+
 /// \brief Historical immutable tuple; constructing this POD grants no authority.
 struct TypedManagedOpenBinding {
     OperationKey key; ///< Account and operation scope.
@@ -36,6 +64,7 @@ struct TypedManagedOpenBinding {
     std::uint64_t source_fencing_token = 0; ///< Historical epoch, not current authority.
     std::uint64_t source_runtime_generation = 0; ///< Historical process lifecycle.
     std::vector<std::uint8_t> request_json; ///< Canonical JSON retained inside payload.
+    std::optional<ManagedPositionTarget> close; ///< Only version 3+ position-targeted deals.
 };
 
 /// \brief Recognizes typed-looking bytes only for blocking the raw manager seam.

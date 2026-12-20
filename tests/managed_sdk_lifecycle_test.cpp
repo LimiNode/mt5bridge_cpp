@@ -1,0 +1,244 @@
+/// \file managed_sdk_lifecycle_test.cpp
+/// \brief Exercises the installed consumer with real callbacks and a deliberately slow fake.
+
+#include <mt5bridge.hpp>
+
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <thread>
+
+namespace {
+using namespace mt5bridge;
+using namespace std::chrono_literals;
+
+/// \brief Assertions remain active in optimized builds.
+void require(bool ok, const char *why) {
+    if (!ok)
+        throw std::runtime_error(why);
+}
+
+/// \brief Bounds each observation in addition to the Python process timeout.
+template<class Condition>
+void until(Condition ready) {
+    const auto deadline = std::chrono::steady_clock::now() + 15s;
+    while (!ready()) {
+        require(std::chrono::steady_clock::now() < deadline, "timed out waiting for manager");
+        std::this_thread::sleep_for(5ms);
+    }
+}
+
+/// \brief Checks that a stale or unsafe caller cannot proceed.
+template<class Action>
+void refuses(Action action) {
+    try {
+        action();
+    } catch (const std::exception &) {
+        return;
+    }
+    throw std::runtime_error("expected rejection");
+}
+
+/// \brief A complete OPEN under the same policy as the public example.
+std::uint64_t open_one(TradeManager &manager) {
+    return manager.open(7, "EURUSD", TradeSide::buy, 30000000,
+                        {ExecutionMode::market, FillingPolicy::ioc, {}});
+}
+
+/// \brief Waits for local completion without draining the bounded event stream.
+void await(TradeManager &manager, std::uint64_t id) {
+    until([&] {
+        const auto snapshot = manager.snapshot();
+        return snapshot.command_id == id && snapshot.command_complete;
+    });
+}
+
+/// \brief Callback re-entry, GAP, thread ownership and DLL lifetime.
+void events(Client &client, const TradeManagerOptions &options) {
+    auto manager = client.start_trade_manager(options);
+    refuses([&] { (void)client.start_trade_manager(options); });
+    auto foreign = options;
+    foreign.directory += "-other";
+    refuses([&] { (void)client.start_trade_manager(foreign); });
+    bool blocked = false;
+    std::thread other([&] {
+        try {
+            (void)manager.snapshot();
+        } catch (const std::logic_error &) {
+            blocked = true;
+        }
+    });
+    other.join();
+    require(blocked, "cross-thread owner access");
+    const auto host = std::this_thread::get_id();
+    require(manager.process_trade_events() == 1, "initial snapshot");
+    unsigned gaps = 0;
+    unsigned local = 0;
+    unsigned snapshots = 0;
+    manager.on_event([&](const auto &event) {
+        require(std::this_thread::get_id() == host, "callback escaped host thread");
+        require(client.account_info().login == options.login, "reentrant account query failed");
+        require(manager.snapshot().open_nanolots == 30000000, "callback snapshot incorrect");
+        refuses([&] { manager.process_trade_events(); });
+        if (event.kind == MT5_MANAGER_GAP) {
+            require(event.last_delivered_revision == 1, "incorrect GAP revision");
+            ++gaps;
+        } else {
+            ++snapshots;
+        }
+    });
+    manager.on_operation(7, 1, [&](const auto &event) {
+        require(event.snapshot.revision == manager.snapshot().revision, "lost latest state");
+        ++local;
+    });
+    await(manager, open_one(manager));
+    await(manager, manager.refresh());
+    require(manager.process_trade_events() == 2 && gaps == 1 && local == 1 && snapshots == 1,
+            "expected one GAP followed by one authoritative snapshot");
+    manager.on_event([&](const auto &) { manager.stop(); });
+    await(manager, manager.refresh());
+    require(manager.process_trade_events() == 1 && local == 1, "stop inside callback did not detach");
+    manager.stop();
+    refuses([&] { (void)manager.snapshot(); });
+    auto restored = client.start_trade_manager(options);
+    require(restored.snapshot().open_nanolots == 30000000, "same-process restart failed");
+    restored.on_event([&](const auto &) { client.shutdown(); });
+    require(restored.process_trade_events() == 1, "shutdown inside callback failed");
+    client.unload();
+    refuses([&] { (void)restored.refresh(); });
+    restored.stop();
+}
+
+/// \brief Resolves the C path; Client::initialize itself short-circuits repeated calls.
+template<class Function>
+Function exported(const char *name) {
+    const auto address = GetProcAddress(GetModuleHandleW(L"mt5_bridge.dll"), name);
+    require(address != nullptr, "missing runtime export");
+    Function result{};
+    static_assert(sizeof(result) == sizeof(address));
+    std::memcpy(&result, &address, sizeof(result));
+    return result;
+}
+
+/// \brief The C stop contract includes joining an in-progress runtime shutdown.
+void stop_race(Client &client, const TradeManagerOptions &options, const std::filesystem::path &root) {
+    Mt5ManagerApiV1 api{};
+    const auto get_api = exported<decltype(&mt5bridge_manager_api_v1)>("mt5bridge_manager_api_v1");
+    require(get_api(sizeof(api), &api) == 0 && api.version == MT5BRIDGE_MANAGER_API_V1 &&
+            api.struct_size == sizeof(api), "manager table missing");
+    const Mt5ManagerOptionsV1 config{sizeof(config), 2, options.login,
+                                     options.server.c_str(), options.directory.c_str()};
+    Mt5ManagerHandle handle = 0;
+    require(api.start(&config, &handle) == 0, "could not start C session");
+    const Mt5ManagerIntentV1 intent{sizeof(intent), MT5_MANAGER_OPEN, 7, 1, 30000000, "EURUSD",
+        MT5_MANAGER_BUY, MT5_MANAGER_IOC, MT5_MANAGER_MARKET, 0, 0, 0};
+    std::uint64_t id = 0;
+    require(api.submit(handle, &intent, &id) == 0 && id != 0, "C session refused valid OPEN");
+    until([&] { return std::filesystem::exists(root / "calls.txt"); });
+    bool joined = false;
+    std::thread stopper([&] {
+        Mt5ManagerSnapshotV1 snapshot{};
+        while (api.snapshot(handle, &snapshot) == MT5_MANAGER_OK)
+            std::this_thread::yield();
+        joined = api.stop(handle) == 0 && std::filesystem::exists(root / "transport-returning");
+    });
+    client.shutdown();
+    stopper.join();
+    require(joined, "C stop returned before the transport during concurrent shutdown");
+}
+
+/// \brief Tests session shutdown while a transport call is active.
+void stop_during_send(Client &client, const TradeManagerOptions &options,
+                      const std::filesystem::path &root, const std::wstring &action) {
+    std::optional<TradeManager> session(client.start_trade_manager(options));
+    open_one(*session);
+    until([&] { return std::filesystem::exists(root / "calls.txt"); });
+    refuses([&] { (void)session->refresh(); });
+    if (action == L"reinitialize") {
+        const auto init = exported<decltype(&mt5bridge_initialize)>("mt5bridge_initialize");
+        require(init(nullptr) == 0, "repeat initialize failed");
+        std::ofstream(root / "initialized") << "1";
+        require(!std::filesystem::exists(root / "init-timeout"), "repeat initialize waited for Python");
+        await(*session, 1);
+    } else if (action == L"stop") {
+        session->stop();
+        session->stop();
+    } else if (action == L"destroy") {
+        session.reset();
+    } else {
+        client.shutdown();
+        refuses([&] { (void)session->snapshot(); });
+    }
+}
+} // namespace
+
+/// \brief Each case uses a private fake image or deliberately contends for its lease.
+int wmain(int argc, wchar_t **argv) try {
+    require(argc == 4, "expected DLL, fake root and scenario");
+    const std::wstring action(argv[3]);
+    const std::filesystem::path root(argv[2]);
+    Client client(argv[1]);
+    client.initialize();
+    std::string proof;
+    std::ifstream(root / ("fake-session-" + std::to_string(GetCurrentProcessId()))) >> proof;
+    require(proof == "test-only", "test module missing");
+    const TradeManagerOptions options{"Manager-Demo", 424242, (root / "journal").u8string(), 2};
+    if (action == L"events") {
+        events(client, options);
+    } else if (action == L"stop-race") {
+        stop_race(client, options, root);
+    } else if (action == L"stop" || action == L"destroy" || action == L"shutdown" ||
+               action == L"reinitialize") {
+        stop_during_send(client, options, root, action);
+    } else if (action == L"refuse") {
+        refuses([&] { (void)client.start_trade_manager(options); });
+    } else if (action == L"holder") {
+        auto manager = client.start_trade_manager(options);
+        std::ofstream(root / "held") << "1";
+        until([&] { return std::filesystem::exists(root / "release"); });
+        await(manager, open_one(manager));
+        require(manager.snapshot().status == MT5_MANAGER_FILLED, "winning manager could not send");
+    } else if (action == L"late") {
+        auto manager = client.start_trade_manager(options);
+        if (!manager.snapshot().trade_id)
+            await(manager, open_one(manager));
+        require(manager.snapshot().needs_reconciliation && !manager.snapshot().executed_nanolots,
+                "execution before observation");
+        await(manager, manager.open(8, "EURUSD", TradeSide::buy, 10000000,
+                                    {ExecutionMode::market, FillingPolicy::ioc, {}}));
+        const auto blocked = manager.snapshot();
+        require(blocked.trade_id == 7 && blocked.command_trade_id == 8 &&
+                blocked.command_status == MT5_MANAGER_BLOCKED && blocked.command_action == MT5_MANAGER_OPEN &&
+                blocked.needs_reconciliation && blocked.status == MT5_MANAGER_RECONCILING,
+                "blocked second trade hid the pending first operation");
+        manager.process_trade_events();
+        unsigned late_events = 0;
+        manager.on_operation(7, 1, [&](const auto &event) {
+            require(!event.command_event && event.snapshot.status == MT5_MANAGER_FILLED,
+                    "wrong event for delayed operation");
+            ++late_events;
+        });
+        manager.on_operation(8, 1, [&](const auto &) {
+            throw std::runtime_error("delayed fill routed to refused command");
+        });
+        std::ofstream(root / "history.ready") << "1";
+        until([&] { return manager.snapshot().status == MT5_MANAGER_FILLED; });
+        manager.process_trade_events();
+        require(late_events == 1, "delayed fill missing from operation handler");
+    } else if (action == L"late-start") {
+        auto manager = client.start_trade_manager(options);
+        await(manager, open_one(manager));
+        require(manager.snapshot().needs_reconciliation, "late-start expected pending execution");
+    } else {
+        throw std::invalid_argument("unknown test");
+    }
+    client.shutdown();
+    return 0;
+} catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

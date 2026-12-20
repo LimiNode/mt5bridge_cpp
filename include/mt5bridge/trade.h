@@ -10,3 +10,4 @@
 #include "trade/orders.h"
 #include "trade/positions.h"
 #include "trade/deals.h"
+#include "trade/manager.h"

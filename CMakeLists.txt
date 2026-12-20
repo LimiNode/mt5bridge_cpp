@@ -456,6 +456,8 @@ if(MT5BRIDGE_BUILD_RUNTIME)
 
     add_library(mt5_bridge SHARED
                 src/bridge/mt5_bridge.cpp
+                src/bridge/manager_api.cpp
+                src/trade/managed_worker.cpp
                 src/trade/managed_session.cpp
                 src/trade/managed_open_capability_collector.cpp
                 src/trade/typed_managed_open_request.cpp
@@ -473,6 +475,13 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                                             mt5bridge_typed_managed_open_validation)
     if(MSVC)
         set_source_files_properties(src/trade/managed_open_capability_collector.cpp
+                                    src/bridge/mt5_bridge.cpp
+                                    src/bridge/manager_api.cpp
+                                    src/trade/managed_worker.cpp
+                                    src/trade/managed_trade.cpp
+                                    src/dispatch/private_owner_loop.cpp
+                                    src/dispatch/typed_managed_open_validation.cpp
+                                    tests/typed_managed_open_validation_test.cpp
                                     src/trade/managed_session.cpp
                                     src/trade/typed_managed_open_request.cpp
                                     src/trade/python_dispatch_transport.cpp
@@ -530,6 +539,11 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
                          "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" cancel)
         set_tests_properties(mt5bridge_managed_cancellation PROPERTIES TIMEOUT 150)
+        add_test(NAME mt5bridge_managed_sdk
+                 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_sdk_test.py"
+                         --install "${CMAKE_BINARY_DIR}" "$<CONFIG>" "${MT5BRIDGE_PYTHON_HOME}"
+                         "${CMAKE_GENERATOR}" "${CMAKE_GENERATOR_PLATFORM}")
+        set_tests_properties(mt5bridge_managed_sdk PROPERTIES TIMEOUT 240)
         add_executable(mt5bridge_typed_managed_open_request_test
                        tests/typed_managed_open_request_test.cpp)
         target_compile_definitions(mt5bridge_typed_managed_open_request_test PRIVATE
@@ -761,6 +775,12 @@ install(FILES
     DESTINATION lib/cmake/mt5bridge)
 
 if(BUILD_EXAMPLES)
+    add_executable(managed_trade_example examples/managed_trade_example.cpp)
+    target_link_libraries(managed_trade_example PRIVATE mt5bridge::client)
+    if(MSVC)
+        target_compile_options(managed_trade_example PRIVATE /W4 /WX /permissive-)
+    endif()
+
     add_executable(usage_example examples/usage_example.cpp)
     target_link_libraries(usage_example PRIVATE mt5bridge::client)
     set_target_properties(usage_example PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})

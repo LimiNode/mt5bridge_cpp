@@ -24,6 +24,10 @@ remain self-contained and none pulls in the heavy runtime.
 - `trade/*.h` contains typed account, symbol, order-check, order, position, and
   deal PODs. Use `known_fields` masks to distinguish an absent MT5 field from
   a valid zero; never infer trading permissions from a related enum.
+- Keep TradeManager optional. Resolve its versioned table on demand and check
+  size and version before use. V1 caller-owned snapshots and events contain
+  no pointers. A new layout requires a new table version. Maintain the old
+  Client load path, C++17 example and Python adapter together.
 - Include public headers by ownership: an umbrella includes its own domain
   descendants with relative quotes, a header includes another header in the
   same domain with relative quotes, and cross-domain or consumer-facing

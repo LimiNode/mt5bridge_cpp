@@ -8,6 +8,7 @@
 #include "managed_open_capability_collector.hpp"
 #include "typed_managed_open_request.hpp"
 #include "managed_session.hpp"
+#include "manager_api.hpp"
 #include "python_ref.hpp"
 #include "runtime_lane.hpp"
 
@@ -2589,9 +2590,9 @@ void realtime_poller() try {
             const auto observed = !source->overlap_snapshot.empty() ? source->overlap_snapshot.back().time_msc :
                 (!fresh.empty() ? fresh.back().time_msc : -1);
             if (observed >= 0) {
-                const int64_t now_msc = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                const int64_t observed_at = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count());
-                source->diagnostics.history_lag_ms = std::max<int64_t>(0, now_msc - observed);
+                source->diagnostics.history_lag_ms = std::max<int64_t>(0, observed_at - observed);
             }
             if (!fresh.empty()) {
                 const bool grow_overlap = partial || reconnected || rewrite ||
@@ -2750,7 +2751,7 @@ bool ManagedRuntime::with_dispatch(
         PyErr_Clear();
         return false;
     }
-    Mt5PythonAccountProbe probe(mt5.get());
+    Mt5PythonAccountProbe probe(mt5.get(), true);
     if (probe.current_account() != std::optional<AccountKey>(checked.key.account)) {
         PyErr_Clear();
         return false;
@@ -2772,7 +2773,7 @@ bool ManagedRuntime::with_dispatch(
 std::optional<AccountKey> ManagedRuntime::current_account() {
     if (!module_)
         return std::nullopt;
-    auto account = Mt5PythonAccountProbe(module_).current_account();
+    auto account = Mt5PythonAccountProbe(module_, true).current_account();
     if (!account)
         PyErr_Clear();
     return account;
@@ -2843,6 +2844,13 @@ ObservationBatch ManagedRuntime::collect(const ObservationCollectionRequest &req
 }
 
 } // namespace mt5bridge::runtime
+
+void mt5bridge::bridge::manager_error(const char *message) {
+    if (message)
+        set_error(message);
+    else
+        clear_error();
+}
 
 extern "C" {
 
@@ -3207,7 +3215,6 @@ MT5BRIDGE_API void mt5bridge_deal_buffer_free(Mt5DealBuffer *buffer) { delete bu
 
 MT5BRIDGE_API int mt5bridge_initialize(const wchar_t *python_home) try {
     std::lock_guard<std::mutex> lock(g_mutex);
-    std::lock_guard<std::mutex> python_lock(g_python_mutex);
     clear_error();
     if (g_runtime_state == RuntimeState::shutting_down) {
         set_error("bridge is shutting down");
@@ -3216,6 +3223,9 @@ MT5BRIDGE_API int mt5bridge_initialize(const wchar_t *python_home) try {
     if (g_initialized)
         return 0;
 
+    // Only the stopped state excludes admitted workers that recheck the
+    // runtime generation under g_mutex while holding the interpreter lock.
+    std::lock_guard<std::mutex> python_lock(g_python_mutex);
     g_owns_interpreter = !Py_IsInitialized();
     if (g_owns_interpreter) {
         PyConfig config;
@@ -3284,6 +3294,7 @@ MT5BRIDGE_API int mt5bridge_initialize(const wchar_t *python_home) try {
     g_runtime_state = RuntimeState::running;
     ++g_runtime_generation;
     g_poller_stop = false;
+    mt5bridge::bridge::allow_managers(true);
     return 0;
 } catch (...) {
     set_current_exception_error();
@@ -3310,12 +3321,14 @@ MT5BRIDGE_API int mt5bridge_shutdown() try {
     }
 
     g_poller_stop = true;
+    mt5bridge::bridge::allow_managers(false);
     g_runtime_state = RuntimeState::shutting_down;
     g_poller_cv.notify_all();
     poller = std::move(g_poller);
     }
     if (poller.joinable())
         poller.join();
+    mt5bridge::bridge::drain_managers();
     std::unique_lock<std::mutex> lock(g_mutex);
     // New admissions are rejected by the shutting_down state above.  Waiting
     // on the condition variable releases g_mutex while an admitted call

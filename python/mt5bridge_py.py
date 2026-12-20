@@ -133,6 +133,54 @@ class Mt5DealSnapshot(Structure):
         ("external_id", c_char * 128), ("known_fields", c_uint64), ("reserved", c_uint32 * 2),
     ]
 
+class Mt5ManagerOptionsV1(Structure):
+    """Borrowed start arguments. All string buffers live through the call."""
+
+    _fields_ = [("struct_size", c_uint32), ("event_capacity", c_uint32),
+                ("login", c_uint64), ("server_utf8", c_char_p), ("directory_utf8", c_char_p)]
+
+
+class Mt5ManagerIntentV1(Structure):
+    """Exact typed V1 contract. No raw order_send or broker request dictionary."""
+
+    _fields_ = [("struct_size", c_uint32), ("action", c_uint32), ("trade_id", c_uint64),
+                ("operation_id", c_uint64), ("nanolots", c_uint64), ("symbol_utf8", c_char_p),
+                ("side", c_uint32), ("filling", c_uint32), ("execution", c_uint32),
+                ("has_deviation", c_uint32), ("deviation_points", c_uint32), ("reserved", c_uint32)]
+
+
+class Mt5ManagerSnapshotV1(Structure):
+    """Host-owned snapshot of confirmed quantities, broker evidence and uncertainty."""
+
+    _fields_ = [(name, c_uint64) for name in (
+        "revision", "command_id", "command_trade_id", "command_operation_id", "trade_id",
+        "operation_id", "requested_nanolots", "executed_nanolots", "open_nanolots",
+        "pending_nanolots", "order_ticket", "deal_ticket", "position_identifier",
+        "position_ticket")] + [(name, c_uint32) for name in (
+            "action", "status", "trade_state", "certainty", "retcode", "barrier_reached",
+            "needs_reconciliation", "command_complete", "command_action", "command_status")]
+
+
+class Mt5ManagerEventV1(Structure):
+    """Polling copies one event; no Python callback is registered with the DLL."""
+
+    _fields_ = [("kind", c_uint32), ("command_event", c_uint32), ("last_delivered_revision", c_uint64),
+                ("snapshot", Mt5ManagerSnapshotV1)]
+
+
+class Mt5ManagerApiV1(Structure):
+    """Optional C function table. CFUNCTYPE releases the GIL during worker joins."""
+
+    _fields_ = [
+        ("version", c_uint32), ("struct_size", c_uint32),
+        ("start", ctypes.CFUNCTYPE(c_int, POINTER(Mt5ManagerOptionsV1), POINTER(c_uint64))),
+        ("submit", ctypes.CFUNCTYPE(c_int, c_uint64, POINTER(Mt5ManagerIntentV1), POINTER(c_uint64))),
+        ("snapshot", ctypes.CFUNCTYPE(c_int, c_uint64, POINTER(Mt5ManagerSnapshotV1))),
+        ("poll", ctypes.CFUNCTYPE(c_int, c_uint64, POINTER(Mt5ManagerEventV1))),
+        ("stop", ctypes.CFUNCTYPE(c_int, c_uint64)),
+    ]
+
+
 # Load the mt5bridge shared library.
 _lib = ctypes.WinDLL(os.environ.get("MT5BRIDGE_DLL", "mt5_bridge.dll"))
 
@@ -200,6 +248,20 @@ def _check_error(code: int) -> None:
         err = _lib.mt5bridge_last_error()
         msg = err.decode("utf-8") if err else "unknown error"
         raise RuntimeError(msg)
+
+
+def manager_api_v1() -> Mt5ManagerApiV1 | None:
+    """Resolve the optional extension without making it mandatory for older DLLs."""
+    get_api = getattr(_lib, "mt5bridge_manager_api_v1", None)
+    if get_api is None:
+        return None
+    get_api.argtypes = [c_uint32, POINTER(Mt5ManagerApiV1)]
+    get_api.restype = c_int
+    table = Mt5ManagerApiV1()
+    _check_error(get_api(ctypes.sizeof(table), byref(table)))
+    if table.version != 1 or table.struct_size != ctypes.sizeof(table):
+        raise RuntimeError("incompatible TradeManager extension")
+    return table
 
 
 ## \brief Initializes the bridge with an explicit Python home directory.

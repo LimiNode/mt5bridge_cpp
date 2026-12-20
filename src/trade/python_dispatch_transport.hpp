@@ -28,7 +28,8 @@ class Mt5PythonAccountProbe final : public CurrentAccountProbe {
 public:
     /// \brief Binds the probe to a borrowed `MetaTrader5` module.
     /// \param mt5 Borrowed module object; the caller owns its lifetime.
-    explicit Mt5PythonAccountProbe(_object *mt5) : mt5_(mt5) {}
+    explicit Mt5PythonAccountProbe(_object *mt5, bool require_demo = false)
+        : mt5_(mt5), require_demo_(require_demo) {}
 
     /// \brief Reads the current server/login identity.
     /// \return A complete account key, or empty when Python returned invalid data.
@@ -36,6 +37,7 @@ public:
 
 private:
     _object *mt5_ = nullptr;
+    bool require_demo_ = false;
 };
 
 /// \class Mt5PythonDispatchTransport

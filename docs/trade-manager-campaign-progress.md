@@ -179,6 +179,27 @@ being misclassified as foreign exposure: replay now compares the still-live
 order with its parent and retains its exact remaining quantity. Both tests
 run in fresh Windows processes, including replays with no sends.
 
+[Draft #91](https://github.com/LimiNode/mt5bridge_cpp/pull/91), commit
+`83268878531974de438ee557ae0b1662691bb2eb`, passed
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50569857011) and
+[PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50569864070) CI.
+
+## 5. Installed application interface
+
+[V1 SDK](managed-trade-manager.md) adds one optional function table, a
+DLL-owned worker and bounded, copied host-thread events. Startup recovers;
+only explicit commands enter the existing session path. Shutdown joins
+outside the runtime lifecycle lock. The Python adapter mirrors the PODs.
+The installed example reproduces the section 3 trace with no private
+headers. Two processes contend on the same real Windows lease.
+
+Regression history: the initial C API allowed stop during shutdown to
+return before transport completion, and repeated initialization waited
+for an active Python call. Tests now exercise both interleavings against
+the installed DLL. A refused second trade also used to suppress ongoing
+observation of the first. Command status and retained trade status now
+have separate fields, including after a late fill.
+
 ## Remaining qualification
 
 - Isolated ownership does not imply exclusion of external traders. All
@@ -190,5 +211,5 @@ run in fresh Windows processes, including replays with no sends.
   module in the selected Python 3.11 environment during this checkpoint.
   Fake evidence does not establish permissions, availability or latency at
   a broker. No live/demo trades, credentials or account switches.
-- SDK, lifecycle, concurrency, installed-consumer checks and independent
-  review remain separate integration gates.
+- Old-binary compatibility, production export comparison, further fault
+  injection and independent review remain separate integration gates.

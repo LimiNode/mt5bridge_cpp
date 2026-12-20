@@ -4,7 +4,7 @@
 /// \brief Defines the lightweight C++ facade for dynamically loaded mt5_bridge.dll.
 
 #include <mt5bridge/market.h>
-#include <mt5bridge/trade.h>
+#include <mt5bridge/trade.hpp>
 
 #if !defined(_WIN32)
 #  error "mt5bridge::Client is only supported on Windows"
@@ -327,6 +327,25 @@ public:
         Client *expected = this;
         active_client_.compare_exchange_strong(expected, nullptr);
         runtime_claimed_ = false;
+    }
+
+    /// \brief Checks the optional V1 manager table without affecting older runtime loading.
+    bool has_trade_manager() const {
+        Mt5ManagerApiV1 api{};
+        return manager_api(api);
+    }
+
+    /// \brief Opens or recovers a pinned DEMO session on the initialized Client thread.
+    /// \throws std::runtime_error On an unavailable extension, wrong account or occupied lease.
+    TradeManager start_trade_manager(const TradeManagerOptions &options) {
+        if (!initialized_ || std::this_thread::get_id() != owner_thread_)
+            throw std::logic_error("manager requires initialized Client owner thread");
+        Mt5ManagerApiV1 api{};
+        if (!manager_api(api))
+            throw std::runtime_error("mt5_bridge.dll does not support TradeManager V1");
+        return TradeManager(api, options,
+            std::shared_ptr<const std::atomic<bool>>(subscription_state_, &subscription_state_->alive),
+            last_error_);
     }
 
     /// \brief Executes a control-plane JSON request.
@@ -744,6 +763,16 @@ private:
     template <typename Function>
     Function resolve(const char *name) const noexcept {
         return reinterpret_cast<Function>(GetProcAddress(module_, name));
+    }
+
+    /// \brief Never cache DLL addresses across unload/reinitialize.
+    bool manager_api(Mt5ManagerApiV1 &api) const {
+        if (!module_)
+            return false;
+        const auto get = resolve<decltype(&mt5bridge_manager_api_v1)>("mt5bridge_manager_api_v1");
+        return get && get(sizeof(api), &api) == MT5_MANAGER_OK &&
+               api.version == MT5BRIDGE_MANAGER_API_V1 && api.struct_size == sizeof(api) &&
+               api.start && api.submit && api.poll && api.snapshot && api.stop;
     }
 
     /// \brief Ensures an operation has a loaded runtime available.

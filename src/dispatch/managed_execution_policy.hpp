@@ -38,6 +38,7 @@ inline bool valid_deal_policy(std::uint32_t mode, std::uint32_t filling,
     case ManagedExecution::request:
         return has_deviation;
     case ManagedExecution::market:
+    case ManagedExecution::exchange:
         return !has_deviation && (mask & (1U << filling)) != 0;
     default:
         return false;

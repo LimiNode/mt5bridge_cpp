@@ -279,6 +279,7 @@ if __name__ == "__main__":
     if sys.argv[3:] == ["execution"]:
         execution(1, 7)
         execution(0, 0)
+        execution(3, "-")
         sys.exit(0)
     round_trip()
     close_failures()

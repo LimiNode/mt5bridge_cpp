@@ -398,7 +398,8 @@ void enforces_directional_volume_limits() {
 /// \brief Priced execution requires a fresh-source-shaped quote and an explicit mode.
 void priced_execution_modes() {
     using namespace mt5bridge::dispatch;
-    for (const auto mode : {ManagedExecution::instant, ManagedExecution::request}) {
+    for (const auto mode : {ManagedExecution::instant, ManagedExecution::request,
+                            ManagedExecution::exchange}) {
         for (const auto policy : {ManagedOpenFilling::ioc, ManagedOpenFilling::fok}) {
             auto value = fixture();
             value.intent.quantity_domain = ManagedQuantityDomain::nanolots;
@@ -407,7 +408,14 @@ void priced_execution_modes() {
             value.intent.filling = policy;
             value.supplied.symbol.trade_exemode = static_cast<std::uint32_t>(mode);
             value.supplied.symbol.filling_mode = 0;
-            value.intent.deviation_points = 0;
+            if (mode == ManagedExecution::exchange) {
+                value.supplied.quote = ManagedQuote{1.19, 1.2, 1};
+                rejects(value, Status::unsupported_policy, "EXCHANGE ignored the filling mask");
+                value.supplied.symbol.filling_mode = 1U << static_cast<unsigned>(policy);
+                value.supplied.quote.reset();
+            } else {
+                value.intent.deviation_points = 0;
+            }
             rejects(value, Status::unsupported_policy, "priced request lacked quote");
             value.supplied.quote = ManagedQuote{1.19, 1.2, 1};
             require(candidate(value).broker_volume.units == 3, "priced nanolots lost");
@@ -415,8 +423,11 @@ void priced_execution_modes() {
             invalid.supplied.quote->bid = 1.3;
             rejects(invalid, Status::unsupported_policy, "crossed quote");
             invalid = value;
-            invalid.intent.deviation_points.reset();
-            rejects(invalid, Status::unsupported_policy, "missing explicit deviation");
+            if (mode == ManagedExecution::exchange)
+                invalid.intent.deviation_points = 1;
+            else
+                invalid.intent.deviation_points.reset();
+            rejects(invalid, Status::unsupported_policy, "incorrect deviation policy");
             invalid = value;
             invalid.supplied.symbol.trade_exemode = 2;
             rejects(invalid, Status::unsupported_policy, "mode changed");

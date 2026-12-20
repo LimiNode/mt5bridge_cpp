@@ -42,7 +42,9 @@ class ManagedRuntime final : public ObservationProvider, public CurrentAccountPr
 
     std::uint64_t generation_ = 0;
     _object *module_ = nullptr; ///< Borrowed only for the synchronous dispatch frame.
+    const trade::ManagedOpenCapabilitySnapshot *source_ = nullptr; ///< Same lifetime as module_.
     const OperationRecord *checked_ = nullptr;
+    std::function<void()> entering_transport_; ///< Internal progress only, never application code.
 };
 
 } // namespace mt5bridge::runtime
@@ -56,7 +58,7 @@ enum class SessionStatus {
     recovery_failed = MT5_MANAGER_RECOVERY_FAILED, rejected = MT5_MANAGER_REJECTED,
     reconciling = MT5_MANAGER_RECONCILING, partial = MT5_MANAGER_PARTIAL,
     filled = MT5_MANAGER_FILLED, conflict = MT5_MANAGER_CONFLICT, closed = MT5_MANAGER_CLOSED,
-    cancelled = MT5_MANAGER_CANCELLED
+    cancelled = MT5_MANAGER_CANCELLED, dispatching = MT5_MANAGER_DISPATCHING
 };
 
 /// \brief Logical quantities use the immutable request's units, not current broker metadata.
@@ -76,6 +78,7 @@ struct SessionSnapshot {
     std::uint64_t deal_ticket = 0;
     std::uint64_t position_identifier = 0;
     std::uint64_t position_ticket = 0;
+    std::optional<SessionStatus> replay_status; ///< Only for a duplicate older than the retained operation.
 };
 
 /// \brief Single-owner synchronous core. Only a fresh explicit command can dispatch.
@@ -106,13 +109,18 @@ public:
 
 #if defined(MT5BRIDGE_INTERNAL_TESTING)
     /// \brief Installs a thread-local observer in the DLL's test journal build.
-    static MT5BRIDGE_SESSION_API void observe_commits(void (*hook)(const OperationRecord &));
+    static MT5BRIDGE_SESSION_API void observe_commits(
+        void (*hook)(const OperationRecord &), void (*opening)(const char *));
 
     /// \brief Test-only boundary between complete preparation and fresh admission.
     std::function<void(WindowsSingleWriterLease &)> after_prepare;
 #endif
 
 private:
+    friend class ManagedWorker;
+    /// \brief Connects the worker queue to the irreversible dispatch edge.
+    void observe_dispatch(std::function<void(const SessionSnapshot &)> publish);
+
     /// \brief Creates the existing native manager for this operation's history scope.
     bool bind(const managed_trade::ManagedTradeState &state, ObservationWindow window);
     /// \brief Shared factory and unique publication path for OPEN and CLOSE commands.
@@ -121,6 +129,12 @@ private:
                             std::optional<dispatch::ManagedRemainderTarget> cancel = std::nullopt);
     /// \brief Reconstructs one chronological trade chain without issuing a permit.
     SessionSnapshot restore_trade(const std::vector<OperationRecord> &records);
+    /// \brief Returns a validated earlier outcome without rolling back the active snapshot.
+    SessionSnapshot duplicate(const OperationRecord &prior) const;
+    /// \brief Observes RETURN deals even when its REMOVE is unresolved or refused.
+    bool reconcile_return_parent();
+    /// \brief Reconciles only the bound operation, never re-enters recovery.
+    SessionSnapshot observe_current();
     /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.
     SessionSnapshot submit(const OperationRecord &prepared);
     /// \brief Mirrors committed facts without synthesizing sends or broker fills.

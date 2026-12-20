@@ -57,6 +57,41 @@ void await(TradeManager &manager, std::uint64_t id) {
     });
 }
 
+/// \brief The local command outcome must not borrow a different operation's broker status.
+void command_outcomes(TradeManager &manager, const std::wstring &action) {
+    const DealPolicy entry{ExecutionMode::exchange, FillingPolicy::return_order, {}};
+    const DealPolicy exit{ExecutionMode::market, FillingPolicy::ioc, {}};
+    if (action == L"after-close") {
+        await(manager, manager.close(7, 4, 10000000, exit));
+        const auto replay = [&](std::uint64_t id, std::uint64_t operation, std::uint32_t expected) {
+            await(manager, id);
+            const auto state = manager.snapshot();
+            require(state.command_operation_id == operation && state.command_status == expected &&
+                    state.operation_id == 4 && state.status == MT5_MANAGER_CLOSED &&
+                    state.retcode == 10009 && !state.open_nanolots, "duplicate borrowed the last outcome");
+        };
+        replay(manager.open(7, "EURUSD", TradeSide::buy, 30000000, entry), 1, MT5_MANAGER_PARTIAL);
+        replay(manager.cancel(7, 2), 2, MT5_MANAGER_CANCELLED);
+        replay(manager.close(7, 3, 10000000, exit), 3, MT5_MANAGER_REJECTED);
+        return;
+    }
+    const bool removed = action == L"after-remove";
+    if (removed) {
+        await(manager, manager.open(7, "EURUSD", TradeSide::buy, 30000000, entry));
+        await(manager, manager.cancel(7, 2));
+    } else {
+        await(manager, manager.close(7, 3, 10000000, exit));
+    }
+    await(manager, manager.open(8, "EURUSD", TradeSide::buy, 10000000, removed ? entry : exit));
+    const auto state = manager.snapshot();
+    require(state.command_trade_id == 8 && state.command_operation_id == 1 &&
+            state.command_status == MT5_MANAGER_BLOCKED && state.trade_id == 7 &&
+            state.operation_id == (removed ? 2U : 3U) && state.open_nanolots == 10000000 &&
+            state.retcode == (removed ? 10009U : 10006U) &&
+            state.status == static_cast<std::uint32_t>(removed ? MT5_MANAGER_CANCELLED : MT5_MANAGER_REJECTED),
+            "blocked OPEN inherited an earlier order outcome");
+}
+
 /// \brief Callback re-entry, GAP, thread ownership and DLL lifetime.
 void events(Client &client, const TradeManagerOptions &options) {
     auto manager = client.start_trade_manager(options);
@@ -104,6 +139,11 @@ void events(Client &client, const TradeManagerOptions &options) {
     require(manager.process_trade_events() == 1 && local == 1, "stop inside callback did not detach");
     manager.stop();
     refuses([&] { (void)manager.snapshot(); });
+    std::optional<TradeManager> disposable(client.start_trade_manager(options));
+    disposable->on_operation(7, 1, [&](const auto &) { ++local; });
+    disposable->on_event([&](const auto &) { disposable.reset(); });
+    require(disposable->process_trade_events() == 1 && !disposable && local == 1,
+            "operation handler ran after manager destruction");
     auto restored = client.start_trade_manager(options);
     require(restored.snapshot().open_nanolots == 30000000, "same-process restart failed");
     restored.on_event([&](const auto &) { client.shutdown(); });
@@ -155,15 +195,22 @@ void stop_race(Client &client, const TradeManagerOptions &options, const std::fi
 void stop_during_send(Client &client, const TradeManagerOptions &options,
                       const std::filesystem::path &root, const std::wstring &action) {
     std::optional<TradeManager> session(client.start_trade_manager(options));
-    open_one(*session);
+    const auto id = open_one(*session);
     until([&] { return std::filesystem::exists(root / "calls.txt"); });
+    const auto in_flight = session->snapshot();
+    require(in_flight.status == MT5_MANAGER_DISPATCHING && in_flight.command_id == id &&
+            in_flight.trade_id == 7 && in_flight.operation_id == 1 &&
+            !in_flight.command_complete && in_flight.barrier_reached && !in_flight.retcode &&
+            in_flight.trade_state == MT5_MANAGER_OPENING && !in_flight.open_nanolots &&
+            in_flight.requested_nanolots == 30000000 && in_flight.needs_reconciliation,
+            "durable barrier was invisible during transport");
     refuses([&] { (void)session->refresh(); });
     if (action == L"reinitialize") {
         const auto init = exported<decltype(&mt5bridge_initialize)>("mt5bridge_initialize");
         require(init(nullptr) == 0, "repeat initialize failed");
         std::ofstream(root / "initialized") << "1";
         require(!std::filesystem::exists(root / "init-timeout"), "repeat initialize waited for Python");
-        await(*session, 1);
+        await(*session, id);
     } else if (action == L"stop") {
         session->stop();
         session->stop();
@@ -202,6 +249,33 @@ int wmain(int argc, wchar_t **argv) try {
         until([&] { return std::filesystem::exists(root / "release"); });
         await(manager, open_one(manager));
         require(manager.snapshot().status == MT5_MANAGER_FILLED, "winning manager could not send");
+    } else if (action == L"after-remove" || action == L"after-reject" || action == L"after-close") {
+        auto manager = client.start_trade_manager(options);
+        command_outcomes(manager, action);
+    } else if (action == L"refused-remove" || action == L"uncertain-remove" || action == L"blocked-remove") {
+        const bool refused = action == L"refused-remove";
+        const bool blocked = action == L"blocked-remove";
+        const std::uint32_t expected = blocked ? MT5_MANAGER_BLOCKED :
+            refused ? MT5_MANAGER_REJECTED : MT5_MANAGER_RECONCILING;
+        auto manager = client.start_trade_manager(options);
+        const DealPolicy policy{ExecutionMode::exchange, FillingPolicy::return_order, {}};
+        await(manager, manager.open(7, "EURUSD", TradeSide::buy, 30000000, policy));
+        require(manager.snapshot().pending_nanolots == 20000000, "missing RETURN remainder");
+        await(manager, manager.cancel(7, 2));
+        const auto initial = manager.snapshot();
+        require(initial.status == expected && initial.pending_nanolots == 20000000 &&
+                initial.needs_reconciliation && initial.barrier_reached == (blocked ? 0U : 1U),
+                "REMOVE hid the live RETURN order");
+        for (const auto pending : {10000000u, 0u}) {
+            std::ofstream(root / "fill.now") << "1";
+            until([&] { return manager.snapshot().pending_nanolots == pending; });
+            const auto state = manager.snapshot();
+            require(state.open_nanolots == 30000000 - pending && state.operation_id == 2 &&
+                    state.status == expected && state.barrier_reached == (blocked ? 0U : 1U) &&
+                    state.retcode == (refused ? 10006U : 0U) &&
+                    state.needs_reconciliation == ((!refused && !blocked) || pending ? 1U : 0U),
+                    "REMOVE or late deal lost");
+        }
     } else if (action == L"late") {
         auto manager = client.start_trade_manager(options);
         if (!manager.snapshot().trade_id)

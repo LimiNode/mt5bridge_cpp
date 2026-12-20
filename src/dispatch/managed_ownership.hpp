@@ -10,12 +10,16 @@
 
 namespace mt5bridge::dispatch {
 
-/// \brief Disposition of a result-bound RETURN order in a complete broker image.
-enum class ManagedOrderEvidence { inconsistent, active, filled, cancelled };
+/// \brief A complete order can precede its last deal in the history snapshot.
+enum class ManagedOrderEvidence { inconsistent, awaiting_deals, active, filled, cancelled };
 
 /// \brief Requires matching type, symbol, position and exact remaining volume.
-ManagedOrderEvidence return_order_evidence(const OperationRecord &record,
+ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
     const ObservationBatch &batch, std::uint64_t position_id, std::uint64_t executed);
+
+/// \brief Before any B3 publication the opening deals must explain the isolated position.
+bool isolated_open_evidence(const OperationRecord &record, const ObservationBatch &batch,
+                            std::uint64_t position_id, std::uint64_t executed);
 
 /// \brief Fenced publication and reload in one manager-owned durable namespace.
 class ManagedOwnership final {

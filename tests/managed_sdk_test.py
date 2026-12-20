@@ -15,7 +15,9 @@ FAKE = Path(__file__).parent / "fake_manager_mt5_module"
 def environment(home, root, scenario):
     env = dict(os.environ, PYTHONHOME=str(home), PYTHONPATH=str(FAKE.resolve()),
                PYTHONDONTWRITEBYTECODE="1", MT5BRIDGE_FAKE_SESSION=str(root),
-               MT5BRIDGE_FAKE_SCENARIO=scenario, MT5BRIDGE_FAKE_MODE="2")
+               MT5BRIDGE_FAKE_SCENARIO=scenario,
+               MT5BRIDGE_FAKE_MODE="3" if scenario in (
+                   "refused-remove", "uncertain-remove", "blocked-remove", "return-partial") else "2")
     env["PATH"] = os.pathsep.join((str(home), env["PATH"]))
     return env
 
@@ -65,6 +67,18 @@ def lifecycle(exe, dll, home):
                 raise AssertionError((action, rows))
             if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
                 raise AssertionError("repeated send after stop or replay")
+    for action in ("refused-remove", "uncertain-remove", "blocked-remove"):
+        with tempfile.TemporaryDirectory() as root:
+            child(runner, dll, home, root, action, action)
+            expected = ["1"] if action == "blocked-remove" else ["1", "2"]
+            if Path(root, "calls.txt").read_text().splitlines() != expected:
+                raise AssertionError("observation repeated a broker command")
+    with tempfile.TemporaryDirectory() as root:
+        child(runner, dll, home, root, "after-remove", "return-partial")
+        child(runner, dll, home, root, "after-reject", "reject")
+        child(runner, dll, home, root, "after-close")
+        if Path(root, "calls.txt").read_text().splitlines() != ["1", "2", "3", "4"]:
+            raise AssertionError("a refused or duplicate command entered the transport")
     for scenario in ("real", "contest", "account"):
         with tempfile.TemporaryDirectory() as root:
             child(runner, dll, home, root, "refuse", scenario)
@@ -89,9 +103,46 @@ def lifecycle(exe, dll, home):
             raise AssertionError(output)
 
 
+def demo_harness(dll, home):
+    """Run the opt-in harness exclusively under the isolated fake module."""
+    script = Path(__file__).resolve().parents[1] / "examples" / "managed_demo_smoke.py"
+    confirm = "--confirm-one-demo-round-trip"
+
+    def run(root, *flags, scenario="ok", expect=0):
+        journal = Path(root, "journal")
+        journal.mkdir(exist_ok=True)
+        command = [sys.executable, script, "--dll", Path(dll).resolve(), "--journal", journal,
+                   "--server", "Manager-Demo", "--login", "424242", "--symbol", "EURUSD",
+                   "--wait", "2", *flags]
+        result = subprocess.run(command, env=environment(home, root, scenario),
+                                capture_output=True, timeout=15, text=True, errors="replace")
+        print(flags, result.stdout, result.stderr, flush=True)
+        if result.returncode != expect:
+            raise AssertionError((scenario, flags, result.stdout, result.stderr))
+
+    with tempfile.TemporaryDirectory() as root:
+        run(root)
+        if Path(root, "calls.txt").exists():
+            raise AssertionError("inspection sent an order")
+        run(root, confirm)
+        run(root, "--observe")
+        run(root, confirm, expect=1)
+        book = json.loads(Path(root, "broker.json").read_text())
+        if book["positions"] or book["orders"] or book["requests"] != [
+                dict(action=1, type=0, type_filling=0, symbol="EURUSD", volume=0.01),
+                dict(action=1, type=1, type_filling=0, symbol="EURUSD", volume=0.01, position=7110)]:
+            raise AssertionError(book)
+    for scenario in ("real", "contest", "account", "denied", "quarter", "exposure", "none"):
+        with tempfile.TemporaryDirectory() as root:
+            run(root, confirm, scenario=scenario, expect=1)
+            log = Path(root, "calls.txt")
+            if (log.read_text().splitlines() if log.exists() else []) != (["1"] if scenario == "none" else []):
+                raise AssertionError(("unsafe smoke", scenario))
+
+
 def installed(build, config, home, generator, platform):
     """Use the package export, not the source build tree or private targets."""
-    with tempfile.TemporaryDirectory() as root:
+    with tempfile.TemporaryDirectory(dir=Path(build).resolve()) as root:
         prefix = Path(root, "sdk")
         consumer = Path(root, "app")
         project = Path(__file__).parent / "installed_manager"
@@ -107,6 +158,7 @@ def installed(build, config, home, generator, platform):
         dll = prefix / "bin" / "mt5_bridge.dll"
         example(exe, dll, home)
         lifecycle(exe, dll, home)
+        demo_harness(dll, home)
 
 
 if __name__ == "__main__":

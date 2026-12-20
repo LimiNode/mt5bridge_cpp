@@ -182,10 +182,11 @@ struct ManagedTradeState {
     /// \brief Restores a durable CANCEL operation without allocating a new id.
     /// \param operation_id Durable operation identifier recovered from the journal.
     /// \param requested_volume Volume captured when cancellation was requested.
+    /// \param rejected Replay a proved refusal without reopening a completed CLOSE.
     /// \return Applied or invalid state when the recovered intent cannot follow the
     ///         current execution frontier.
     MutationStatus restore_cancel_reconciliation(std::uint64_t operation_id,
-                                                 Volume requested_volume);
+                                                 Volume requested_volume, bool rejected = false);
 
     /// \brief Advances the durable operation to the one-shot submission edge.
     /// \return Applied or invalid state.

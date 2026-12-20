@@ -7,6 +7,7 @@
 #include <Python.h>
 
 #include "python_dispatch_transport.hpp"
+#include "managed_open_capability_collector.hpp"
 #include "python_ref.hpp"
 #include "typed_managed_open_binding.hpp"
 #include "managed_opening_quantity_contract.hpp"
@@ -233,6 +234,27 @@ bool deterministic_rejection(std::uint32_t retcode) {
 
 PyRef json_compatible(PyObject *value);
 
+/// \brief MT5 expands a sparse request to a full TradeRequest with typed defaults.
+bool default_echo_field(PyObject *key, PyObject *value) {
+    if (!PyUnicode_CheckExact(key))
+        return false;
+    Py_ssize_t length = 0;
+    const auto *text = PyUnicode_AsUTF8AndSize(key, &length);
+    if (!text || length <= 0)
+        return false;
+    const std::string name(text, static_cast<std::size_t>(length));
+    if (name == "symbol" || name == "comment")
+        return PyUnicode_CheckExact(value) && PyUnicode_GET_LENGTH(value) == 0;
+    if (name == "volume" || name == "price" || name == "stoplimit" ||
+        name == "sl" || name == "tp")
+        return PyFloat_CheckExact(value) && PyFloat_AS_DOUBLE(value) == 0.0;
+    if (name == "magic" || name == "order" || name == "deviation" || name == "type" ||
+        name == "type_filling" || name == "type_time" || name == "expiration" ||
+        name == "position" || name == "position_by")
+        return PyLong_CheckExact(value) && PyObject_IsTrue(value) == 0;
+    return false;
+}
+
 /// \brief Requires the nested request echo returned by `order_send`.
 /// \param result Borrowed result dictionary or namedtuple.
 /// \return True when `request` normalizes to a JSON object.
@@ -254,6 +276,12 @@ bool validate_request_echo(PyObject *result, PyObject *expected) {
         auto *echo = PyDict_GetItemWithError(normalized.get(), key);
         if (!echo || Py_TYPE(echo) != Py_TYPE(value) ||
             PyObject_RichCompareBool(echo, value, Py_EQ) != 1)
+            return false;
+    }
+    pos = 0;
+    while (PyDict_Next(normalized.get(), &pos, &key, &value)) {
+        const auto transmitted = PyDict_Contains(expected, key);
+        if (transmitted < 0 || (!transmitted && !default_echo_field(key, value)))
             return false;
     }
     return true;
@@ -557,10 +585,11 @@ BackendCallResult Mt5PythonDispatchTransport::submit_once(const OperationRecord 
         dispatch::is_typed_managed_open_payload(record.request_payload) ||
         record.request_payload.size() > static_cast<std::size_t>(PY_SSIZE_T_MAX))
         return transport_failure();
-    return submit_checked(record);
+    return submit_checked(record, nullptr);
 }
 
-BackendCallResult Mt5PythonDispatchTransport::submit_checked(const OperationRecord &record) {
+BackendCallResult Mt5PythonDispatchTransport::submit_checked(
+    const OperationRecord &record, const trade::ManagedOpenCapabilitySnapshot *source) {
     try {
         PyRef request(decode_dispatch_request(record));
         if (!request)
@@ -577,6 +606,9 @@ BackendCallResult Mt5PythonDispatchTransport::submit_checked(const OperationReco
         const auto current = account_probe_.current_account();
         if (!current || *current != record.key.account)
             return account_mismatch();
+        // The probe itself can block. Expiry here is past the durable barrier.
+        if (typed && (!source || !source->within_deadlines()))
+            return transport_failure();
 
         PyRef result(PyObject_CallFunctionObjArgs(order_send.get(), request.get(), nullptr));
         if (!result || result.get() == Py_None)

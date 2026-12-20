@@ -183,8 +183,22 @@ PrivateTradeManagerResult PrivateTradeManager::check_action(
         return {PrivateTradeManagerStatus::stopped, std::nullopt};
     if (action.status == PrivateOwnerLoopStepStatus::recovery_failed)
         return {PrivateTradeManagerStatus::recovery_failed, std::nullopt};
-    if (action.status != required || !action.operation ||
-        action.operation->record.key != key)
+    if (!action.operation)
+        return {PrivateTradeManagerStatus::blocked, std::nullopt};
+    const auto &selected = action.operation->record;
+    if (selected.key == key && action.status == required)
+        return {PrivateTradeManagerStatus::ready, std::nullopt};
+    // Both sides of the REMOVE barrier may own the loop slot. Only the
+    // already-dispatched DEAL can be observed through that slot.
+    if (required != PrivateOwnerLoopStepStatus::reconcile_only ||
+        (action.status != PrivateOwnerLoopStepStatus::reconcile_only &&
+         action.status != PrivateOwnerLoopStepStatus::resume_pre_dispatch) ||
+        selected.request_encoding != RequestPayloadEncoding::typed_managed_cancel)
+        return {PrivateTradeManagerStatus::blocked, std::nullopt};
+    const auto removal = decode_typed_managed_open_binding(selected.request_payload);
+    const auto parent = journal_.find(key);
+    if (!removal || !parent || parent->operation_state != OperationState::partially_filled ||
+        parent->remainder_final || !matches_return_source(*removal, *parent))
         return {PrivateTradeManagerStatus::blocked, std::nullopt};
     return {PrivateTradeManagerStatus::ready, std::nullopt};
 }

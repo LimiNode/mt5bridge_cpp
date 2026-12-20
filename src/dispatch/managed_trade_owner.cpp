@@ -70,28 +70,11 @@ bool final_partial(const OperationRecord &record, const OperationReconciliationC
         record.reconciliation_bindings.size() != 2)
         return false;
     const auto &batch = cycle.observation->refresh.sample->batch();
-    if (!observes(batch.observed_domains, ObservationDomain::active_orders) ||
-        !observes(batch.observed_domains, ObservationDomain::history_orders))
-        return false;
-    const auto order_ticket = record.reconciliation_bindings.front().broker_ticket;
-    for (const auto &active : batch.active_orders)
-        if (active.ticket == order_ticket)
-            return false;
-    for (const auto &order : batch.history_orders) {
-        if (order.ticket != order_ticket)
-            continue;
-        constexpr auto fields = MT5BRIDGE_ORDER_KNOWN_TICKET | MT5BRIDGE_ORDER_KNOWN_STATE |
-            MT5BRIDGE_ORDER_KNOWN_VOLUME_INITIAL | MT5BRIDGE_ORDER_KNOWN_VOLUME_CURRENT |
-            MT5BRIDGE_ORDER_KNOWN_TYPE | MT5BRIDGE_ORDER_KNOWN_SYMBOL |
-            MT5BRIDGE_ORDER_KNOWN_TYPE_FILLING;
-        if ((order.known_fields & fields) != fields || order.state != 2 ||
-            order.type_filling != binding->filling || order.type != binding->side ||
-            order.symbol != binding->symbol)
-            return false;
-        const auto initial = exact_observed_quantity(order.volume_initial, binding->broker_volume);
-        const auto unfilled = exact_observed_quantity(order.volume_current, binding->broker_volume);
-        return initial && initial->managed_logical_units() == binding->logical_volume &&
-               unfilled && unfilled->managed_logical_units() == binding->logical_volume - executed;
+    const auto anchor = record.reconciliation_bindings.back().broker_ticket;
+    for (const auto &deal : batch.history_deals) {
+        if (deal.ticket == anchor)
+            return managed_order_evidence(record, batch, deal.position_id, executed) ==
+                   ManagedOrderEvidence::cancelled;
     }
     return false;
 }
@@ -1243,7 +1226,7 @@ OwnerStepResult ManagedTradeOwner::settle_return_removal(
     const auto direction = target.reducing ? DealDirection::exit : DealDirection::entry;
     const auto cumulative = history_deal_volume(cycle, worker, parent, direction);
     if (!cumulative || *cumulative < parent.settled_volume ||
-        return_order_evidence(parent, batch, target.identifier, *cumulative) !=
+        managed_order_evidence(parent, batch, target.identifier, *cumulative) !=
             ManagedOrderEvidence::cancelled)
         return result;
 
@@ -1552,11 +1535,16 @@ std::optional<managed_trade::Volume> ManagedTradeOwner::history_deal_volume(
             legacy_lots += static_cast<long double>(deal.volume);
         }
     }
-    if (binding && binding->filling == 2 &&
-        (!cycle.observation || !cycle.observation->refresh.sample ||
-         return_order_evidence(record, cycle.observation->refresh.sample->batch(),
-                               context->position_id, total) == ManagedOrderEvidence::inconsistent))
-        return std::nullopt;
+    if (binding && binding->quantity_domain == ManagedQuantityDomain::nanolots) {
+        if (!cycle.observation || !cycle.observation->refresh.sample || !total)
+            return std::nullopt;
+        const auto &batch = cycle.observation->refresh.sample->batch();
+        if (managed_order_evidence(record, batch, context->position_id, total) ==
+                ManagedOrderEvidence::inconsistent ||
+            (direction == DealDirection::entry &&
+             !isolated_open_evidence(record, batch, context->position_id, total)))
+            return std::nullopt;
+    }
     if (total)
         return total;
     // Preserve the original aggregate whole-lot contract for legacy requests.

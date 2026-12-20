@@ -2651,11 +2651,6 @@ bool typed_managed_open_decodes_in_runtime(const OperationRecord &record,
 }
 } // namespace detail
 
-namespace {
-/// \brief Maximum collection duration and retained local age, not broker atomicity.
-constexpr auto kManagedOpenCapabilityLifetime = std::chrono::milliseconds{1000};
-} // namespace
-
 ManagedOpenCollectionResult collect_managed_open_capabilities(
     const AccountKey &expected, const std::string &symbol,
     const WindowsSingleWriterLease &lease) {
@@ -2684,7 +2679,7 @@ ManagedOpenCollectionResult collect_managed_open_capabilities(
         result.status = read.status;
         if (!read.data)
             return;
-        if (std::chrono::steady_clock::now() - started > kManagedOpenCapabilityLifetime) {
+        if (std::chrono::steady_clock::now() - started > ManagedOpenCapabilitySnapshot::lifetime) {
             result.status = Status::stale_observation;
             return;
         }
@@ -2708,11 +2703,8 @@ bool managed_open_capabilities_current(const ManagedOpenCapabilitySnapshot &snap
     const auto account = make_account_key(snapshot.data_.account);
     const bool held = lease.with_fencing_capability(account, snapshot.token_, [&] {
         std::lock_guard<std::mutex> lock(g_mutex);
-        const auto age = std::chrono::steady_clock::now() - snapshot.captured_;
         current = g_runtime_state == RuntimeState::running &&
-                  g_runtime_generation == snapshot.generation_ &&
-                  age >= std::chrono::steady_clock::duration::zero() &&
-                  age <= kManagedOpenCapabilityLifetime && snapshot.data_.quote_current();
+                  g_runtime_generation == snapshot.generation_ && snapshot.within_deadlines();
     });
     return held && current;
 }
@@ -2756,16 +2748,21 @@ bool ManagedRuntime::with_dispatch(
         PyErr_Clear();
         return false;
     }
+    if (!source.within_deadlines())
+        return false;
     module_ = mt5.get();
+    source_ = &source;
     checked_ = &checked;
     try {
         dispatch();
     } catch (...) {
         checked_ = nullptr;
+        source_ = nullptr;
         module_ = nullptr;
         throw;
     }
     checked_ = nullptr;
+    source_ = nullptr;
     module_ = nullptr;
     return true;
 }
@@ -2787,7 +2784,9 @@ BackendCallResult ManagedRuntime::submit_once(const OperationRecord &record) {
         record.request_encoding != checked->request_encoding ||
         record.request_payload != checked->request_payload)
         return {};
-    return Mt5PythonDispatchTransport(module_, *this).submit_checked(record);
+    if (entering_transport_)
+        entering_transport_();
+    return Mt5PythonDispatchTransport(module_, *this).submit_checked(record, source_);
 }
 
 /// \brief Moves observations out of a DLL-owned buffer without exporting storage.

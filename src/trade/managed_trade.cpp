@@ -309,7 +309,7 @@ MutationStatus ManagedTradeState::start_cancel() {
 }
 
 MutationStatus ManagedTradeState::restore_cancel_reconciliation(
-    std::uint64_t operation_id, Volume requested_volume) {
+    std::uint64_t operation_id, Volume requested_volume, bool rejected) {
     if (((slice.kind != OperationKind::open && slice.kind != OperationKind::close) ||
          (slice.state != OperationState::partially_filled &&
           slice.state != OperationState::filled)) ||
@@ -324,7 +324,16 @@ MutationStatus ManagedTradeState::restore_cancel_reconciliation(
     reset_slice(&candidate.slice);
     candidate.slice.operation_id = operation_id;
     candidate.slice.kind = OperationKind::cancel;
-    candidate.slice.state = OperationState::submitting;
+    candidate.slice.state = rejected ? OperationState::rejected : OperationState::submitting;
+    if (rejected) {
+        candidate.slice.broker_outcome = BrokerOutcome::rejected;
+        candidate.slice.send_count = 1;
+    } else {
+        // The parent can have filled completely after REMOVE crossed its
+        // barrier. Project zero exposure, but not a finished trade while
+        // that separate operation remains unresolved.
+        candidate.close_obligation.satisfied = false;
+    }
     candidate.slice.requested_volume = requested_volume;
     candidate.slice.last_attempt_epoch = candidate.observation_epoch;
     return commit_candidate(this, std::move(candidate));

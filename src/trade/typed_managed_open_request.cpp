@@ -74,7 +74,7 @@ Binding bind_source(const OperationKey &key, const dispatch::ManagedOpenCandidat
 /// \brief Runs the reviewed pure validator only on sealed runtime data.
 dispatch::ManagedOpenValidationResult validate_source(
     const dispatch::TypedManagedOpenIntent &intent,
-    const ManagedOpenCapabilitySnapshot &snapshot) {
+    const ManagedOpenCapabilitySnapshot &snapshot, OperationKind kind) {
     const auto &data = snapshot.data();
     dispatch::SuppliedManagedOpenMetadata supplied;
     supplied.account = data.account;
@@ -82,9 +82,16 @@ dispatch::ManagedOpenValidationResult validate_source(
     supplied.symbol = data.symbol;
     supplied.quote = data.quote;
     supplied.normalization = data.normalization;
-    // The independent negative guard requires complete empty requested-symbol books.
+    // book_matches proves an empty entry book or a non-increasing operation.
     supplied.directional_volume = 0.0;
-    return dispatch::validate_typed_managed_open(intent, supplied);
+    auto result = dispatch::validate_typed_managed_open(intent, supplied, kind);
+    if (result.candidate && kind == OperationKind::close) {
+        const auto reduce = result.candidate->broker_volume.units;
+        if (reduce > data.position_units ||
+            (reduce < data.position_units && data.position_units - reduce < data.minimum_units))
+            return {dispatch::ManagedOpenValidationStatus::invalid_quantity, std::nullopt};
+    }
+    return result;
 }
 
 /// \brief An updated tick may confirm the original price but never silently reprice.
@@ -130,7 +137,8 @@ TypedManagedOpenRequestResult CanonicalManagedOpenRequest::create(
             result.status = Status::exposure_blocked;
             return;
         }
-        const auto validated = validate_source(intent, snapshot);
+        const auto kind = cancel ? OperationKind::cancel : close ? OperationKind::close : OperationKind::open;
+        const auto validated = validate_source(intent, snapshot, kind);
         if (!validated.candidate) {
             result.status = Status::invalid_intent;
             return;
@@ -216,7 +224,7 @@ TypedManagedOpenRequestStatus revalidate_typed_managed_open_record(
             static_cast<dispatch::ManagedOpenSide>(binding->side), binding->logical_volume,
             static_cast<dispatch::ManagedOpenFilling>(binding->filling), binding->quantity_domain,
             static_cast<dispatch::ManagedExecution>(binding->execution_mode), binding->deviation_points};
-        const auto validated = validate_source(intent, snapshot);
+        const auto validated = validate_source(intent, snapshot, binding->operation_kind());
         if (!validated.candidate ||
             !same_policy(*binding, bind_source(record.key, *validated.candidate, snapshot, lease))) {
             result = Status::capabilities_changed;

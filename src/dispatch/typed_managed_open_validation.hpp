@@ -73,6 +73,7 @@ struct ManagedOpenValidationResult {
 /// \brief Validates supplied BUY/SELL policy and quantities without runtime authority.
 /// \param intent Desired quantity and explicit policy.
 /// \param supplied Unauthenticated account/symbol/aggregate values.
+/// \param kind Determines direction restrictions only. No target authority is granted.
 /// \return Consistent candidate or rejection; no durable or broker side effects.
 /// \warning Does not check lease/freshness, netting exposure, sessions, source
 /// authority or Python decoding. The separate runtime-owned factory supplies
@@ -80,6 +81,6 @@ struct ManagedOpenValidationResult {
 /// never constructs an authoritative request.
 ManagedOpenValidationResult validate_typed_managed_open(
     const TypedManagedOpenIntent &intent,
-    const SuppliedManagedOpenMetadata &supplied);
+    const SuppliedManagedOpenMetadata &supplied, OperationKind kind = OperationKind::open);
 
 } // namespace mt5bridge::dispatch

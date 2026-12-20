@@ -17,6 +17,9 @@ struct WindowsSingleWriterLeaseTestAccess {
     /// \brief Per-thread fault injection point after successful write-through replacement.
     inline static thread_local void (*after_commit)(const OperationRecord &) = nullptr;
 
+    /// \brief Process-stop probes after B3A fact or B3C preparation/publication writes.
+    inline static thread_local void (*after_opening_write)(const char *) = nullptr;
+
     /// \brief Installs a notification after failed try_lock, before blocking lock.
     /// \param lease Real Windows lease used by the concurrency regression.
     /// \param hook Notification only; must not invoke lease or journal operations.

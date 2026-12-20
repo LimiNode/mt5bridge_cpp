@@ -156,7 +156,9 @@ bool PrivateOwnerLoop::blocks_scope(const RecoveredOperation &operation) const {
         if (child && child->request_encoding == RequestPayloadEncoding::typed_managed_cancel &&
             OperationRecoveryCoordinator::classify(*child) != OperationRecoveryAction::terminal) {
             const auto removal = decode_typed_managed_open_binding(child->request_payload);
-            if (removal && removal->cancel && removal->cancel->executed == record.settled_volume &&
+            if (removal && removal->cancel &&
+                (removal->cancel->executed == record.settled_volume ||
+                 journal_at_least_dispatching(child->journal_state)) &&
                 matches_return_source(*removal, record))
                 return false;
         }

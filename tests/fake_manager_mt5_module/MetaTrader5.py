@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from collections import namedtuple
 from decimal import Decimal
 from pathlib import Path
 
@@ -11,6 +12,8 @@ _root = Path(os.environ["MT5BRIDGE_FAKE_SESSION"])
 _file = _root / "broker.json"
 _scenario = os.environ.get("MT5BRIDGE_FAKE_SCENARIO", "ok")
 _mode = int(os.environ.get("MT5BRIDGE_FAKE_MODE", 2))
+_ticks = 0
+_probes = 0
 FAKE_SESSION_ONLY = True
 _book = (json.loads(_file.read_text(encoding="utf-8")) if _file.exists() else
          dict(requests=[], positions=[], orders=[], history=[], deals=[]))
@@ -42,6 +45,15 @@ def configure(name):
 
 
 def account_info():
+    global _probes
+    delayed = {"slow-admission": (2, 1.2), "slow-transport": (5, 2.2), "aging-quote": (5, 0.75),
+               "blocked-remove": (2, 1.2)}
+    if _scenario in delayed and _ticks == (4 if _scenario == "blocked-remove" else 2):
+        _probes += 1
+        probe, delay = delayed[_scenario]
+        if _probes == probe:
+            (_root / "delayed").touch()
+            time.sleep(delay)
     return dict(server="Manager-Demo", login=111 if _scenario == "account" else 424242,
                 currency="USD", balance=1000.0, equity=1000.0,
                 margin_mode=0 if _scenario == "netting" else 2,
@@ -59,17 +71,21 @@ def symbol_info(symbol):
         return dict(name=symbol, trade_mode=4, trade_exemode=2, order_mode=127,
                     filling_mode=3, volume_min=0.25, volume_max=100.0,
                     volume_step=0.25, volume_limit=0.0)
-    return dict(name=symbol if _scenario != "wrong-symbol" else "OTHER", trade_mode=4,
+    trade_mode = {"disabled": 0, "close-only": 3}.get(
+        _scenario, int(os.environ.get("MT5BRIDGE_FAKE_TRADE_MODE", 4)))
+    return dict(name=symbol if _scenario != "wrong-symbol" else "OTHER", trade_mode=trade_mode,
                 trade_exemode=2 if _scenario == "market" else _mode, order_mode=127,
                 filling_mode=1 if _scenario == "filling" else (0 if _mode in (0, 1) else 3),
-                volume_min=0.01, volume_max=100.0,
+                volume_min=0.02 if _scenario == "minimum" else 0.01, volume_max=100.0,
                 volume_step=0.001 if _scenario == "step" else 0.01, volume_limit=0.0)
 
 
 def symbol_info_tick(symbol):
+    global _ticks
+    _ticks += 1
     if symbol != "EURUSD" or _scenario == "missing-tick":
         return None
-    offset = {"future": 60_000, "stale": -60_000}.get(_scenario, 0)
+    offset = {"future": 60_000, "stale": -60_000, "aging-quote": -1400}.get(_scenario, 0)
     bid = 1.21 if _scenario == "crossed" else 1.19
     ask = {"price": 1.201, "nan": float("nan")}.get(_scenario, 1.2)
     return dict(bid=bid, ask=ask, time_msc=time.time_ns() // 1_000_000 + offset)
@@ -83,6 +99,11 @@ def _position(identity, side, volume, now, symbol):
 
 
 def positions_get():
+    if _scenario == "type-missing":
+        return [{key: value for key, value in row.items() if key != "type"}
+                for row in _book["positions"]]
+    if _scenario == "first":
+        return [dict(row, volume=0.01) for row in _book["positions"]]
     if _scenario == "ticket":
         return [dict(row, ticket=row["ticket"] + 777) for row in _book["positions"]]
     if _scenario == "external":
@@ -99,6 +120,10 @@ def positions_total():
 
 
 def orders_get():
+    if _scenario in ("refused-remove", "uncertain-remove", "blocked-remove") and (
+            _book["orders"] and (_root / "fill.now").exists()):
+        (_root / "fill.now").unlink()
+        _late_fill(0.01)
     if _scenario == "wrong-order":
         return [dict(row, ticket=row["ticket"] + 1) for row in _book["orders"]]
     if _scenario == "wrong-rest":
@@ -111,12 +136,19 @@ def orders_total():
 
 
 def history_orders_get(start, end):
+    if _scenario == "foreign-order":
+        return [dict(row, symbol="GBPUSD") for row in _book["history"]]
+    if _scenario == "wrong-policy":
+        return [dict(row, type_filling=2) for row in _book["history"]]
     if _scenario == "late-signal" and not (_root / "history.ready").exists():
         return []
     return [] if _scenario == "late" else _book["history"]
 
 
 def history_deals_get(start, end):
+    if _scenario == "entry-missing":
+        return [{key: value for key, value in row.items() if key != "entry"}
+                for row in _book["deals"]]
     if _scenario == "late-signal" and not (_root / "history.ready").exists():
         return []
     if _scenario == "late-close":
@@ -214,31 +246,34 @@ def order_send(request):
         return {"retcode": 10009}
     if request["action"] == 8:
         row, = _book["orders"]
+        if _scenario == "uncertain-remove":
+            return None
         if request != {"action": 8, "order": row["ticket"]} or row["type_filling"] != 2:
             raise RuntimeError("unqualified cancellation")
         if _scenario == "racing-fill":
             _late_fill(0.01)
-        if _scenario not in ("reject", "remove-pending"):
+        refused = _scenario in ("reject", "refused-remove")
+        if not refused and _scenario != "remove-pending":
             _book["orders"].clear()
             _book["history"].append(dict(row, state=2, time_done_msc=time.time_ns() // 1_000_000))
             _save()
         if _scenario == "lost-remove":
             os._exit(73)
-        return dict(retcode=10006 if _scenario == "reject" else 10009,
+        return dict(retcode=10006 if refused else 10009,
                     order=row["ticket"], deal=0, retcode_external=0, request_id=71,
                     volume=0.0, price=0.0, bid=0.0, ask=0.0, comment="fake", request=request)
     order = 7000 + 10 * len(_book["requests"])
     deal = order + 1
     retcode = {"reject": 10006, "requote": 10004}.get(_scenario, 10009)
     if retcode == 10009:
-        fill = (dict(request, volume=0.01)
-                if _scenario in ("ioc-close", "return-partial") else request)
+        returning = _scenario in ("return-partial", "refused-remove", "uncertain-remove", "blocked-remove")
+        fill = dict(request, volume=0.01) if returning or _scenario == "ioc-close" else request
         _fill(fill, order, deal)
         if _scenario in ("split", "first"):
             first = _book["deals"][-1]
             first["volume"] = 0.01
             _book["deals"].append(dict(first, ticket=deal + 1, volume=0.02))
-        elif _scenario == "return-partial":
+        elif returning:
             retcode = 10010
             row = _book["history"].pop()
             row.update(state=3, volume_initial=request["volume"], time_done_msc=0,
@@ -268,6 +303,15 @@ def order_send(request):
         order = True
     if _scenario == "rejection-with-fill":
         retcode = 10006
-    return dict(retcode=retcode, order=order, deal=deal, retcode_external=0,
-                request_id=71, volume=request["volume"], price=1.2, bid=1.19,
-                ask=1.2, comment="fake", request=request)
+    if _scenario == "foreign-echo":
+        request = dict(request, position=98765)
+    if _scenario == "named":
+        echo = dict(action=0, magic=0, order=0, symbol="", volume=0.0, price=0.0,
+                    stoplimit=0.0, sl=0.0, tp=0.0, deviation=0, type=0, type_filling=0,
+                    type_time=0, expiration=0, comment="", position=0, position_by=0)
+        echo.update(request)
+        request = namedtuple("TradeRequest", echo)(**echo)
+    result = dict(retcode=retcode, order=order, deal=deal, retcode_external=0,
+                  request_id=71, volume=_book["requests"][-1]["volume"], price=1.2, bid=1.19,
+                  ask=1.2, comment="fake", request=request)
+    return namedtuple("OrderSendResult", result)(**result) if _scenario == "named" else result

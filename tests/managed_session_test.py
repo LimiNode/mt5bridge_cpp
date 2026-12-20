@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,9 +19,10 @@ def check(ok, *info):
 
 
 def child(root, action="open", scenario="ok", revision=0, mutation="", crash=False,
-          mode=2, filling=1, deviation="-"):
+          mode=2, filling=1, deviation="-", trade_mode=4):
     env = dict(os.environ, PYTHONHOME=HOME_PATH, PYTHONPATH=str(FAKE_MODULE),
                MT5BRIDGE_FAKE_SESSION=root, MT5BRIDGE_FAKE_SCENARIO=scenario,
+               MT5BRIDGE_FAKE_TRADE_MODE=str(trade_mode),
                MT5BRIDGE_MUTATION=mutation, MT5BRIDGE_FAKE_MODE=str(mode), PYTHONDONTWRITEBYTECODE="1")
     env["PATH"] = os.pathsep.join((HOME_PATH, env["PATH"]))
     result = subprocess.run([EXE, root, action, str(revision), mutation,
@@ -134,6 +136,130 @@ def quantities():
             audit(root, 1)
 
 
+def journal_formats():
+    """Rewrite individual fields without relying on a checksum failure."""
+    header = struct.Struct("<8sIQQ")
+
+    def frame(version, data):
+        checksum = 1469598103934665603
+        for value in data:
+            checksum = ((checksum ^ value) * 1099511628211) % (1 << 64)
+        return header.pack(b"MT5JNL01", version, len(data), checksum) + data
+
+    def image(root, version):
+        path, = [p for p in Path(root, "journal").glob("op-*.bin")
+                 if header.unpack_from(p.read_bytes())[1] == version]
+        original = path.read_bytes()
+        data = bytearray(original[header.size:])
+        check(frame(version, data) == original, "fixture header drift")
+        return path, data
+
+    with tempfile.TemporaryDirectory() as root:
+        child(root, "open")
+        path, data = image(root, 8)
+        path.write_bytes(frame(7, data[:-4]))
+        for action in ("recover", "open"):
+            check(child(root, action)[-1][:6] == ["filled", "7", "1", "1", "1", "1"])
+        audit(root, 1)
+
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "nano:30000000", "reject")[-1][0] == "rejected")
+        path, data = image(root, 8)
+        check(child(root, "next:10000000")[-1][0] == "filled")
+        check(data.count(b"10006") == 1, "expected one rejection code in the receipt")
+        path.write_bytes(frame(8, data.replace(b"10006", b"10009")))
+        replay = child(root, "recover")[-1]
+        check(replay[0] == "conflict", replay)
+        path.write_bytes(frame(8, data))
+        check(child(root, "recover")[-1][:3] == ["filled", "8", "1"])
+        audit(root, 2)
+
+    # A key orders terminal trades deterministically; it is not a timestamp.
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "next:10000000", "reject")[-1][:3] == ["rejected", "8", "1"])
+        check(child(root, "nano:10000000")[-1][0] == "filled")
+        check(child(root, "recover")[-1][:3] == ["filled", "7", "1"])
+        check(child(root, "close:2:10000000")[-1][0] == "closed")
+        check(child(root, "recover")[-1][:3] == ["rejected", "8", "1"])
+        audit(root, 3)
+
+    for version in (8, 9, 10):
+        with tempfile.TemporaryDirectory() as root:
+            if version == 10:
+                child(root, "nano:30000000", "return-partial", mode=3, filling=2)
+                child(root, "cancel:2", mode=3, filling=2)
+            else:
+                child(root, "nano:30000000")
+                if version == 9:
+                    child(root, "close:2:10000000")
+            path, data = image(root, version)
+            calls = 1 if version == 8 else 2
+            cases = [(11, data)]
+            if version == 8:
+                cases += [(7, data[:-4]), (8, data[:-4] + struct.pack("<I", 2))]
+            elif version == 9:
+                cases += [(9, data[:-16] + struct.pack("<Q", 20000000) + data[-8:])]
+            else:
+                cases += [(8, data), (10, data[:-4] + struct.pack("<I", 1))]
+            payload = data.index(b"MT5TOPEN")
+            for offset, value in ((8, 99), (16, 1)):
+                altered = data.copy()
+                struct.pack_into("<I", altered, payload + offset, value)
+                cases.append((version, altered))
+            for index, (outer, altered) in enumerate(cases):
+                path.write_bytes(frame(outer, altered))
+                result = child(root, "recover")[-1]
+                check(result[0] == "failed", version, index, result)
+                audit(root, calls)
+            path.write_bytes(frame(version, data))
+            check(child(root, "recover")[-1][0] == ("cancelled" if version == 10 else "filled"))
+            audit(root, calls)
+
+
+def publication_interruptions():
+    for boundary in ("fact", "prepare", "publish"):
+        with tempfile.TemporaryDirectory() as root:
+            child(root, "nano:30000000", "split", revision="opening:" + boundary, crash=True)
+            audit(root, 1)
+            for action in ("recover", "nano:30000000"):
+                row = child(root, action, "reverse")[-1]
+                check(row[:6] == ["filled", "7", "1", "30000000", "30000000", "30000000"], row)
+                audit(root, 1)
+            check(child(root, "close:2:30000000")[-1][0] == "closed")
+            audit(root, 2)
+
+
+def receipt_echo():
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "nano:30000000", "named")[-1][0] == "filled")
+        check(child(root, "recover")[-1][0] == "filled")
+        check(child(root, "close:2:30000000", "named")[-1][0] == "closed")
+        check(child(root, "recover")[-1][0] == "closed")
+        audit(root, 2)
+    with tempfile.TemporaryDirectory() as root:
+        row = child(root, "nano:30000000", "foreign-echo")[-1]
+        check(row[0] == "reconciling" and row[5] == "0", row)
+        check(child(root, "recover")[-1][0] == "reconciling")
+        audit(root, 1)
+
+
+def incomplete_evidence():
+    # A result-bound deal proves neither a matching order nor the current position.
+    for scenario in ("external", "extra", "type-missing", "foreign-order", "wrong-policy"):
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "nano:30000000", scenario)[-1]
+            check(row[0] in ("reconciling", "conflict") and row[5] == "0", scenario, row)
+            check(child(root, "recover")[-1][0] == "filled")
+            audit(root, 1)
+    for scenario in ("type-missing", "entry-missing", "foreign-order", "wrong-policy"):
+        with tempfile.TemporaryDirectory() as root:
+            check(child(root, "nano:30000000")[-1][0] == "filled")
+            recovered = child(root, "recover", scenario)[-1]
+            check(recovered[0] == "conflict", scenario, recovered)
+            child(root, "close:2:10000000", scenario)
+            audit(root, 1)
+
+
 def round_trip():
     for opening in ("nano", "sell"):
         for margin in ("ok", "netting"):
@@ -160,6 +286,64 @@ def round_trip():
                 check(child(root, "next:10000000", margin)[-1][:2] == ["filled", "8"])
                 check(child(root, "recover", margin)[0][1] == "8")
                 audit(root, 4)
+
+
+def delayed_probes():
+    """A slow account check must not outlive the sealed capabilities or confirmed quote."""
+    for scenario in ("slow-admission", "slow-transport", "aging-quote"):
+        with tempfile.TemporaryDirectory() as root:
+            command = "nano:30000000"
+            row = child(root, command, scenario, mode=3, filling=2)[0]
+            check(Path(root, "delayed").exists(), "did not reach the delayed probe", scenario, row)
+            before = scenario == "slow-admission"
+            expected = "blocked" if before else "reconciling"
+            check(row[0] == expected and row[-2:] == ["0", "0" if before else "1"], scenario, row)
+            for action in ("recover", command):
+                check(child(root, action, mode=3, filling=2)[-1][0] == expected)
+            audit(root, 0)
+
+
+def minimum_remainder():
+    """Do not strand less than the broker's minimum by a voluntary partial reduction."""
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "nano:30000000", "minimum")[-1][0] == "filled")
+        reduced = child(root, "close:2:20000000", "minimum")[0]
+        check(reduced[0] == "invalid" and reduced[5] == "30000000", reduced)
+        audit(root, 1)
+        check(child(root, "close:2:30000000", "minimum")[-1][0] == "closed")
+        audit(root, 2)
+
+
+def directional_permissions():
+    """A proved exit is not an opposite OPEN. REMOVE has no direction of its own."""
+    for mode, opening, wrong in ((1, "nano", "sell"), (2, "sell", "nano")):
+        with tempfile.TemporaryDirectory() as root:
+            for denied, side in ((mode, wrong), (3, opening), (0, opening)):
+                check(child(root, side + ":30000000", trade_mode=denied)[0][0] == "invalid")
+            audit(root, 0)
+            check(child(root, opening + ":30000000", trade_mode=mode)[-1][0] == "filled")
+            check(child(root, "close:2:10000000", trade_mode=0)[0][0] == "invalid")
+            check(child(root, "close:2:10000000", trade_mode=mode)[-1][5] == "20000000")
+            check(child(root, "close:3:20000000", trade_mode=3)[-1][0] == "closed")
+            check(child(root, "recover", trade_mode=3)[-1][0] == "closed")
+            audit(root, 3)
+        opts = dict(mode=3, filling=2, trade_mode=mode)
+        with tempfile.TemporaryDirectory() as root:
+            check(child(root, opening + ":30000000", **opts)[-1][0] == "filled")
+            partial = child(root, "close:2:30000000", "return-partial", **opts)[-1]
+            check(partial[0] == "partial" and partial[5] == "20000000", partial)
+            opts["trade_mode"] = 3
+            check(child(root, "cancel:3", **opts)[-1][0] == "cancelled")
+            check(child(root, "close:4:20000000", **opts)[-1][0] == "closed")
+            check(child(root, "recover", **opts)[-1][0] == "closed")
+            audit(root, 4)
+    with tempfile.TemporaryDirectory() as root:
+        check(child(root, "nano:30000000", mutation="close-only")[0][0] == "blocked")
+        audit(root, 0)
+    with tempfile.TemporaryDirectory() as root:
+        child(root, "nano:30000000")
+        check(child(root, "close:2:30000000", mutation="disabled")[0][0] == "blocked")
+        audit(root, 1)
 
 
 def close_failures():
@@ -209,11 +393,28 @@ def close_failures():
         with tempfile.TemporaryDirectory() as root:
             child(root, "nano:30000000")
             rejected = child(root, "close:2:10000000", mutation=mutation)[0]
-            check(rejected[0] in ("blocked", "conflict"), rejected)
+            check(rejected[0] in ("blocked", "conflict") and rejected[-2:] == ["0", "0"], rejected)
             audit(root, 1)
 
 
 def missing_evidence():
+    # A terminal IOC remainder cannot become FILLED without new execution facts.
+    results = []
+    for closing in (False, True):
+        with tempfile.TemporaryDirectory() as root:
+            if closing:
+                child(root, "nano:30000000")
+            partial = child(root, "close:2:30000000" if closing else "nano:30000000",
+                            "ioc-close" if closing else "ioc")[-1]
+            check(partial[0] == "partial" and partial[6] == "0", partial)
+            book = Path(root, "broker.json")
+            data = json.loads(book.read_text(encoding="utf-8"))
+            data["history"][-1].update(state=4, volume_current=0.0)
+            book.write_text(json.dumps(data), encoding="utf-8")
+            replay = child(root, "recover")[-1]
+            reduction = child(root, f"close:{3 if closing else 2}:10000000")[-1]
+            results.append((replay[0], reduction[0], len(Path(root, "calls.txt").read_text().splitlines())))
+    check(results == [("conflict", "conflict", 1), ("conflict", "conflict", 2)], results)
     for pattern in ("open-*", "alloc-*"):
         with tempfile.TemporaryDirectory() as root:
             check(child(root, "nano:30000000")[-1][0] == "filled")
@@ -298,7 +499,58 @@ def cancel(mode, deviation, closing=False, scenario="ok", revision=0):
         audit(root, op + 1)
 
 
+def continuing_return(scenario, revision=0):
+    """A refused or unresolved REMOVE cannot hide executions of the original RETURN."""
+    opts = dict(mode=3, filling=2)
+    rejected = scenario == "reject"
+    blocked = scenario in ("slow-admission", "wrong-order") or 0 < revision <= 6
+    status = "blocked" if blocked else "rejected" if rejected else "reconciling"
+    code = "10006" if rejected else "10009" if scenario == "remove-pending" else "0"
+    for closing in (False, True):
+        with tempfile.TemporaryDirectory() as root:
+            if closing:
+                child(root, "nano:30000000", **opts)
+            parent = "close:2:30000000" if closing else "nano:30000000"
+            check(child(root, parent, "return-partial", **opts)[-1][0] == "partial")
+            op = 3 if closing else 2
+            cancel_cmd = f"cancel:{op}"
+            calls = op - 1 if blocked or revision else op
+            mutation = "wrong-order" if scenario == "wrong-order" else ""
+            child(root, cancel_cmd, "ok" if mutation else scenario, mutation=mutation,
+                  revision=revision, crash=bool(revision), **opts)
+            removed = child(root, "recover", **opts)[-1]
+            check(removed[0] == status and removed[6:] == [
+                "20000000", code, "0" if blocked else "1"], removed)
+            for pending in (10000000, 0):
+                row = child(root, "recover", "late-return", **opts)[-1]
+                remaining = pending if closing else 30000000 - pending
+                check(row[:3] == [status, "7", str(op)] and
+                      row[5:8] == [str(remaining), str(pending), code], row)
+                check(child(root, cancel_cmd, **opts)[-1] == row)
+                if pending or not rejected:
+                    check(child(root, f"close:{op + 1}:10000000", **opts)[0][0] == "blocked")
+                audit(root, calls)
+            if not rejected:
+                check(child(root, "next:10000000", **opts)[0][0] == "blocked")
+                audit(root, calls)
+                continue
+            if not closing:
+                check(child(root, "close:3:30000000", **opts)[-1][0] == "closed")
+            check(child(root, "next:10000000", **opts)[-1][0] == "filled")
+            check(child(root, "recover", **opts)[-1][:3] == ["filled", "8", "1"])
+            audit(root, 4)
+
+
+def interrupted_removals():
+    for revision in range(1, 9):
+        continuing_return("ok", revision)
+    for scenario in ("slow-admission", "wrong-order"):
+        continuing_return(scenario)
+
+
 def cancellation_matrix():
+    for scenario in ("reject", "remove-pending", "none"):
+        continuing_return(scenario)
     for mode, deviation in ((1, 7), (0, 0), (3, "-")):
         for closing in (False, True):
             for scenario in ("ok", "racing-fill"):
@@ -313,7 +565,7 @@ def cancellation_matrix():
         with tempfile.TemporaryDirectory() as root:
             check(child(root, "nano:30000000", "return-partial", **opts)[-1][0] == "partial")
             refused = child(root, "cancel:2", mutation=mutation, **opts)[0]
-            check(refused[0] in ("blocked", "conflict"), mutation, refused)
+            check(refused[0] in ("blocked", "conflict") and refused[-2:] == ["0", "0"], mutation, refused)
             audit(root, 1)
 
 
@@ -361,11 +613,21 @@ if __name__ == "__main__":
         cancellation_matrix()
         sys.exit(0)
     if sys.argv[3:] == ["execution"]:
+        delayed_probes()
+        minimum_remainder()
+        directional_permissions()
         execution(1, 7)
         execution(0, 0)
         execution(3, "-")
         for mode, deviation in ((1, 7), (0, 0), (3, "-")):
             returned(mode, deviation)
+        sys.exit(0)
+    if sys.argv[3:] == ["evidence"]:
+        interrupted_removals()
+        receipt_echo()
+        journal_formats()
+        publication_interruptions()
+        incomplete_evidence()
         sys.exit(0)
     round_trip()
     close_failures()

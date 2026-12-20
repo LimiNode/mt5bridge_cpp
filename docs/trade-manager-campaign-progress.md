@@ -200,6 +200,145 @@ the installed DLL. A refused second trade also used to suppress ongoing
 observation of the first. Command status and retained trade status now
 have separate fields, including after a late fill.
 
+[Draft #92](https://github.com/LimiNode/mt5bridge_cpp/pull/92), commit
+`e2c15436bacc23e1e73849af1adc8b5a7cba669d`, passed
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50572656032) and
+[PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50572661903) CI:
+4/4 including 55/55 Windows tests for each run. The same checks on #88–90
+ran 52 tests per workflow and #91 ran 54.
+
+## 6. Qualification and reproduction
+
+The [installed example](../examples/managed_trade_example.cpp) printed
+the following identities from the file-backed broker (separate child processes).
+The ticket column is the current position ticket, not the deal ticket.
+
+| Action | Trade/op | Order/deal | Position identifier / ticket | Open nanolots | Calls |
+| --- | --- | --- | --- | ---: | ---: |
+| OPEN | 7/1 | 7010/7011 | 7010 / 7110 | 30000000 | 1 |
+| CLOSE | 7/2 | 7020/7021 | 7010 / 7110 | 20000000 | 2 |
+| restart, repeat 7/2 | 7/2 | 7020/7021 | 7010 / 7110 | 20000000 | 2 |
+| CLOSE | 7/3 | 7030/7031 | 7010 / absent | 0 | 3 |
+| restart, next OPEN | 8/1 | 7040/7041 | 7040 / 7140 | 10000000 | 4 |
+
+No new ownership database was added. The immutable request records the grid,
+price policy, observed quote and, where relevant, the position target or
+RETURN source. The existing journal retains the terminal partial bit because
+the same execution amount can have an active or cancelled remainder. CLOSE
+stores its exact consumed deal set because a scalar cannot detect ticket
+substitution. B3A facts and B3C allocation files retain the opening lineage.
+Worker handles, events, callbacks, proofs and admission permits never persist.
+
+Qualification findings and reproducible checks:
+
+- `managed_session_test.py evidence`: a 0.03 deal with an unexplained 0.04
+  position previously produced FILLED. The owner now checks the same
+  order, position and deal facts before B3 publication and during replay.
+  Missing type/entry, a foreign order symbol or a changed filling policy
+  cannot authorize a reduction. Process-stop tests interrupt a split fill
+  after one fact, B3C prepare and B3C publish. The first fault-injection
+  attempt completed normally because only the journal compiled the hook;
+  the owner target now includes it in test builds only. The driver requires
+  child exit 73, recovers with reversed history and proves a single OPEN.
+- A correct-checksum v7 with an inner nanolot binding was accepted after
+  stripping the v8 terminal field. V7 now reads only whole-lot typed OPEN
+  or untouched opaque requests. Corrupt units, unknown versions and invalid
+  exit quantities fail restart. The positive v7 whole-lot fixture survives
+  replay. An old operation does not confer V1 CLOSE authority.
+- A nested namedtuple receipt with MT5 defaults survives restart. Previously
+  an unexpected nonzero position in an OPEN echo could pass validation.
+  The new regression failed in isolation and in the in-flight full run
+  (55/56) on the prior DLL. Typed input now requires exact transmitted
+  fields and only known zero/empty defaults in the rest of the echo. A
+  pre-barrier CLOSE/CANCEL no longer inherits the previous receipt code.
+- The production DLL built with testing off preserves 45 old export names
+  and adds only `mt5bridge_manager_api_v1`. Build the archived #87
+  `mt5bridge_owned_runtime_smoke` target against its original headers,
+  select its dependency-free `tests/fake_lifecycle_module` and pass the new
+  DLL path. The same binary passed against both DLLs. No test hooks are
+  required to run the installed application.
+
+### Independent review and corrective evidence
+
+The first integration candidate, 768b9d1, passed 56/56 in each of
+[#93 push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50574033233),
+[#93 PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50574038867),
+[#94 push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50574072526)
+and [#94 PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50574078908).
+These runs predate the following additional tests:
+
+- The reviewer reproduced a stale 0.01-lot OPEN after a rejected REMOVE
+  and two subsequent fills of its RETURN order. The same issue affected
+  reductions. Recovery now reconciles the bound parent independently of
+  the retained refusal, then replays the full chain. The cancellation
+  matrix checks both directions, duplicate commands and a subsequent
+  trade. The SDK also observes the later deals without a new command.
+  The formal model tracks the outstanding exit after a refusal separately
+  from pending entry volume; neither observation grants another send.
+- After a terminal partial IOC, replacing the cancelled order history
+  with FILLED while keeping the original partial deals allowed an extra
+  CLOSE. The new OPEN and CLOSE cases require conflict on both recovery
+  and attempted reduction, retaining total call counts of 1 and 2.
+- During a slow transport the installed application previously saw only
+  the prior snapshot. DISPATCHING now exposes the committed barrier but
+  no outcome. Destroying the manager in a global callback also used to
+  invoke the detached operation handler. The host now invalidates its
+  handle before returning to the pump. The initial strict build of the
+  new assertion failed on a signed/unsigned comparison (C4389); its test
+  now compares the V1 flag with an unsigned value.
+- A prior rejected OPEN used to be skipped on recovery while a different
+  trade was active. Changing the retained receipt from REJECT to DONE
+  with a valid record checksum incorrectly returned the newer FILLED
+  snapshot. Even inactive refusals now go through receipt validation.
+  Restoring the original record recovers the newer trade without a send.
+
+### Second review
+
+The intermediate df01ed4 passed local Release 56/56, native runtime-off
+36/36, strict production and the previous-consumer check. Its #93
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50576556093)
+and [PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50576560844)
+and #94 [push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50576563519)
+and [PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50576566651)
+passed all four jobs and 56 tests each. The independent recheck confirmed
+the previous fixes but put that revision on hold:
+
+- A blocked second OPEN inherited CANCELLED or REJECTED, and a duplicate
+  could report a later CLOSE. Installed SDK tests now distinguish both
+  identities and their outcomes. Recovery prefers the active trade, else
+  the greatest terminal key; the reverse-ID case is in journal_formats.
+- With LONGONLY, BUY succeeded but the offsetting SELL could not close.
+  The shared direction check now distinguishes a new entry from a verified
+  exit or REMOVE. Both directions, CLOSEONLY, disabled modes and a change
+  before admission are exercised. With a 0.02 minimum, a voluntary 0.02
+  reduction of 0.03 previously stranded 0.01; now it fails before creation
+  and a full 0.03 exit is possible.
+- Delaying an account probe allowed a stale price to reach the broker.
+  The last confirming tick (2 s) and collection age (1 s) are now checked
+  after the probe before admission and at the final Python call. Expiry
+  means blocked before the barrier, unresolved afterwards. All delay
+  regressions require zero calls even after duplicate input and restart.
+- An unconfirmed REMOVE could hide later executions. The observation
+  loop now recognizes its exact RETURN parent without extending admission.
+  Two late fills update the OPEN or CLOSE frontier even on a missing
+  response. The REMOVE stays unresolved and blocks further operations.
+  The cancellation matrix, installed worker test and lifecycle model
+  separate pending exits from pending entries and from cancellation status.
+
+The 04448f2 follow-up passed the original four reproductions, local
+56/56 and native 36/36. Its #93
+[push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50578101317)
+and [PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50578105414)
+and #94 [push](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50578107026)
+and [PR](https://github.com/LimiNode/mt5bridge_cpp/actions/runs/50578110537)
+passed all four jobs and 56 tests each. A subsequent review reproduced
+loss of 0.02 pending on restart **before** the REMOVE barrier. The recovery
+test now interrupts REMOVE revisions 1–8, changes the current ticket or
+delays admission. Both entry and exit fills must progress in spite of a
+blocked REMOVE. The installed worker independently observes the two later
+fills, retaining the zero barrier flag and exactly one OPEN call. This is
+an observation-only exception for the bound parent, never a new permit.
+
 ## Remaining qualification
 
 - Isolated ownership does not imply exclusion of external traders. All
@@ -211,5 +350,9 @@ have separate fields, including after a late fill.
   module in the selected Python 3.11 environment during this checkpoint.
   Fake evidence does not establish permissions, availability or latency at
   a broker. No live/demo trades, credentials or account switches.
-- Old-binary compatibility, production export comparison, further fault
-  injection and independent review remain separate integration gates.
+- A [bounded smoke harness](../examples/managed_demo_smoke.py) defaults to
+  inspection. Its opt-in mode was tested only with the fake: one 0.01-lot
+  pair, no second run on the same journal, no unexpected close on timeout.
+- All four execution rows above are fake-only. Broker-specific execution,
+  session hours, quote age and actual terminal latency remain unverified.
+  Independent review of the fixed integration head is a separate gate.

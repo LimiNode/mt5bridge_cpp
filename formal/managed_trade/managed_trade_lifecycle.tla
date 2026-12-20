@@ -12,7 +12,7 @@ CONSTANTS TargetVolume, MaxSliceVolume, MaxOperations, MaxObservationEpoch
 
 PlanStates == {"running", "stopped"}
 OperationKinds == {"none", "open", "close", "cancel", "cancel_close"}
-OperationStates == {"idle", "dispatching", "submitting", "reconciling",
+OperationStates == {"idle", "dispatching", "blocked_remove", "submitting", "reconciling",
                     "partially_filled", "terminal_partial", "filled", "cancelled", "rejected",
                     "ambiguous"}
 BrokerOutcomes == {"none", "partial", "full", "rejected", "unknown"}
@@ -21,12 +21,12 @@ TerminalOperationStates == {"idle", "partially_filled", "terminal_partial", "fil
 TradeStates == {"pending", "partially_open", "open", "reducing", "closing",
                 "closed"}
 
-VARIABLES planState, sliceCount, openVolume, pendingRemainderVolume,
+VARIABLES planState, sliceCount, openVolume, pendingRemainderVolume, removingExitRemainder,
           closeObligation, obligationEver, obligationSatisfied, observationEpoch,
           lastAttemptEpoch, operationId, operationKind, operationState,
           operationVolume, resultVolume, brokerOutcome, sendCount
 
-vars == <<planState, sliceCount, openVolume, pendingRemainderVolume,
+vars == <<planState, sliceCount, openVolume, pendingRemainderVolume, removingExitRemainder,
            closeObligation, obligationEver, obligationSatisfied, observationEpoch,
            lastAttemptEpoch, operationId, operationKind, operationState,
            operationVolume, resultVolume, brokerOutcome, sendCount>>
@@ -36,6 +36,7 @@ Init ==
     /\ sliceCount = 0
     /\ openVolume = 0
     /\ pendingRemainderVolume = 0
+    /\ removingExitRemainder = 0
     /\ closeObligation = FALSE
     /\ obligationEver = FALSE
     /\ obligationSatisfied = FALSE
@@ -92,7 +93,7 @@ StartOpenSlice(volume) ==
 StartClose(volume) ==
     /\ closeObligation
     /\ ~(operationKind = "close" /\ operationState = "partially_filled")
-    /\ ~(operationKind = "cancel_close" /\ operationState = "rejected")
+    /\ removingExitRemainder = 0
     /\ ~obligationSatisfied
     /\ CanStartOperation
     /\ (operationKind = "none" \/ operationState # "ambiguous")
@@ -116,6 +117,7 @@ CancelClose == operationKind = "close" /\ operationState = "partially_filled"
 
 StartCancel ==
     /\ (pendingRemainderVolume > 0 \/ CancelClose)
+    /\ operationKind \in {"open", "close"}
     /\ CanStartOperation
     /\ (operationKind = "none" \/ operationState # "ambiguous")
     /\ operationId < MaxOperations
@@ -124,6 +126,7 @@ StartCancel ==
     /\ operationState' = "dispatching"
     /\ operationVolume' = IF CancelClose THEN operationVolume - resultVolume
                           ELSE pendingRemainderVolume
+    /\ removingExitRemainder' = IF CancelClose THEN operationVolume' ELSE 0
     /\ resultVolume' = 0
     /\ brokerOutcome' = "none"
     /\ sendCount' = 0
@@ -131,6 +134,17 @@ StartCancel ==
     /\ UNCHANGED <<planState, sliceCount, openVolume,
                     pendingRemainderVolume, closeObligation,
                     obligationSatisfied, observationEpoch>>
+
+(* Recovery of an interrupted pre-barrier REMOVE keeps the command       *)
+(* blocked. Only fills of its prior RETURN can advance exposure.         *)
+BlockRemove ==
+    /\ operationKind \in {"cancel", "cancel_close"}
+    /\ operationState = "dispatching"
+    /\ operationState' = "blocked_remove"
+    /\ UNCHANGED <<planState, sliceCount, openVolume, pendingRemainderVolume,
+                    closeObligation, obligationSatisfied, observationEpoch,
+                    lastAttemptEpoch, operationId, operationKind, operationVolume,
+                    resultVolume, brokerOutcome, sendCount>>
 
 EnterSubmitting ==
     /\ operationState = "dispatching"
@@ -302,9 +316,10 @@ ReconcileCloseUnknown ==
 ReconcileCancelFull(lateExit) ==
     /\ operationKind \in {"cancel", "cancel_close"}
     /\ IF operationKind = "cancel_close"
-       THEN lateExit < operationVolume /\ lateExit < openVolume
-       ELSE lateExit = 0
+       THEN lateExit < removingExitRemainder /\ lateExit < openVolume
+       ELSE pendingRemainderVolume > 0 /\ lateExit = 0
     /\ openVolume' = openVolume - lateExit
+    /\ removingExitRemainder' = 0
     /\ operationState = "reconciling"
     /\ brokerOutcome = "full"
     /\ operationState' = "cancelled"
@@ -322,11 +337,26 @@ ReconcileCancelRejected ==
     /\ operationState = "reconciling"
     /\ brokerOutcome = "rejected"
     /\ operationState' = "rejected"
+    /\ obligationSatisfied' = (closeObligation /\ openVolume = 0 /\ pendingRemainderVolume = 0)
     /\ UNCHANGED <<planState, sliceCount, openVolume,
                     pendingRemainderVolume, closeObligation,
-                    obligationSatisfied, observationEpoch,
+                    observationEpoch,
                     lastAttemptEpoch, operationId, operationKind,
                     operationVolume, resultVolume, brokerOutcome, sendCount>>
+
+(* A pending or refused REMOVE has no deals. Late deals belong to the     *)
+(* original reduction, leaving the REMOVE identity and send count intact. *)
+ObserveRemovingExit(volume) ==
+    /\ operationKind = "cancel_close"
+    /\ operationState \in {"blocked_remove", "reconciling", "rejected"}
+    /\ volume \in 1..removingExitRemainder
+    /\ removingExitRemainder' = removingExitRemainder - volume
+    /\ openVolume' = openVolume - volume
+    /\ obligationSatisfied' = (operationState = "rejected" /\ openVolume' = 0)
+    /\ UNCHANGED <<planState, sliceCount, pendingRemainderVolume,
+                    closeObligation, observationEpoch, lastAttemptEpoch,
+                    operationId, operationKind, operationState, operationVolume,
+                    resultVolume, brokerOutcome, sendCount>>
 
 ReconcileCancelUnknown ==
     /\ operationKind \in {"cancel", "cancel_close"}
@@ -396,6 +426,7 @@ StopPlan ==
 
 FreshSnapshot(open, pending) ==
     /\ operationState = "ambiguous"
+    /\ operationKind \notin {"cancel", "cancel_close"}
     /\ observationEpoch < MaxObservationEpoch
     /\ open \in 0..TargetVolume
     /\ pending \in 0..TargetVolume
@@ -428,7 +459,7 @@ AcknowledgeAmbiguous ==
 LifecycleNext ==
     \/ \E volume \in 1..MaxSliceVolume : StartOpenSlice(volume)
     \/ \E volume \in 1..TargetVolume : StartClose(volume)
-    \/ StartCancel
+    \/ BlockRemove
     \/ EnterSubmitting
     \/ \E volume \in 1..TargetVolume : BrokerFill(volume)
     \/ BrokerCancelAccepted
@@ -443,7 +474,6 @@ LifecycleNext ==
     \/ FinalizePartialRemainder
     \/ ReconcileCloseRejected
     \/ ReconcileCloseUnknown
-    \/ \E lateExit \in 0..TargetVolume : ReconcileCancelFull(lateExit)
     \/ ReconcileCancelRejected
     \/ ReconcileCancelUnknown
     \/ \E volume \in 1..TargetVolume : ObservePendingRemainder(volume)
@@ -454,7 +484,10 @@ LifecycleNext ==
     \/ AcknowledgeAmbiguous
 
 Next ==
-    /\ LifecycleNext
+    /\ \/ (LifecycleNext /\ UNCHANGED removingExitRemainder)
+       \/ StartCancel
+       \/ \E lateExit \in 0..TargetVolume : ReconcileCancelFull(lateExit)
+       \/ \E volume \in 1..TargetVolume : ObserveRemovingExit(volume)
     /\ obligationEver' = (obligationEver \/ closeObligation')
 
 TypeOK ==
@@ -462,6 +495,7 @@ TypeOK ==
     /\ sliceCount \in 0..MaxOperations
     /\ openVolume \in 0..TargetVolume
     /\ pendingRemainderVolume \in 0..TargetVolume
+    /\ removingExitRemainder \in 0..TargetVolume
     /\ closeObligation \in BOOLEAN
     /\ obligationEver \in BOOLEAN
     /\ obligationSatisfied \in BOOLEAN
@@ -485,6 +519,24 @@ NoOvershoot ==
 
 AtMostOneSendPerOperation ==
     sendCount <= 1
+
+RemovingExitIsBounded ==
+    removingExitRemainder > 0 =>
+        /\ removingExitRemainder <= openVolume
+        /\ removingExitRemainder <= operationVolume
+        /\ operationKind = "cancel_close"
+        /\ operationState \in {"dispatching", "blocked_remove", "submitting", "reconciling", "ambiguous", "rejected"}
+        /\ resultVolume = 0 /\ closeObligation
+        /\ (operationState \in {"reconciling", "ambiguous", "rejected"} => sendCount = 1)
+
+UnresolvedRemovalCannotComplete ==
+    operationKind = "cancel_close" /\ operationState \in {"blocked_remove", "reconciling", "ambiguous"}
+        => ~obligationSatisfied
+
+BlockedRemovalHasNoSend ==
+    operationState = "blocked_remove" =>
+        /\ sendCount = 0 /\ brokerOutcome = "none"
+        /\ ~CanStartOperation /\ operationKind \in {"cancel", "cancel_close"}
 
 ObligationOnlyAfterExposureGone ==
     obligationSatisfied => openVolume = 0 /\ pendingRemainderVolume = 0

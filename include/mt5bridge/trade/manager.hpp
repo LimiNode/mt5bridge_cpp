@@ -56,9 +56,20 @@ public:
     using Handler = std::function<void(const Mt5ManagerEventV1 &)>;
 
     TradeManager(TradeManager &&) noexcept = default;
-    TradeManager &operator=(TradeManager &&) noexcept = default;
+    /// \brief Ends the previous session even when replaced from its own callback.
+    TradeManager &operator=(TradeManager &&other) noexcept {
+        TradeManager incoming(std::move(other));
+        state_.swap(incoming.state_);
+        return *this;
+    }
     TradeManager(const TradeManager &) = delete;
     TradeManager &operator=(const TradeManager &) = delete;
+
+    /// \brief Detaches before the event pump can invoke a second handler.
+    ~TradeManager() {
+        if (state_ && state_->thread == std::this_thread::get_id() && state_->alive())
+            state_->api.stop(std::exchange(state_->handle, 0));
+    }
 
     /// \brief Submits operation 1 of a new trade. A different payload cannot reuse its key.
     std::uint64_t open(std::uint64_t trade_id, const std::string &symbol, TradeSide side,
@@ -168,11 +179,6 @@ private:
         bool pumping = false;
         Handler global;
         std::map<std::pair<std::uint64_t, std::uint64_t>, Handler> operations;
-
-        ~State() {
-            if (thread == std::this_thread::get_id() && alive())
-                api.stop(handle);
-        }
 
         /// \brief Never call a function pointer after client shutdown or unload.
         bool alive() const { return handle && lifetime && lifetime->load(); }

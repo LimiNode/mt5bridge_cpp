@@ -1,0 +1,46 @@
+#pragma once
+
+/// \file managed_execution_policy.hpp
+/// \brief Shared DEAL policy for desired values, canonical bytes and replay.
+
+#include <cmath>
+#include <cstdint>
+#include <optional>
+
+namespace mt5bridge::dispatch {
+
+/// \brief Exact SYMBOL_TRADE_EXECUTION values, not the symbol filling mask.
+enum class ManagedExecution : std::uint32_t { request = 0, instant = 1, market = 2, exchange = 3 };
+
+/// \brief Explicit ORDER_FILLING values; unspecified is never a broker default.
+enum class ManagedOpenFilling { unspecified = -1, fok = 0, ioc = 1, return_order = 2 };
+
+/// \brief A point-in-time tick, obtained for the exact requested symbol.
+struct ManagedQuote {
+    double bid = 0;
+    double ask = 0;
+    std::uint64_t time_msc = 0;
+
+    /// \brief Historical structural check; freshness belongs to runtime admission.
+    bool valid() const {
+        return time_msc && std::isfinite(bid) && std::isfinite(ask) && bid > 0 && ask >= bid;
+    }
+};
+
+/// \brief Checks policies shared between the validator and the historical decoder.
+/// \note Do not infer ORDER_FILLING_RETURN from SYMBOL_FILLING_BOC (bit 2).
+inline bool valid_deal_policy(std::uint32_t mode, std::uint32_t filling,
+                              std::uint32_t mask, bool has_deviation) {
+    if ((mask & ~7U) || filling > 1)
+        return false;
+    switch (static_cast<ManagedExecution>(mode)) {
+    case ManagedExecution::instant:
+        return has_deviation;
+    case ManagedExecution::market:
+        return !has_deviation && (mask & (1U << filling)) != 0;
+    default:
+        return false;
+    }
+}
+
+} // namespace mt5bridge::dispatch

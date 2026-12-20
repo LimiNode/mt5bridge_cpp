@@ -10,6 +10,8 @@ from pathlib import Path
 _root = Path(os.environ["MT5BRIDGE_FAKE_SESSION"])
 _file = _root / "broker.json"
 _scenario = os.environ.get("MT5BRIDGE_FAKE_SCENARIO", "ok")
+_mode = int(os.environ.get("MT5BRIDGE_FAKE_MODE", 2))
+FAKE_SESSION_ONLY = True
 _book = (json.loads(_file.read_text(encoding="utf-8")) if _file.exists() else
          dict(requests=[], positions=[], orders=[], history=[], deals=[]))
 
@@ -55,10 +57,20 @@ def symbol_info(symbol):
         return dict(name=symbol, trade_mode=4, trade_exemode=2, order_mode=127,
                     filling_mode=3, volume_min=0.25, volume_max=100.0,
                     volume_step=0.25, volume_limit=0.0)
-    return dict(name=symbol, trade_mode=4, trade_exemode=2, order_mode=127,
-                filling_mode=1 if _scenario == "filling" else 3,
+    return dict(name=symbol if _scenario != "wrong-symbol" else "OTHER", trade_mode=4,
+                trade_exemode=2 if _scenario == "market" else _mode, order_mode=127,
+                filling_mode=1 if _scenario == "filling" else (0 if _mode in (0, 1) else 3),
                 volume_min=0.01, volume_max=100.0,
                 volume_step=0.001 if _scenario == "step" else 0.01, volume_limit=0.0)
+
+
+def symbol_info_tick(symbol):
+    if symbol != "EURUSD" or _scenario == "missing-tick":
+        return None
+    offset = {"future": 60_000, "stale": -60_000}.get(_scenario, 0)
+    bid = 1.21 if _scenario == "crossed" else 1.19
+    ask = {"price": 1.201, "nan": float("nan")}.get(_scenario, 1.2)
+    return dict(bid=bid, ask=ask, time_msc=time.time_ns() // 1_000_000 + offset)
 
 
 def _position(identity, side, volume, now, symbol):
@@ -155,7 +167,7 @@ def order_send(request):
         return {"retcode": 10009}
     order = 7000 + 10 * len(_book["requests"])
     deal = order + 1
-    retcode = 10006 if _scenario == "reject" else 10009
+    retcode = {"reject": 10006, "requote": 10004}.get(_scenario, 10009)
     if retcode == 10009:
         fill = dict(request, volume=0.01) if _scenario == "ioc-close" else request
         _fill(fill, order, deal)
@@ -181,6 +193,12 @@ def order_send(request):
             os._exit(73)
     else:
         order = deal = 0
+    if _scenario == "wrong-echo":
+        request = dict(request, price=1.111)
+    if _scenario == "bool-ticket":
+        order = True
+    if _scenario == "rejection-with-fill":
+        retcode = 10006
     return dict(retcode=retcode, order=order, deal=deal, retcode_external=0,
                 request_id=71, volume=request["volume"], price=1.2, bid=1.19,
                 ask=1.2, comment="fake", request=request)

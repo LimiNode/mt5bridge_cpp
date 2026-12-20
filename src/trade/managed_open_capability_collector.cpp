@@ -451,6 +451,19 @@ ManagedOpenReadResult read_managed_open_capabilities(
         status = read_inventory(mt5, second_positions, second_orders);
         if (status != Status::collected)
             return failure(status);
+        ManagedOpenCapabilityData data;
+        data.account = before.account;
+        data.symbol = before.symbol;
+        if (data.symbol.trade_exemode != 2) {
+            // MqlTick does not echo the symbol. Use the same exact Unicode object as
+            // the two independently named symbol_info observations around this read.
+            const auto tick = call(mt5, "symbol_info_tick", name.get());
+            auto &quote = data.quote.emplace();
+            if (!tick || !read_unsigned(tick.get(), "time_msc", quote.time_msc) ||
+                !read_number(tick.get(), "bid", quote.bid) ||
+                !read_number(tick.get(), "ask", quote.ask) || !quote.valid())
+                return failure(Status::invalid_capabilities);
+        }
         Capabilities after;
         status = read_capabilities(mt5, name.get(), expected, symbol, after, true);
         if (status != Status::collected)
@@ -458,9 +471,8 @@ ManagedOpenReadResult read_managed_open_capabilities(
         if (!same_capabilities(before, after) || first_positions != second_positions ||
             first_orders != second_orders)
             return failure(Status::unstable_observation);
-        ManagedOpenCapabilityData data;
-        data.account = before.account;
-        data.symbol = before.symbol;
+        if (!data.quote_current())
+            return failure(Status::stale_observation);
         const auto normalization = derive_normalization(data.symbol.volume_step);
         if (!normalization)
             return failure(Status::invalid_volume);

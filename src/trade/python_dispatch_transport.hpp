@@ -18,6 +18,10 @@ namespace mt5bridge::runtime {
 /// shared by factory round-trip checks and submit_once; it never submits.
 _object *decode_dispatch_request(const OperationRecord &record);
 
+/// \brief Rechecks a retained broker receipt against exact typed intent and tickets.
+/// \note Caller holds runtime admission/GIL. No terminal access or send authority.
+std::optional<std::uint32_t> decode_managed_receipt(const OperationRecord &record);
+
 /// \class Mt5PythonAccountProbe
 /// \brief Reads the selected account from an embedded MetaTrader5 module.
 class Mt5PythonAccountProbe final : public CurrentAccountProbe {

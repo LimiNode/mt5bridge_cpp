@@ -14,7 +14,9 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -37,6 +39,8 @@ constexpr std::uint32_t kWholeLotVersion = 1;
 constexpr std::uint32_t kNanolotVersion = 2;
 /// \brief A position-targeted deal references its immutable opening allocation.
 constexpr std::uint32_t kCloseVersion = 3;
+/// \brief Non-Market DEAL: explicit quote, optional deviation and optional close target.
+constexpr std::uint32_t kPricedVersion = 4;
 
 /// \brief Checks exact bounded UTF-8 without NUL, controls, overlong forms or surrogates.
 bool valid_text(std::string_view text, std::size_t max_bytes) {
@@ -77,9 +81,13 @@ bool valid_text(std::string_view text, std::size_t max_bytes) {
     return true;
 }
 
-/// \brief Validates immutable policy, source metadata and exact whole-lot quantities.
+/// \brief Validates immutable policy, source metadata and exact quantities.
 bool valid_fields(const TypedManagedOpenBinding &binding) {
     const auto &volume = binding.broker_volume;
+    if (binding.quote.has_value() != (binding.execution_mode != 2) ||
+        (binding.quote && (!binding.quote->valid() ||
+                           binding.quantity_domain != ManagedQuantityDomain::nanolots)))
+        return false;
     if (binding.close &&
         (!binding.close->valid() || binding.quantity_domain != ManagedQuantityDomain::nanolots ||
          binding.key.operation_id < 2 || binding.logical_volume > binding.close->remaining))
@@ -89,11 +97,11 @@ bool valid_fields(const TypedManagedOpenBinding &binding) {
         !valid_text(binding.symbol, sizeof(Mt5SymbolCapabilities{}.symbol) - 1) ||
         !valid_text(binding.source_directory, kMaxSourceDirectoryBytes) ||
         binding.source_fencing_token == 0 || binding.source_runtime_generation == 0 ||
-        binding.side > 1 || binding.filling > 1 || binding.execution_mode != 2 ||
+        binding.side > 1 ||
+        !valid_deal_policy(binding.execution_mode, binding.filling, binding.filling_modes,
+                           binding.deviation_points.has_value()) ||
         binding.account_margin_mode > 2 || binding.account_trade_mode > 2 ||
         (binding.order_modes & ~0x7fU) != 0 || (binding.order_modes & 1U) == 0 ||
-        (binding.filling_modes & ~0x07U) != 0 ||
-        (binding.filling_modes & (binding.filling == 0 ? 1U : 2U)) == 0 ||
         !volume.valid() || (volume.scale != 0 && volume.step_units % 10 == 0))
         return false;
     const bool side_allowed = binding.symbol_trade_mode == 4 ||
@@ -150,6 +158,36 @@ std::string decimal_volume(const BrokerVolume &volume) {
     return text;
 }
 
+/// \brief Uses locale-independent shortest round-trip spelling and a Python float token.
+std::string price_text(double price) {
+    char buffer[64];
+    const auto encoded = std::to_chars(buffer, buffer + sizeof(buffer), price,
+                                       std::chars_format::general);
+    if (encoded.ec != std::errc{})
+        return {};
+    std::string text(buffer, encoded.ptr);
+    if (text.find_first_of(".eE") == std::string::npos)
+        text += ".0";
+    return text;
+}
+
+/// \brief Encodes the exact broker binary64 value in the store's little-endian order.
+void append_price(std::vector<std::uint8_t> &bytes, double price) {
+    std::uint64_t bits = 0;
+    static_assert(sizeof(price) == sizeof(bits));
+    std::memcpy(&bits, &price, sizeof(bits));
+    append_u64(bytes, bits);
+}
+
+/// \brief Decodes the original price bits, subsequently checked by valid_fields.
+bool read_price(const std::vector<std::uint8_t> &bytes, std::size_t &offset, double &price) {
+    std::uint64_t bits = 0;
+    if (!read_u64(bytes, offset, bits))
+        return false;
+    std::memcpy(&price, &bits, sizeof(bits));
+    return true;
+}
+
 } // namespace
 
 bool is_typed_managed_open_payload(const std::vector<std::uint8_t> &payload) {
@@ -164,11 +202,21 @@ std::optional<std::vector<std::uint8_t>> canonical_managed_open_json(
     const TypedManagedOpenBinding &binding) {
     if (!valid_fields(binding))
         return std::nullopt;
-    const auto json = std::string("{\"action\":1,\"type\":") + std::to_string(binding.side) +
+    auto json = std::string("{\"action\":1,\"type\":") + std::to_string(binding.side) +
         ",\"symbol\":" + json_identity(binding.symbol) + ",\"volume\":" +
         decimal_volume(binding.broker_volume) + ",\"type_filling\":" +
-        std::to_string(binding.filling) +
-        (binding.close ? ",\"position\":" + std::to_string(binding.close->ticket) : "") + "}";
+        std::to_string(binding.filling);
+    if (binding.quote) {
+        const auto price = price_text(binding.side == 0 ? binding.quote->ask : binding.quote->bid);
+        if (price.empty())
+            return std::nullopt;
+        json += ",\"price\":" + price;
+    }
+    if (binding.deviation_points)
+        json += ",\"deviation\":" + std::to_string(*binding.deviation_points);
+    if (binding.close)
+        json += ",\"position\":" + std::to_string(binding.close->ticket);
+    json.push_back('}');
     return std::vector<std::uint8_t>(json.begin(), json.end());
 }
 
@@ -178,13 +226,13 @@ std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
     if (!canonical || binding.request_json != *canonical)
         return std::nullopt;
     std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end());
-    append_u32(bytes, binding.close ? kCloseVersion :
+    append_u32(bytes, binding.quote ? kPricedVersion : binding.close ? kCloseVersion :
                       binding.quantity_domain == ManagedQuantityDomain::whole_lots
                           ? kWholeLotVersion : kNanolotVersion);
-    append_u32(bytes, 0); // Reserved flags.
+    append_u32(bytes, binding.quote && binding.close ? 1U : 0U);
     append_u32(bytes, static_cast<std::uint32_t>(binding.quantity_domain));
-    append_u32(bytes, 0); // Price is not applicable to this Market contract.
-    append_u32(bytes, 0); // Deviation is not applicable to this Market contract.
+    append_u32(bytes, binding.quote ? 1U : 0U);
+    append_u32(bytes, binding.deviation_points ? 1U : 0U);
     if (!append_string(bytes, binding.key.account.server,
                        sizeof(Mt5AccountInfo{}.server) - 1))
         return std::nullopt;
@@ -212,6 +260,13 @@ std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
         return std::nullopt;
     append_u64(bytes, binding.source_fencing_token);
     append_u64(bytes, binding.source_runtime_generation);
+    if (binding.quote) {
+        append_price(bytes, binding.quote->bid);
+        append_price(bytes, binding.quote->ask);
+        append_u64(bytes, binding.quote->time_msc);
+    }
+    if (binding.deviation_points)
+        append_u32(bytes, *binding.deviation_points);
     if (binding.close) {
         append_u64(bytes, binding.close->identifier);
         append_u64(bytes, binding.close->ticket);
@@ -239,12 +294,12 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
     std::uint32_t deviation_policy = 0;
     TypedManagedOpenBinding binding;
     if (!read_u32(payload, offset, version) ||
-        (version != kWholeLotVersion && version != kNanolotVersion && version != kCloseVersion) ||
-        !read_u32(payload, offset, flags) || flags != 0 ||
+        version < kWholeLotVersion || version > kPricedVersion ||
+        !read_u32(payload, offset, flags) || flags > (version == kPricedVersion ? 1U : 0U) ||
         !read_u32(payload, offset, quantity_domain) ||
-        quantity_domain != (version == kCloseVersion ? kNanolotVersion : version) ||
-        !read_u32(payload, offset, price_policy) || price_policy != 0 ||
-        !read_u32(payload, offset, deviation_policy) || deviation_policy != 0 ||
+        quantity_domain != (version == kWholeLotVersion ? kWholeLotVersion : kNanolotVersion) ||
+        !read_u32(payload, offset, price_policy) || price_policy != (version == kPricedVersion ? 1U : 0U) ||
+        !read_u32(payload, offset, deviation_policy) || deviation_policy > price_policy ||
         !read_string(payload, offset, binding.key.account.server,
                      sizeof(Mt5AccountInfo{}.server) - 1) ||
         !read_u64(payload, offset, binding.key.account.login) ||
@@ -271,7 +326,15 @@ std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
         !read_u64(payload, offset, binding.source_fencing_token) ||
         !read_u64(payload, offset, binding.source_runtime_generation))
         return std::nullopt;
-    if (version == kCloseVersion) {
+    if (price_policy) {
+        auto &quote = binding.quote.emplace();
+        if (!read_price(payload, offset, quote.bid) ||
+            !read_price(payload, offset, quote.ask) || !read_u64(payload, offset, quote.time_msc))
+            return std::nullopt;
+    }
+    if (deviation_policy && !read_u32(payload, offset, binding.deviation_points.emplace()))
+        return std::nullopt;
+    if (version == kCloseVersion || flags == 1) {
         auto &target = binding.close.emplace();
         if (!read_u64(payload, offset, target.identifier) ||
             !read_u64(payload, offset, target.ticket) ||

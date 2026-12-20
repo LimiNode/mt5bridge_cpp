@@ -25,6 +25,8 @@ class ManagedRuntime final : public ObservationProvider, public CurrentAccountPr
 
     /// \brief Captures the running generation, or zero when unavailable.
     ManagedRuntime();
+    /// \brief Revalidates the historical receipt without touching the terminal.
+    std::optional<std::uint32_t> receipt_code(const OperationRecord &record) const;
     /// \brief Collects a complete native batch, bracketing the reads with account probes.
     ObservationBatch collect(const ObservationCollectionRequest &request) override;
     /// \brief Runs the barrier and one-shot backend in one critical lane and GIL scope.
@@ -85,7 +87,9 @@ public:
     /// \brief Reduces only the proved remainder of the selected trade, in nanolots.
     MT5BRIDGE_SESSION_API SessionSnapshot close(
         std::uint64_t trade_id, std::uint64_t operation_id, std::uint64_t nanolots,
-        dispatch::ManagedOpenFilling filling);
+        dispatch::ManagedOpenFilling filling,
+        dispatch::ManagedExecution execution = dispatch::ManagedExecution::market,
+        std::optional<std::uint32_t> deviation_points = std::nullopt);
     /// \brief Runs one observation-only reconciliation step.
     MT5BRIDGE_SESSION_API SessionSnapshot observe();
 

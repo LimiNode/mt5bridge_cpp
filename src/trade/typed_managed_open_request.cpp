@@ -38,6 +38,8 @@ Binding bind_source(const OperationKey &key, const dispatch::ManagedOpenCandidat
     result.quantity_domain = candidate.intent.quantity_domain;
     result.broker_volume = candidate.broker_volume;
     result.execution_mode = data.symbol.trade_exemode;
+    result.quote = data.quote;
+    result.deviation_points = candidate.intent.deviation_points;
     result.filling = static_cast<std::uint32_t>(candidate.intent.filling);
     result.account_margin_mode = static_cast<std::uint32_t>(data.account.margin_mode);
     result.account_trade_mode = static_cast<std::uint32_t>(data.account.trade_mode);
@@ -62,18 +64,23 @@ dispatch::ManagedOpenValidationResult validate_source(
     supplied.account = data.account;
     supplied.symbol_account = make_account_key(data.account);
     supplied.symbol = data.symbol;
+    supplied.quote = data.quote;
     supplied.normalization = data.normalization;
     // The independent negative guard requires complete empty requested-symbol books.
     supplied.directional_volume = 0.0;
     return dispatch::validate_typed_managed_open(intent, supplied);
 }
 
-/// \brief Compares policy/domain facts, not historical runtime epochs or clocks.
+/// \brief An updated tick may confirm the original price but never silently reprice.
 bool same_policy(const Binding &left, const Binding &right) {
     return left.key == right.key && left.symbol == right.symbol && left.side == right.side &&
            left.logical_volume == right.logical_volume && left.quantity_domain == right.quantity_domain &&
            left.broker_volume == right.broker_volume &&
            left.execution_mode == right.execution_mode && left.filling == right.filling &&
+           left.deviation_points == right.deviation_points &&
+           left.quote.has_value() == right.quote.has_value() &&
+           (!left.quote || (right.quote->time_msc >= left.quote->time_msc &&
+                            right.quote->bid == left.quote->bid && right.quote->ask == left.quote->ask)) &&
            left.account_margin_mode == right.account_margin_mode &&
            left.account_trade_mode == right.account_trade_mode &&
            left.symbol_trade_mode == right.symbol_trade_mode &&
@@ -191,7 +198,8 @@ TypedManagedOpenRequestStatus revalidate_typed_managed_open_record(
         dispatch::TypedManagedOpenIntent intent{
             binding->key.account, binding->symbol,
             static_cast<dispatch::ManagedOpenSide>(binding->side), binding->logical_volume,
-            static_cast<dispatch::ManagedOpenFilling>(binding->filling), binding->quantity_domain};
+            static_cast<dispatch::ManagedOpenFilling>(binding->filling), binding->quantity_domain,
+            static_cast<dispatch::ManagedExecution>(binding->execution_mode), binding->deviation_points};
         const auto validated = validate_source(intent, snapshot);
         if (!validated.candidate ||
             !same_policy(*binding, bind_source(record.key, *validated.candidate, snapshot, lease))) {

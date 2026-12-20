@@ -2711,7 +2711,7 @@ bool managed_open_capabilities_current(const ManagedOpenCapabilitySnapshot &snap
         current = g_runtime_state == RuntimeState::running &&
                   g_runtime_generation == snapshot.generation_ &&
                   age >= std::chrono::steady_clock::duration::zero() &&
-                  age <= kManagedOpenCapabilityLifetime;
+                  age <= kManagedOpenCapabilityLifetime && snapshot.data_.quote_current();
     });
     return held && current;
 }
@@ -2724,6 +2724,14 @@ ManagedRuntime::ManagedRuntime() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_runtime_state == RuntimeState::running)
         generation_ = g_runtime_generation;
+}
+
+std::optional<std::uint32_t> ManagedRuntime::receipt_code(const OperationRecord &record) const {
+    RuntimeCallAdmission call(RuntimeCallLane::trade_critical);
+    if (!call || call.generation() != generation_)
+        return std::nullopt;
+    GilScope gil(true);
+    return decode_managed_receipt(record);
 }
 
 bool ManagedRuntime::with_dispatch(

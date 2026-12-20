@@ -15,6 +15,13 @@ _positions = []
 _orders = []
 
 
+def symbol_info_tick(symbol):
+    """Return a fresh quote for the exact capability fixture symbol."""
+    if symbol != _symbol["name"]:
+        raise ValueError("unexpected quote symbol")
+    return dict(bid=1.19, ask=1.2, time_msc=time.time_ns() // 1_000_000)
+
+
 def _count(name):
     """Count one observed source operation without altering broker facts."""
     _calls[name] = _calls.get(name, 0) + 1

@@ -17,12 +17,14 @@ def check(ok, *info):
         raise AssertionError(info)
 
 
-def child(root, action="open", scenario="ok", revision=0, mutation="", crash=False):
+def child(root, action="open", scenario="ok", revision=0, mutation="", crash=False,
+          mode=2, filling=1, deviation="-"):
     env = dict(os.environ, PYTHONHOME=HOME_PATH, PYTHONPATH=str(FAKE_MODULE),
                MT5BRIDGE_FAKE_SESSION=root, MT5BRIDGE_FAKE_SCENARIO=scenario,
-               MT5BRIDGE_MUTATION=mutation, PYTHONDONTWRITEBYTECODE="1")
+               MT5BRIDGE_MUTATION=mutation, MT5BRIDGE_FAKE_MODE=str(mode), PYTHONDONTWRITEBYTECODE="1")
     env["PATH"] = os.pathsep.join((HOME_PATH, env["PATH"]))
-    result = subprocess.run([EXE, root, action, str(revision), mutation], env=env,
+    result = subprocess.run([EXE, root, action, str(revision), mutation,
+                             str(mode), str(filling), str(deviation)], env=env,
                             timeout=12, capture_output=True, text=True, errors="replace")
     check(result.returncode == (73 if crash else 0), action, scenario, revision,
           result.returncode, result.stdout, result.stderr)
@@ -234,7 +236,49 @@ def missing_evidence():
         audit(root, 2)
 
 
+def execution(mode, deviation):
+    """Audit the mapping at the broker and replay the same immutable identities."""
+    for filling in (0, 1):
+        opts = dict(mode=mode, deviation=deviation, filling=filling)
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "nano:30000000", **opts)[-1]
+            check(row[:6] == ["filled", "7", "1", "30000000", "30000000", "30000000"], row)
+            check(child(root, "nano:20000000", **opts)[0][0] == "conflict")
+            check(child(root, "next:10000000", **opts)[0][0] == "blocked")
+            check(child(root, "close:2:30000000", **opts)[-1][0] == "closed")
+            check(child(root, "recover", **opts)[-1][0] == "closed")
+            opened, closed = audit(root, 2)
+            expected = dict(action=1, type=0, type_filling=filling, volume=0.03,
+                            symbol="EURUSD", price=1.2)
+            if deviation != "-":
+                expected["deviation"] = deviation
+            check(opened == expected, opened)
+            check(closed == dict(expected, type=1, price=1.19, position=7110), closed)
+    for mutation in ("wrong-symbol", "future", "stale", "crossed", "price", "nan",
+                     "missing-tick", "market"):
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "sell:30000000", mutation=mutation, **opts)[0]
+            check(row[0] == "blocked" and row[-1] == "0", mutation, row)
+            audit(root, 0)
+    for scenario, code in (("requote", "10004"), ("reject", "10006"), ("none", "0")):
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "nano:30000000", scenario, **opts)[0]
+            check(row[0] == ("reconciling" if code == "0" else "rejected") and row[-2] == code, row)
+            replay = child(root, "nano:30000000", **opts)[0]
+            check(replay[0] == row[0] and replay[-2] == code, row, replay)
+            audit(root, 1)
+    for malformed in ("wrong-echo", "bool-ticket", "rejection-with-fill"):
+        with tempfile.TemporaryDirectory() as root:
+            row = child(root, "nano:30000000", malformed, **opts)[0]
+            check(row[0] == "reconciling" and row[-2] == "0", malformed, row)
+            check(child(root, "recover", **opts)[-1][0] == "reconciling")
+            audit(root, 1)
+
+
 if __name__ == "__main__":
+    if sys.argv[3:] == ["execution"]:
+        execution(1, 7)
+        sys.exit(0)
     round_trip()
     close_failures()
     missing_evidence()

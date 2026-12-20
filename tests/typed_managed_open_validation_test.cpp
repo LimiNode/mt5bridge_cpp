@@ -395,6 +395,38 @@ void enforces_directional_volume_limits() {
     }
 }
 
+/// \brief Priced execution requires a fresh-source-shaped quote and an explicit mode.
+void priced_execution_modes() {
+    using namespace mt5bridge::dispatch;
+    for (const auto mode : {ManagedExecution::instant}) {
+        for (const auto policy : {ManagedOpenFilling::ioc, ManagedOpenFilling::fok}) {
+            auto value = fixture();
+            value.intent.quantity_domain = ManagedQuantityDomain::nanolots;
+            value.intent.logical_volume = 30000000;
+            value.intent.execution = mode;
+            value.intent.filling = policy;
+            value.supplied.symbol.trade_exemode = static_cast<std::uint32_t>(mode);
+            value.supplied.symbol.filling_mode = 0;
+            value.intent.deviation_points = 0;
+            rejects(value, Status::unsupported_policy, "priced request lacked quote");
+            value.supplied.quote = ManagedQuote{1.19, 1.2, 1};
+            require(candidate(value).broker_volume.units == 3, "priced nanolots lost");
+            auto invalid = value;
+            invalid.supplied.quote->bid = 1.3;
+            rejects(invalid, Status::unsupported_policy, "crossed quote");
+            invalid = value;
+            invalid.intent.deviation_points.reset();
+            rejects(invalid, Status::unsupported_policy, "missing explicit deviation");
+            invalid = value;
+            invalid.supplied.symbol.trade_exemode = 2;
+            rejects(invalid, Status::unsupported_policy, "mode changed");
+        }
+    }
+    auto market = fixture();
+    market.intent.deviation_points = 0;
+    rejects(market, Status::unsupported_policy, "implicit Market price control");
+}
+
 /// \brief Shows copyable diagnostic candidates cannot authenticate edited inputs.
 void candidate_remains_unauthenticated_data() {
     auto value = fixture();
@@ -423,6 +455,7 @@ int main() {
         rejects_missing_account_identity_and_permissions();
         rejects_invalid_symbols();
         enforces_narrow_market_filling_policy();
+        priced_execution_modes();
         rejects_inexact_quantities_and_bounds();
         rejects_overflow_and_binary64_ambiguity();
         enforces_directional_volume_limits();

@@ -179,6 +179,13 @@ SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord>
         snapshot_.requested = binding->logical_volume;
         snapshot_.open = state.open_volume;
         snapshot_.domain = binding->quantity_domain;
+        snapshot_.retcode = 0;
+        if (!record.result_payload.empty()) {
+            const auto code = runtime_.receipt_code(record);
+            if (!code)
+                return snapshot(Status::conflict);
+            snapshot_.retcode = *code;
+        }
         if (!snapshot_.barrier_reached)
             return snapshot(Status::blocked);
         scope = bound_window(record);
@@ -227,7 +234,8 @@ SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord>
 
 SessionSnapshot ManagedSession::close(
     std::uint64_t trade_id, std::uint64_t operation_id, std::uint64_t nanolots,
-    dispatch::ManagedOpenFilling filling) {
+    dispatch::ManagedOpenFilling filling, dispatch::ManagedExecution execution,
+    std::optional<std::uint32_t> deviation_points) {
     const auto previous = recover();
     if (!manager_ || !manager_->state() || chain_.empty() ||
         trade_id != previous.trade_id || !operation_id ||
@@ -239,7 +247,9 @@ SessionSnapshot ManagedSession::close(
         const auto prior = dispatch::decode_typed_managed_open_binding(
             chain_.at(static_cast<std::size_t>(operation_id - 1)).request_payload);
         if (!prior || !prior->close || prior->logical_volume != nanolots ||
-            prior->filling != static_cast<std::uint32_t>(filling))
+            prior->filling != static_cast<std::uint32_t>(filling) ||
+            prior->execution_mode != static_cast<std::uint32_t>(execution) ||
+            prior->deviation_points != deviation_points)
             return snapshot(Status::conflict);
         return previous;
     }
@@ -266,7 +276,8 @@ SessionSnapshot ManagedSession::close(
         const auto side = original->side == 0 ? dispatch::ManagedOpenSide::sell
                                               : dispatch::ManagedOpenSide::buy;
         return prepare({account_, trade_id, operation_id},
-            {account_, original->symbol, side, nanolots, filling, previous.domain}, target);
+            {account_, original->symbol, side, nanolots, filling, previous.domain,
+             execution, deviation_points}, target);
     } catch (const std::exception &) {
         return snapshot(Status::conflict);
     }
@@ -276,10 +287,23 @@ SessionSnapshot ManagedSession::close(
 SessionSnapshot ManagedSession::open(
     std::uint64_t trade_id, const dispatch::TypedManagedOpenIntent &intent) {
     const auto previous = recover();
+    const OperationKey key{account_, trade_id, 1};
+    if (const auto stored = journal_.find(key)) {
+        const auto bound = dispatch::decode_typed_managed_open_binding(stored->request_payload);
+        if (!bound || bound->key.account != intent.account || bound->symbol != intent.symbol ||
+            bound->side != static_cast<std::uint32_t>(intent.side) ||
+            bound->logical_volume != intent.logical_volume ||
+            bound->quantity_domain != intent.quantity_domain ||
+            bound->filling != static_cast<std::uint32_t>(intent.filling) ||
+            bound->execution_mode != static_cast<std::uint32_t>(intent.execution) ||
+            bound->deviation_points != intent.deviation_points)
+            return snapshot(Status::conflict);
+        return previous.trade_id == trade_id ? previous : snapshot(Status::blocked);
+    }
     if (previous.status != Status::idle && previous.status != Status::closed &&
         !(previous.status == Status::rejected && !previous.open))
-        return previous;
-    const OperationKey key{account_, trade_id, 1};
+        return previous.status == Status::filled || previous.status == Status::partial ||
+               previous.status == Status::reconciling ? snapshot(Status::blocked) : previous;
     State initial;
     const auto window = current_window();
     if (intent.account != account_ || !key.valid() ||

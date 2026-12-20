@@ -3,6 +3,7 @@
 /// \file managed_open_capability_collector.hpp
 /// \brief Defines private runtime-owned capability collection, not OPEN admission.
 
+#include "managed_execution_policy.hpp"
 #include <mt5bridge/dispatch/broker_reversal_reconciliation.hpp>
 #include <mt5bridge/dispatch/file_journal_store.hpp>
 #include <mt5bridge/trade/symbol.h>
@@ -47,6 +48,7 @@ enum class ManagedOpenCollectionStatus {
 struct ManagedOpenCapabilityData {
     Mt5AccountInfo account{}; ///< Strictly decoded account identity/permissions.
     Mt5SymbolCapabilities symbol{}; ///< Reported modes and limits, not selected policy.
+    std::optional<dispatch::ManagedQuote> quote; ///< Captured within the account bracket.
     BrokerVolumeNormalization normalization; ///< Derived from runtime symbol step.
     std::uint64_t minimum_units = 0; ///< Exact positive minimum broker numerator.
     std::uint64_t maximum_units = 0; ///< Exact maximum broker numerator.
@@ -60,6 +62,17 @@ struct ManagedOpenCapabilityData {
     std::uint64_t position_identifier = 0; ///< Populated only for an isolated position.
     std::uint64_t position_ticket = 0; ///< Current request target, not its stable identifier.
     std::uint64_t position_side = 0; ///< BUY/SELL when the symbol has exactly one position.
+
+    /// \brief A retained sample must satisfy both the tick and local collection deadlines.
+    bool quote_current() const {
+        if (symbol.trade_exemode == 2)
+            return !quote;
+        using namespace std::chrono;
+        const auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        return quote && quote->valid() && now > 0 &&
+               quote->time_msc <= static_cast<std::uint64_t>(now) &&
+               static_cast<std::uint64_t>(now) - quote->time_msc <= 2000;
+    }
 };
 
 struct ManagedOpenCollectionResult;

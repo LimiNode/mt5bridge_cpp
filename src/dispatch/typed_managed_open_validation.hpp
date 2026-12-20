@@ -3,6 +3,7 @@
 /// \file typed_managed_open_validation.hpp
 /// \brief Checks supplied OPEN quantities and policy without granting authority.
 
+#include "managed_execution_policy.hpp"
 #include "managed_opening_quantity_contract.hpp"
 #include <mt5bridge/dispatch/broker_reversal_reconciliation.hpp>
 #include <mt5bridge/reconciliation/graph.hpp>
@@ -17,9 +18,6 @@ namespace mt5bridge::dispatch {
 /// \brief The only order sides representable by the narrow OPEN intent.
 enum class ManagedOpenSide { unspecified = -1, buy = 0, sell = 1 };
 
-/// \brief Explicit market-execution policies; values are ORDER_FILLING enums.
-enum class ManagedOpenFilling { unspecified = -1, fok = 0, ioc = 1 };
-
 /// \brief Desired OPEN in an explicit unit domain, not dispatch authority.
 struct TypedManagedOpenIntent {
     AccountKey account; ///< Desired server/login scope.
@@ -28,6 +26,8 @@ struct TypedManagedOpenIntent {
     std::uint64_t logical_volume = 0; ///< Exact units of quantity_domain.
     ManagedOpenFilling filling = ManagedOpenFilling::unspecified; ///< No default.
     ManagedQuantityDomain quantity_domain = ManagedQuantityDomain::whole_lots;
+    ManagedExecution execution = ManagedExecution::market; ///< Expected mode; never auto-selected.
+    std::optional<std::uint32_t> deviation_points; ///< Explicit zero differs from absent.
 };
 
 /// \brief Unauthenticated inputs used only for pure consistency checks.
@@ -38,6 +38,7 @@ struct SuppliedManagedOpenMetadata {
     AccountKey symbol_account; ///< Claimed account scope of symbol metadata.
     Mt5SymbolCapabilities symbol{}; ///< Supplied symbol policy and limits.
     BrokerVolumeNormalization normalization; ///< Explicit decimal step domain.
+    std::optional<ManagedQuote> quote; ///< Supplied only for priced execution.
     std::optional<double> directional_volume; ///< Claimed complete same-side
         ///< positions/orders aggregate in lots; required for a positive limit.
 };
@@ -60,7 +61,7 @@ enum class ManagedOpenValidationStatus {
 /// no request JSON, journal binding, DispatchPermit or implicit OPEN admission.
 struct ManagedOpenCandidate {
     TypedManagedOpenIntent intent; ///< Retained desired values, not source proof.
-    BrokerVolume broker_volume; ///< Canonical whole-lot volume/step conversion.
+    BrokerVolume broker_volume; ///< Canonical volume/step conversion.
 };
 
 /// \brief Returns either a numeric candidate or a precise validation failure.
@@ -69,8 +70,8 @@ struct ManagedOpenValidationResult {
     std::optional<ManagedOpenCandidate> candidate; ///< Present only on success.
 };
 
-/// \brief Validates supplied values for market-execution BUY/SELL FOK/IOC only.
-/// \param intent Desired whole-lot quantity and explicit policy.
+/// \brief Validates supplied BUY/SELL policy and quantities without runtime authority.
+/// \param intent Desired quantity and explicit policy.
 /// \param supplied Unauthenticated account/symbol/aggregate values.
 /// \return Consistent candidate or rejection; no durable or broker side effects.
 /// \warning Does not check lease/freshness, netting exposure, sessions, source

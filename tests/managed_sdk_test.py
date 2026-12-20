@@ -89,6 +89,43 @@ def lifecycle(exe, dll, home):
             raise AssertionError(output)
 
 
+def demo_harness(dll, home):
+    """Run the opt-in harness exclusively under the isolated fake module."""
+    script = Path(__file__).resolve().parents[1] / "examples" / "managed_demo_smoke.py"
+    confirm = "--confirm-one-demo-round-trip"
+
+    def run(root, *flags, scenario="ok", expect=0):
+        journal = Path(root, "journal")
+        journal.mkdir(exist_ok=True)
+        command = [sys.executable, script, "--dll", Path(dll).resolve(), "--journal", journal,
+                   "--server", "Manager-Demo", "--login", "424242", "--symbol", "EURUSD",
+                   "--wait", "2", *flags]
+        result = subprocess.run(command, env=environment(home, root, scenario),
+                                capture_output=True, timeout=15, text=True, errors="replace")
+        print(flags, result.stdout, result.stderr, flush=True)
+        if result.returncode != expect:
+            raise AssertionError((scenario, flags, result.stdout, result.stderr))
+
+    with tempfile.TemporaryDirectory() as root:
+        run(root)
+        if Path(root, "calls.txt").exists():
+            raise AssertionError("inspection sent an order")
+        run(root, confirm)
+        run(root, "--observe")
+        run(root, confirm, expect=1)
+        book = json.loads(Path(root, "broker.json").read_text())
+        if book["positions"] or book["orders"] or book["requests"] != [
+                dict(action=1, type=0, type_filling=0, symbol="EURUSD", volume=0.01),
+                dict(action=1, type=1, type_filling=0, symbol="EURUSD", volume=0.01, position=7110)]:
+            raise AssertionError(book)
+    for scenario in ("real", "contest", "account", "denied", "quarter", "exposure", "none"):
+        with tempfile.TemporaryDirectory() as root:
+            run(root, confirm, scenario=scenario, expect=1)
+            log = Path(root, "calls.txt")
+            if (log.read_text().splitlines() if log.exists() else []) != (["1"] if scenario == "none" else []):
+                raise AssertionError(("unsafe smoke", scenario))
+
+
 def installed(build, config, home, generator, platform):
     """Use the package export, not the source build tree or private targets."""
     with tempfile.TemporaryDirectory() as root:
@@ -107,6 +144,7 @@ def installed(build, config, home, generator, platform):
         dll = prefix / "bin" / "mt5_bridge.dll"
         example(exe, dll, home)
         lifecycle(exe, dll, home)
+        demo_harness(dll, home)
 
 
 if __name__ == "__main__":

@@ -96,3 +96,39 @@ borrowed during calls; all outputs belong to the caller. Copy thread-local
 `mt5bridge_last_error()` text before another bridge call. See the
 [C contract](../include/mt5bridge/trade/manager.h). There is no cross-CRT
 allocation, Python object, C++ callback or opaque function context to free.
+
+## Optional terminal qualification
+
+The [smoke harness](../examples/managed_demo_smoke.py) uses the matching
+64-bit CPython 3.11 and the V1 table. Use a trusted DLL, the official
+MetaTrader5 package and an already selected DEMO account. No login or
+password is set by the harness. Do not select the test module on a broker
+machine. The separate installed-SDK test runs this harness only against the
+file-backed fake.
+
+Read-only inspection from the repository root (sample placeholders):
+
+```powershell
+py -3.11 examples/managed_demo_smoke.py --dll C:\sdk\bin\mt5_bridge.dll --server Your-Demo --login 123456 --symbol EURUSD
+```
+
+It reports the observed identity, execution, filling mask, volume grid and
+preflight duration. This is diagnostic timing, **not** a broker latency SLA.
+The native collector repeats strict permission, freshness and inventory
+checks; the host probe grants no authority. The smoke accepts only full
+Market Execution and an exact 0.01-lot step multiple. FOK is preferred
+over IOC. Test another symbol by inspecting it first, never by increasing
+volume or changing accounts automatically.
+
+For observation-only recovery add `--journal C:\stable\account --observe`.
+The shared directory must already exist and must be the same for every
+cooperating process. Never point a second invocation at a fresh directory
+to bypass a durable trade. Only following explicit approval for that pinned
+DEMO account and symbol, the mutually exclusive
+`--confirm-one-demo-round-trip` option starts one 0.01-lot BUY in an empty
+session. The only possible reduction is one CLOSE of the same freshly
+confirmed position and amount. A partial, rejection, changed identity or
+timeout never causes resubmission. Use observation-only recovery and
+inspect the broker and journal if interrupted. An unresolved execution can
+leave real **demo** exposure requiring manual supervision.
+No live-account operation is permitted.

@@ -532,6 +532,10 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
                          "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}")
         set_tests_properties(mt5bridge_managed_session PROPERTIES TIMEOUT 150)
+        add_test(NAME mt5bridge_managed_order_first
+                 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
+                         "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" order-first)
+        set_tests_properties(mt5bridge_managed_order_first PROPERTIES TIMEOUT 150)
         add_test(NAME mt5bridge_managed_evidence
                  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
                          "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" evidence)

@@ -21,6 +21,11 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
 bool isolated_open_evidence(const OperationRecord &record, const ObservationBatch &batch,
                             std::uint64_t position_id, std::uint64_t executed);
 
+/// \brief Prove a first fill or an explicit terminal zero from one complete account sample.
+std::optional<OpeningObservation> observe_opening_order(
+    const OperationRecord &record, const ObservationBatch &batch,
+    std::int64_t observed_through, bool historical = false);
+
 /// \brief Fenced publication and reload in one manager-owned durable namespace.
 class ManagedOwnership final {
 public:

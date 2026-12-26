@@ -295,6 +295,11 @@ and does not automatically retry uncertain operations. Session startup and
 broker submission require a pinned DEMO account. There is no live-account
 or general-purpose order entry point.
 
+For a validated OPEN receipt with an order but no deal, V1 reports OPENING
+and observes that order across restarts. The order ticket is not a fill.
+Until history proves execution or terminal cancellation/expiry, a new OPEN,
+CLOSE and cancellation of the unfilled order are unavailable.
+
 Catch `mt5bridge::ManagerError` for the V1 call code and diagnostic text.
 After a worker failure, `snapshot()` throws with optional historical context
 in `last_snapshot()`. It does not report a broker rejection or allow a retry.

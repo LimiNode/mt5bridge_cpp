@@ -142,6 +142,35 @@ void closed_market(TradeManager &manager, bool rejected, bool restart) {
             s.command_status == s.status, "duplicate command outcome lost");
 }
 
+/// \brief The order remains a receipt identity; only history can supply a deal.
+void order_first(TradeManager &manager, bool filled) {
+    const auto check = [&] {
+        const auto s = manager.snapshot();
+        require(s.trade_id == 7 && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
+                s.barrier_reached && s.order_ticket == 7010 && s.retcode == 10008,
+                "lost original order-only receipt");
+        if (filled) {
+            require(s.status == MT5_MANAGER_FILLED && s.certainty == MT5_MANAGER_CONFIRMED &&
+                    !s.needs_reconciliation && s.trade_state == MT5_MANAGER_HOLDING &&
+                    s.deal_ticket == 7011 && s.position_identifier == 7010 && s.position_ticket &&
+                    s.open_nanolots == 30000000 && s.executed_nanolots == 30000000 &&
+                    !s.pending_nanolots, "observed execution did not settle");
+        } else {
+            require(s.status == MT5_MANAGER_RECONCILING && s.certainty == MT5_MANAGER_UNCERTAIN &&
+                    s.needs_reconciliation && s.trade_state == MT5_MANAGER_OPENING &&
+                    !s.deal_ticket && !s.position_ticket && !s.position_identifier &&
+                    !s.open_nanolots && !s.executed_nanolots && s.pending_nanolots == 30000000,
+                    "order-only receipt was treated as execution");
+        }
+    };
+    if (filled) {
+        until([&] { return manager.snapshot().status == MT5_MANAGER_FILLED; });
+        check();
+    }
+    await(manager, open_one(manager));
+    check();
+}
+
 /// \brief The local command outcome must not borrow a different operation's broker status.
 void command_outcomes(TradeManager &manager, const std::wstring &action) {
     const DealPolicy entry{ExecutionMode::exchange, FillingPolicy::return_order, {}};
@@ -327,6 +356,9 @@ int wmain(int argc, wchar_t **argv) try {
         auto manager = client.start_trade_manager(options);
         closed_market(manager, action == L"rejected" || action == L"restart-rejected",
                       action.find(L"restart-") == 0);
+    } else if (action == L"placed" || action == L"first-execution") {
+        auto manager = client.start_trade_manager(options);
+        order_first(manager, action == L"first-execution");
     } else if (action == L"events") {
         events(client, options);
     } else if (action == L"stop-race") {

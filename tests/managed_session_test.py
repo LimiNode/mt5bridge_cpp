@@ -141,6 +141,129 @@ def quantities():
             audit(root, 1)
 
 
+def order_first():
+    """The broker's order is immutable; only fresh complete history can add a deal."""
+    action = "nano:30000000"
+    late = T0 + 2 * DAY
+    with tempfile.TemporaryDirectory() as root:
+        row = child(root, action, "placed", at=T0)[-1]
+        check(row[0] == "reconciling" and row[-2:] == ["10008", "1"], row)
+        check(child(root, "recover", at=T0)[-1] == row)
+        for operation in (action, "close:2:10000000", "cancel:2", "next:10000000"):
+            check(child(root, operation, at=late)[0][0] in ("blocked", "reconciling"))
+        path, = Path(root, "journal").glob("op-*.bin")
+        before = path.read_bytes()
+        check(struct.unpack_from("<I", before, 8) == (11,))
+        start = before.index(b'{"retcode":')
+        echo = before[start:before.index(b"}}", start) + 2]
+        check(json.loads(echo)["deal"] == 0 and json.loads(echo)["order"] == 7010)
+        filled = child(root, "recover", "first-execution", at=late)[-1]
+        check(filled[0] == "filled" and filled[4:7] == ["30000000", "30000000", "0"], filled)
+        check(echo in path.read_bytes() and child(root, action, at=late)[-1] == filled)
+        check(child(root, "forge-proof", at=late)[-1] == filled)
+        audit(root, 1)
+        check(child(root, "close:2:30000000", at=late)[-1][0] == "closed")
+        audit(root, 2)
+
+    for boundary in (9, 10, 11, 12, 13, "opening:fact", "opening:prepare", "opening:publish"):
+        with tempfile.TemporaryDirectory() as root:
+            child(root, action, "placed-split", revision=boundary, crash=True, at=T0)
+            # Revision 12 has entered reconciliation but has no proof yet.
+            first = "forge-proof" if boundary == 12 else "recover"
+            for operation in (first, action):
+                row = child(root, operation, "reverse", at=late)[-1]
+                check(row[0] == "filled" and row[4:6] == ["30000000", "30000000"], boundary, row)
+                audit(root, 1)
+
+    with tempfile.TemporaryDirectory() as root:
+        policy = dict(mode=3, filling=2)
+        partial = child(root, action, "placed-partial", at=T0, **policy)[-1]
+        check(partial[0] == "partial" and partial[4:8] == ["10000000", "10000000", "20000000", "10008"],
+              partial)
+        expanded = child(root, "recover", "late-return", at=late, **policy)[-1]
+        check(expanded[0] == "partial" and expanded[4:7] == ["20000000", "20000000", "10000000"],
+              expanded)
+        audit(root, 1)
+        for operation in ("cancel:2", "recover"):
+            result = child(root, operation, at=late, **policy)[-1]
+            check(result[0] == "cancelled" and result[5:7] == ["20000000", "0"], result)
+            audit(root, 2)
+
+    for scenario in ("placed-timeout", "placed-echo", "placed-external",
+                     "placed-volume", "placed-overfill"):
+        with tempfile.TemporaryDirectory() as root:
+            child(root, action, scenario, at=T0)
+            row = child(root, action, at=late)[-1]
+            check(row[0] == "reconciling" and row[4:6] == ["0", "0"], row)
+            audit(root, 1)
+
+    with tempfile.TemporaryDirectory() as root:
+        child(root, action, "placed-done", revision=10, crash=True, at=T0)
+        path, = Path(root, "journal").glob("op-*.bin")
+        pending = path.read_bytes()
+        book = Path(root, "broker.json")
+        baseline = book.read_text()
+        foreign = child(root, "recover", "account", at=T0)[-1]
+        check(foreign[0] in ("conflict", "reconciling", "unavailable") and
+              foreign[5] == "0" and path.read_bytes() == pending, foreign)
+        for scenario in ("foreign-order", "entry-missing", "inout", "external", "extra", "late"):
+            result = child(root, "recover", scenario, at=T0)[-1]
+            check(result[0] == "reconciling" and path.read_bytes() == pending, scenario, result)
+        future = json.loads(baseline)
+        future["history"][0]["time_done_msc"] = T0 + 1
+        book.write_text(json.dumps(future))
+        check(child(root, "recover", at=T0)[-1][0] == "reconciling" and path.read_bytes() == pending)
+        for collection, fields in (
+                ("deals", dict(order=123)), ("deals", dict(position_id=888)),
+                ("deals", dict(type=1)), ("deals", dict(symbol="GBPUSD")),
+                ("deals", dict(volume=0.04)), ("deals", dict(volume=0.015)),
+                ("deals", dict(time_msc=T0 - 1)), ("deals", dict(time_msc=T0 + 1)),
+                ("history", dict(time_setup_msc=T0 - DAY - 1)),
+                ("history", dict(volume_initial=0.04)), ("history", dict(type_filling=2))):
+            data = json.loads(baseline)
+            data[collection][0].update(fields)
+            book.write_text(json.dumps(data))
+            result = child(root, "recover", at=late)[-1]
+            check(result[0] == "reconciling" and path.read_bytes() == pending, fields, result)
+        book.write_text(baseline)
+        child(root, "recover", revision=13, crash=True, at=late)
+        proof = path.read_bytes()
+        check(proof != pending)
+        data = json.loads(baseline)
+        data["deals"][0]["ticket"] += 1
+        book.write_text(json.dumps(data))
+        check(child(root, "recover", at=late)[-1][5] == "0")
+        book.write_text(baseline)
+        check(child(root, action, at=late)[-1][0] == "filled")
+        audit(root, 1)
+
+    for state, reused in ((None, False), (2, False), (4, False), (6, False), (2, True)):
+        with tempfile.TemporaryDirectory() as root:
+            # Keep even the setup, price policy and exact volume indistinguishable.
+            child(root, action, "placed", at=late if reused else T0)
+            book = Path(root, "broker.json")
+            data = json.loads(book.read_text())
+            order = data["orders"].pop()
+            if state is not None:
+                data["history"].append(dict(order, state=state, time_done_msc=late))
+            book.write_text(json.dumps(data))
+            for operation in ("recover", action):
+                row = child(root, operation, at=late)[-1]
+                expected = "cancelled" if state in (2, 6) else "reconciling"
+                check(row[0] == expected and row[4:6] == ["0", "0"] and row[-2] == "10008", row)
+                audit(root, 1)
+            if reused:
+                for operation in ("next:30000000", "recover"):
+                    row = child(root, operation, "placed-reused", at=late)[-1]
+                    check(row[:3] == ["reconciling", "8", "1"], row)
+                audit(root, 2)
+            elif expected == "cancelled":
+                for operation in ("next:10000000", "recover"):
+                    row = child(root, operation, at=late)[-1]
+                    check(row[:3] == ["filled", "8", "1"], row)
+                audit(root, 2)
+
+
 def journal_formats():
     """Rewrite individual fields without relying on a checksum failure."""
     header = struct.Struct("<8sIQQ")
@@ -187,6 +310,31 @@ def journal_formats():
         check(child(root, "close:2:10000000")[-1][0] == "closed")
         check(child(root, "recover")[-1][:3] == ["rejected", "8", "1"])
         audit(root, 3)
+
+    with tempfile.TemporaryDirectory() as root:
+        action = "nano:30000000"
+        check(child(root, action, "placed-split", at=T0)[-1][0] == "filled")
+        path, data = image(root, 11)
+        proof = struct.Struct("<IQQQqq")
+        anchor = proof.unpack_from(data, len(data) - proof.size)
+        check(anchor == (1, 7011, 7010, 10000000, T0, T0), anchor)
+        cases = [(12, data), (8, data[:-proof.size]), (11, data[:-1]),
+                 (11, data.replace(b'"retcode": 10008', b'"retcode": 10012')),
+                 (11, data.replace(b'"order": 7010', b'"order": 7020', 1))]
+        for field, value in ((0, 99), (0, 0), (1, 0), (1, 7012), (2, 7015),
+                             (3, 0), (3, 20000000), (4, T0 - 1), (5, T0 + 1)):
+            changed = list(anchor)
+            changed[field] = value
+            cases.append((11, data[:-proof.size] + proof.pack(*changed)))
+        for index, (outer, altered) in enumerate(cases):
+            check(outer != 11 or data != altered, "unchanged v11 fixture", index)
+            path.write_bytes(frame(outer, altered))
+            result = child(root, "recover", at=T0 + DAY)[-1]
+            check(result[0] in ("failed", "conflict"), index, result)
+            audit(root, 1)
+        path.write_bytes(frame(11, data))
+        check(child(root, action, at=T0 + DAY)[-1][0] == "filled")
+        audit(root, 1)
 
     for version in (8, 9, 10):
         with tempfile.TemporaryDirectory() as root:
@@ -711,6 +859,9 @@ def execution(mode, deviation):
 
 
 if __name__ == "__main__":
+    if sys.argv[3:] == ["order-first"]:
+        order_first()
+        sys.exit(0)
     if sys.argv[3:] == ["cancel"]:
         cancellation_matrix()
         sys.exit(0)

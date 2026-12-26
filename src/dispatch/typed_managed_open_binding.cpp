@@ -394,7 +394,7 @@ bool matches_return_source(const TypedManagedOpenBinding &remove, const Operatio
     if (!remove.cancel || source.key.account != remove.key.account ||
         source.key.trade_id != remove.key.trade_id ||
         source.key.operation_id != remove.key.operation_id - 1 ||
-        !source.reconciliation_descriptor || source.reconciliation_bindings.size() != 2 ||
+        !source.reconciliation_descriptor || !source.deal_anchor() ||
         source.reconciliation_bindings[0].correlation_id != 1 ||
         source.reconciliation_bindings[0].broker_ticket != remove.cancel->order ||
         source.result_source_revision != remove.cancel->result_revision ||
@@ -427,6 +427,8 @@ bool typed_managed_open_record_valid(const OperationRecord &record) {
     if (record.remainder_final && (binding->quantity_domain != ManagedQuantityDomain::nanolots ||
                                    (binding->filling != 1 && binding->filling != 2)))
         return false;
+    if (record.order_first && binding->quantity_domain != ManagedQuantityDomain::nanolots)
+        return false;
     if (!record.reconciliation_descriptor)
         return true;
     const auto &descriptor = *record.reconciliation_descriptor;
@@ -457,7 +459,7 @@ bool typed_open_source_available(const OperationRecord &record) {
         record.journal_state != JournalState::reconciling ||
         record.operation_kind != OperationKind::open || !record.result_source_revision ||
         record.result_payload.empty() || !record.reconciliation_descriptor ||
-        record.reconciliation_bindings.size() != 2 ||
+        !record.deal_anchor() ||
         (record.operation_state != OperationState::reconciling &&
          record.operation_state != OperationState::partially_filled &&
          record.operation_state != OperationState::filled))

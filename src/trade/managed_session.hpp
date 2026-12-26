@@ -141,6 +141,8 @@ private:
     bool reconcile_return_parent();
     /// \brief Reconciles only the bound operation, never re-enters recovery.
     SessionSnapshot observe_current();
+    /// \brief Fences a first observation separately from the immutable accepted receipt.
+    bool resolve_order_first(const OperationRecord &record);
     /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.
     SessionSnapshot submit(const OperationRecord &prepared);
     /// \brief Mirrors committed facts without synthesizing sends or broker fills.

@@ -106,6 +106,11 @@ Python, Jansson, or an import library. The plain C declarations are available
 in `mt5bridge/abi.h`; market-data and trade POD contracts are grouped under
 the `mt5bridge/market.h` and `mt5bridge/trade.h` umbrellas.
 
+Move-assign a live client only on its initialization thread. Assignment shuts
+down the destination before transferring the source. A wrong thread or failed
+shutdown throws `std::runtime_error` and retains both clients' ownership;
+move assignment is no longer `noexcept`. Self-assignment is a no-op.
+
 See the `examples` directory for runnable DLL-loading examples and
 [`docs/architecture.md`](docs/architecture.md) for the layering and migration
 plan. Development rules adapted from the PVS-Studio review of bloated

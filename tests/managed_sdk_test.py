@@ -57,6 +57,21 @@ def example(exe, dll, home):
 
 def lifecycle(exe, dll, home):
     runner = Path(exe).with_name("managed_sdk_lifecycle.exe")
+    for action in ("replace", "shutdown-error"):
+        with tempfile.TemporaryDirectory() as root:
+            child(runner, dll, home, root, action, action)
+    for scenario in ("closed", "closed-short", "closed-with-deal"):
+        with tempfile.TemporaryDirectory() as root:
+            action = "rejected" if scenario == "closed" else "uncertain"
+            child(runner, dll, home, root, action, scenario)
+            # A second process can now trade, but must recover the original outcome.
+            child(runner, dll, home, root, "restart-" + action, "ok")
+            book = json.loads(Path(root, "broker.json").read_text())
+            if (Path(root, "calls.txt").read_text().splitlines() != ["1"] or
+                    book != dict(requests=[dict(action=1, type=0, type_filling=1,
+                                                symbol="EURUSD", volume=0.03)],
+                                 positions=[], orders=[], history=[], deals=[])):
+                raise AssertionError((scenario, book))
     for action in ("stop", "destroy", "shutdown", "events", "late", "reinitialize", "stop-race"):
         with tempfile.TemporaryDirectory() as root:
             if action == "late":

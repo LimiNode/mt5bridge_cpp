@@ -57,6 +57,78 @@ void await(TradeManager &manager, std::uint64_t id) {
     });
 }
 
+/// \brief Exercise real DLL shutdown, not just the loader's moved-from flags.
+void replacement(Client &client, const wchar_t *path, const std::filesystem::path &root, bool fail) {
+    Client incoming(path);
+    if (fail) {
+        refuses([&] { client = std::move(incoming); });
+        require(std::filesystem::exists(root / "shutdown.called") && client.loaded() &&
+                incoming.loaded(), "shutdown failure lost a handle");
+        refuses([&] { incoming.initialize(); });
+        return;
+    }
+    Client &alias = client;
+    client = std::move(alias);
+    require(client.loaded() && client.account_info().login == 424242, "self-move shut down runtime");
+    client = std::move(incoming);
+    require(client.loaded() && !incoming.loaded(), "initialized destination ignored replacement");
+    refuses([&] { (void)client.account_info(); });
+    refuses([&] { incoming.initialize(); });
+    client.initialize();
+    incoming.load(path);
+    unsigned refused = 0;
+    std::thread wrong_owner([&] {
+        try {
+            client = std::move(incoming);
+        } catch (const std::runtime_error &) {
+            ++refused;
+        }
+        try {
+            incoming = std::move(client);
+        } catch (const std::runtime_error &) {
+            ++refused;
+        }
+    });
+    wrong_owner.join();
+    require(refused == 2 && incoming.loaded() && client.account_info().login == 424242,
+            "wrong thread replaced runtime");
+    incoming = std::move(client);
+    require(!client.loaded() && incoming.account_info().login == 424242, "lost active source");
+    client.load(path);
+    refuses([&] { client.initialize(); });
+    incoming.shutdown();
+}
+
+/// \brief Check durable evidence before and after the same typed intent is replayed.
+void closed_market(TradeManager &manager, bool rejected, bool restart) {
+    const auto check = [&] {
+        const auto s = manager.snapshot();
+        require(s.trade_id == 7 && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
+                s.barrier_reached && !s.executed_nanolots && !s.open_nanolots && !s.position_ticket &&
+                !s.position_identifier && !s.order_ticket && !s.deal_ticket,
+                "market closed invented execution or ownership");
+        if (rejected) {
+            require(s.status == MT5_MANAGER_REJECTED && s.retcode == 10018 &&
+                    s.trade_state == MT5_MANAGER_FLAT && !s.pending_nanolots &&
+                    s.certainty == MT5_MANAGER_CONFIRMED && !s.needs_reconciliation,
+                    "lost confirmed MARKET_CLOSED");
+        } else {
+            require(s.status == MT5_MANAGER_RECONCILING && s.certainty == MT5_MANAGER_UNCERTAIN &&
+                    s.needs_reconciliation && !s.retcode, "untrustworthy rejection became certain");
+        }
+    };
+    if (restart) {
+        check();
+        await(manager, manager.refresh());
+        check();
+    }
+    await(manager, open_one(manager));
+    check();
+    const auto s = manager.snapshot();
+    require(s.command_trade_id == 7 && s.command_operation_id == 1 &&
+            s.command_status == s.status, "duplicate command outcome lost");
+}
+
 /// \brief The local command outcome must not borrow a different operation's broker status.
 void command_outcomes(TradeManager &manager, const std::wstring &action) {
     const DealPolicy entry{ExecutionMode::exchange, FillingPolicy::return_order, {}};
@@ -234,7 +306,14 @@ int wmain(int argc, wchar_t **argv) try {
     std::ifstream(root / ("fake-session-" + std::to_string(GetCurrentProcessId()))) >> proof;
     require(proof == "test-only", "test module missing");
     const TradeManagerOptions options{"Manager-Demo", 424242, (root / "journal").u8string(), 2};
-    if (action == L"events") {
+    if (action == L"replace" || action == L"shutdown-error") {
+        replacement(client, argv[1], root, action == L"shutdown-error");
+    } else if (action == L"rejected" || action == L"uncertain" ||
+               action == L"restart-rejected" || action == L"restart-uncertain") {
+        auto manager = client.start_trade_manager(options);
+        closed_market(manager, action == L"rejected" || action == L"restart-rejected",
+                      action.find(L"restart-") == 0);
+    } else if (action == L"events") {
         events(client, options);
     } else if (action == L"stop-race") {
         stop_race(client, options, root);

@@ -10,7 +10,7 @@
 #include "observation_buffers.hpp"
 #include "python_ref.hpp"
 #include "runtime_entry.hpp"
-#include "typed_managed_open_request.hpp"
+#include "canonical_managed_request.hpp"
 
 #include <memory>
 #include <stdexcept>
@@ -18,7 +18,7 @@
 
 namespace mt5bridge::trade::detail {
 
-bool typed_managed_open_decodes_in_runtime(const OperationRecord &record,
+bool managed_request_decodes_in_runtime(const OperationRecord &record,
                                          std::uint64_t generation) {
     return runtime::with_trade_runtime(generation, [&] {
         runtime::PyRef mapping(runtime::decode_dispatch_request(record));

@@ -5,7 +5,7 @@
 #include "python_dispatch_transport.hpp"
 #include "private_owner_loop.hpp"
 #include "private_trade_manager.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 
 #include "python_ref.hpp"
 
@@ -762,7 +762,7 @@ void test_typed_manager_gate(PyObject *module, const std::filesystem::path &root
         WindowsFileJournalStore store(root / ("typed-gate-" + std::to_string(scenario)));
         WindowsSingleWriterLease lease(store.directory(), operation_account);
         require(store.ready() && lease.ready(), "typed gate store/lease unavailable");
-        TypedManagedOpenBinding binding;
+        ManagedRequestBinding binding;
         binding.key = key;
         binding.symbol = "EURUSD";
         binding.logical_volume = 1;
@@ -778,10 +778,10 @@ void test_typed_manager_gate(PyObject *module, const std::filesystem::path &root
         binding.source_directory = lease.directory().u8string();
         binding.source_fencing_token = *lease.held_fencing_token(operation_account);
         binding.source_runtime_generation = 1;
-        const auto json = canonical_managed_open_json(binding);
+        const auto json = canonical_managed_request_json(binding);
         require(json.has_value(), "typed gate JSON fixture invalid");
         binding.request_json = *json;
-        const auto payload = encode_typed_managed_open_binding(binding);
+        const auto payload = encode_managed_request_binding(binding);
         require(payload.has_value(), "typed gate envelope fixture invalid");
 
         const auto observed = empty_batch(operation_account, window);

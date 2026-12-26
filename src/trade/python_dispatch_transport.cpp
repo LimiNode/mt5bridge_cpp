@@ -10,7 +10,7 @@
 #include "managed_open_capability_collector.hpp"
 #include "python_ref.hpp"
 #include "python_fields.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 #include "managed_opening_quantity_contract.hpp"
 #include "managed_quantity.hpp"
 
@@ -338,7 +338,7 @@ bool accepted_order_only(const OperationRecord &record, const ValidatedResultFie
         !fields.order || fields.deal || fields.external ||
         (fields.retcode != 10008 && fields.retcode != 10009))
         return false;
-    const auto intent = dispatch::decode_typed_managed_open_binding(record.request_payload);
+    const auto intent = dispatch::decode_managed_request_binding(record.request_payload);
     if (!intent || intent->quantity_domain != dispatch::ManagedQuantityDomain::nanolots)
         return false;
     if (fields.volume == 0)
@@ -484,10 +484,10 @@ PyObject *decode_dispatch_request(const OperationRecord &record) {
         if (!valid_request_payload_encoding(record.request_encoding))
             return nullptr;
         const auto binding = typed
-            ? dispatch::decode_typed_managed_open_binding(record.request_payload)
-            : std::optional<dispatch::TypedManagedOpenBinding>{};
+            ? dispatch::decode_managed_request_binding(record.request_payload)
+            : std::optional<dispatch::ManagedRequestBinding>{};
         if (typed && (!binding || !record.valid() ||
-                      !dispatch::typed_managed_open_record_valid(record))) {
+                      !dispatch::managed_request_record_valid(record))) {
             PyErr_Clear();
             return nullptr;
         }
@@ -585,7 +585,7 @@ std::optional<AccountKey> Mt5PythonAccountProbe::current_account() {
 BackendCallResult Mt5PythonDispatchTransport::submit_once(const OperationRecord &record) {
     if (!mt5_ || !record.key.valid() || record.request_payload.empty() ||
         record.request_encoding != RequestPayloadEncoding::opaque ||
-        dispatch::is_typed_managed_open_payload(record.request_payload) ||
+        dispatch::is_managed_request_payload(record.request_payload) ||
         record.request_payload.size() > static_cast<std::size_t>(PY_SSIZE_T_MAX))
         return transport_failure();
     return submit_checked(record, nullptr);

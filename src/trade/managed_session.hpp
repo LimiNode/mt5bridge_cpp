@@ -6,7 +6,7 @@
 #include "private_trade_manager.hpp"
 #include "managed_ownership.hpp"
 #include "managed_runtime.hpp"
-#include "typed_managed_open_request.hpp"
+#include "canonical_managed_request.hpp"
 #include <mt5bridge/trade/manager.h>
 
 #include <functional>

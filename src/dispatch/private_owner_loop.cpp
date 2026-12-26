@@ -2,7 +2,7 @@
 /// \brief Implements the private startup and recovery owner-loop coordinator.
 
 #include "private_owner_loop.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -76,7 +76,7 @@ PrivateOwnerLoopStepResult PrivateOwnerLoop::step() {
 }
 
 PrivateOwnerLoopIntentResult PrivateOwnerLoop::intent_admission(
-    const OperationKey &key, const TypedManagedOpenBinding *removal) {
+    const OperationKey &key, const ManagedRequestBinding *removal) {
     if (!ready())
         return {PrivateOwnerLoopIntentStatus::not_ready};
     if (!key.valid() || key.account != account_)
@@ -155,7 +155,7 @@ bool PrivateOwnerLoop::blocks_scope(const RecoveredOperation &operation) const {
         const auto child = journal_.find({account_, record.key.trade_id, record.key.operation_id + 1});
         if (child && child->request_encoding == RequestPayloadEncoding::typed_managed_cancel &&
             OperationRecoveryCoordinator::classify(*child) != OperationRecoveryAction::terminal) {
-            const auto removal = decode_typed_managed_open_binding(child->request_payload);
+            const auto removal = decode_managed_request_binding(child->request_payload);
             if (removal && removal->cancel &&
                 (removal->cancel->executed == record.settled_volume ||
                  journal_at_least_dispatching(child->journal_state)) &&

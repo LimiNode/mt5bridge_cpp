@@ -3,7 +3,7 @@
 /// \file reconciliation/worker.hpp
 /// \brief Defines the caller-driven bounded reconciliation worker.
 
-#include "coordinator.hpp"
+#include "observation_coordinator.hpp"
 
 #include <cstdint>
 #include <optional>

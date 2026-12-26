@@ -171,6 +171,8 @@ if(BUILD_TESTING)
              COMMAND mt5bridge_dispatch_journal_test)
     add_executable(mt5bridge_file_journal_store_test
                    tests/file_journal_store_test.cpp)
+    target_include_directories(mt5bridge_file_journal_store_test PRIVATE
+                               ${PROJECT_SOURCE_DIR}/src/dispatch)
     target_link_libraries(mt5bridge_file_journal_store_test PRIVATE
                           mt5bridge::client mt5bridge::journal)
     add_test(NAME mt5bridge_file_journal_store

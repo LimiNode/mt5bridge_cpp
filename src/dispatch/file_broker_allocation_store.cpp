@@ -29,19 +29,6 @@ constexpr std::size_t kMaxRecordBytes = kEnvelopeBytes + kMaxBodyBytes;
 
 using namespace file_store_support;
 
-void append_volume(std::vector<std::uint8_t> &bytes, const BrokerVolume &volume) {
-    append_u64(bytes, volume.units);
-    append_u32(bytes, volume.scale);
-    append_u64(bytes, volume.step_units);
-}
-
-bool read_volume(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
-                 BrokerVolume &volume) {
-    return read_u64(bytes, offset, volume.units) &&
-           read_u32(bytes, offset, volume.scale) &&
-           read_u64(bytes, offset, volume.step_units);
-}
-
 void append_provenance(std::vector<std::uint8_t> &bytes,
                        const BrokerReversalProvenance &provenance) {
     append_u64(bytes, provenance.graph_instance_id);
@@ -77,10 +64,10 @@ std::optional<std::vector<std::uint8_t>> serialize_body(
     append_u64(body, record.broker_key.account.login);
     append_u64(body, record.broker_key.deal_ticket);
     append_provenance(body, record.broker_provenance);
-    append_volume(body, record.broker_close_leg);
-    append_volume(body, record.broker_reverse_open_leg);
-    append_volume(body, record.unallocated_close_leg);
-    append_volume(body, record.unallocated_reverse_open_leg);
+    append_broker_volume(body, record.broker_close_leg);
+    append_broker_volume(body, record.broker_reverse_open_leg);
+    append_broker_volume(body, record.unallocated_close_leg);
+    append_broker_volume(body, record.unallocated_reverse_open_leg);
     return body.size() <= kMaxBodyBytes
                ? std::optional<std::vector<std::uint8_t>>(std::move(body))
                : std::nullopt;
@@ -129,10 +116,10 @@ std::optional<BrokerAllocationEnvelope> deserialize_record(
         !read_u64(body, body_offset, record.broker_key.account.login) ||
         !read_u64(body, body_offset, record.broker_key.deal_ticket) ||
         !read_provenance(body, body_offset, record.broker_provenance) ||
-        !read_volume(body, body_offset, record.broker_close_leg) ||
-        !read_volume(body, body_offset, record.broker_reverse_open_leg) ||
-        !read_volume(body, body_offset, record.unallocated_close_leg) ||
-        !read_volume(body, body_offset, record.unallocated_reverse_open_leg) ||
+        !read_broker_volume(body, body_offset, record.broker_close_leg) ||
+        !read_broker_volume(body, body_offset, record.broker_reverse_open_leg) ||
+        !read_broker_volume(body, body_offset, record.unallocated_close_leg) ||
+        !read_broker_volume(body, body_offset, record.unallocated_reverse_open_leg) ||
         body_offset != body.size())
         return std::nullopt;
     return record.valid() ? std::optional<BrokerAllocationEnvelope>(std::move(record))

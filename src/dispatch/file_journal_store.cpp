@@ -595,20 +595,6 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
         ? std::optional<OperationRecord>(std::move(record)) : std::nullopt;
 }
 
-void append_broker_volume(std::vector<std::uint8_t> &bytes,
-                          const BrokerVolume &volume) {
-    append_u64(bytes, volume.units);
-    append_u32(bytes, volume.scale);
-    append_u64(bytes, volume.step_units);
-}
-
-bool read_broker_volume(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
-                        BrokerVolume &volume) {
-    return read_u64(bytes, offset, volume.units) &&
-           read_u32(bytes, offset, volume.scale) &&
-           read_u64(bytes, offset, volume.step_units);
-}
-
 std::optional<std::vector<std::uint8_t>> serialize_broker_reversal_body(
     const BrokerReversalRecord &record) {
     if (!record.valid())

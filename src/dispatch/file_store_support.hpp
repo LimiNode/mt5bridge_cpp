@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+namespace mt5bridge { struct BrokerVolume; }
+
 namespace mt5bridge::file_store_support {
 
 constexpr std::size_t kMaxStringBytes = 1U << 20;
@@ -59,6 +61,13 @@ bool read_u32(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
 /// \return True when the value was fully decoded.
 bool read_u64(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
               std::uint64_t &value);
+
+/// \brief Historical little-endian volume tuple: units (64), scale (32), step (64).
+void append_broker_volume(std::vector<std::uint8_t> &bytes, const BrokerVolume &volume);
+
+/// \brief Reads wire fields only. Each enclosing record validates its own volume semantics.
+bool read_broker_volume(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
+                        BrokerVolume &volume);
 
 /// \brief Appends a bounded UTF-8/byte string with a 32-bit length prefix.
 /// \param bytes Destination buffer.

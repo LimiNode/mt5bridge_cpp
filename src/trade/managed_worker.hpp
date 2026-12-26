@@ -7,6 +7,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <thread>
 
@@ -28,6 +29,8 @@ public:
     void start();
     /// \brief Must run outside the runtime lock. Waits for initial recovery.
     bool ready();
+    /// \brief Returns the original worker exception, including during startup.
+    std::exception_ptr failure();
     /// \brief Local acceptance is not execution or a durable result.
     int submit(const Mt5ManagerIntentV1 &intent, std::uint64_t &id);
     /// \brief Copies the retained snapshot even when the event stream has a gap.
@@ -61,6 +64,7 @@ private:
     std::condition_variable changed_;
     bool started_ = false;
     bool stopping_ = false;
+    std::exception_ptr failure_;
     bool busy_ = false;
     std::uint64_t next_id_ = 0;
     std::optional<Command> command_;

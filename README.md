@@ -295,6 +295,10 @@ and does not automatically retry uncertain operations. Session startup and
 broker submission require a pinned DEMO account. There is no live-account
 or general-purpose order entry point.
 
+Catch `mt5bridge::ManagerError` for the V1 call code and diagnostic text.
+After a worker failure, `snapshot()` throws with optional historical context
+in `last_snapshot()`. It does not report a broker rejection or allow a retry.
+
 With a logged-in terminal, run the bounded native market-data smoke check from
 the build output directory (optionally pass a broker-specific symbol):
 

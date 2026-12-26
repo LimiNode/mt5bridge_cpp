@@ -343,7 +343,7 @@ public:
             throw std::logic_error("manager requires initialized Client owner thread");
         Mt5ManagerApiV1 api{};
         if (!manager_api(api))
-            throw std::runtime_error("mt5_bridge.dll does not support TradeManager V1");
+            throw ManagerError(MT5_MANAGER_UNAVAILABLE, "mt5_bridge.dll does not support TradeManager V1");
         return TradeManager(api, options,
             std::shared_ptr<const std::atomic<bool>>(subscription_state_, &subscription_state_->alive),
             last_error_);

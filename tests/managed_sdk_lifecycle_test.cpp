@@ -43,6 +43,19 @@ void refuses(Action action) {
     throw std::runtime_error("expected rejection");
 }
 
+/// \brief Local status is machine-readable even when diagnostic text changes.
+template<class Action>
+void expect_error(Mt5ManagerCall code, Action action, const char *reason = "") {
+    try {
+        action();
+    } catch (const ManagerError &error) {
+        require(error.code() == code && std::strstr(error.what(), reason) && !error.last_snapshot(),
+                "wrong manager failure code or diagnostic");
+        return;
+    }
+    throw std::runtime_error("expected a manager failure");
+}
+
 /// \brief A complete OPEN under the same policy as the public example.
 std::uint64_t open_one(TradeManager &manager) {
     return manager.open(7, "EURUSD", TradeSide::buy, 30000000,
@@ -167,7 +180,8 @@ void command_outcomes(TradeManager &manager, const std::wstring &action) {
 /// \brief Callback re-entry, GAP, thread ownership and DLL lifetime.
 void events(Client &client, const TradeManagerOptions &options) {
     auto manager = client.start_trade_manager(options);
-    refuses([&] { (void)client.start_trade_manager(options); });
+    expect_error(MT5_MANAGER_BUSY, [&] { (void)client.start_trade_manager(options); });
+    expect_error(MT5_MANAGER_INVALID, [&] { (void)manager.cancel(7, 1); });
     auto foreign = options;
     foreign.directory += "-other";
     refuses([&] { (void)client.start_trade_manager(foreign); });
@@ -210,7 +224,7 @@ void events(Client &client, const TradeManagerOptions &options) {
     await(manager, manager.refresh());
     require(manager.process_trade_events() == 1 && local == 1, "stop inside callback did not detach");
     manager.stop();
-    refuses([&] { (void)manager.snapshot(); });
+    expect_error(MT5_MANAGER_STOPPED, [&] { (void)manager.snapshot(); });
     std::optional<TradeManager> disposable(client.start_trade_manager(options));
     disposable->on_operation(7, 1, [&](const auto &) { ++local; });
     disposable->on_event([&](const auto &) { disposable.reset(); });
@@ -276,7 +290,7 @@ void stop_during_send(Client &client, const TradeManagerOptions &options,
             in_flight.trade_state == MT5_MANAGER_OPENING && !in_flight.open_nanolots &&
             in_flight.requested_nanolots == 30000000 && in_flight.needs_reconciliation,
             "durable barrier was invisible during transport");
-    refuses([&] { (void)session->refresh(); });
+    expect_error(MT5_MANAGER_BUSY, [&] { (void)session->refresh(); });
     if (action == L"reinitialize") {
         const auto init = exported<decltype(&mt5bridge_initialize)>("mt5bridge_initialize");
         require(init(nullptr) == 0, "repeat initialize failed");
@@ -320,8 +334,29 @@ int wmain(int argc, wchar_t **argv) try {
     } else if (action == L"stop" || action == L"destroy" || action == L"shutdown" ||
                action == L"reinitialize") {
         stop_during_send(client, options, root, action);
+    } else if (action == L"worker-error") {
+        auto manager = client.start_trade_manager(options);
+        const auto id = open_one(manager);
+        until([&] {
+            try {
+                (void)manager.snapshot();
+                return false;
+            } catch (const ManagerError &error) {
+                const auto &last = error.last_snapshot();
+                require(error.code() == MT5_MANAGER_FAILURE && last && last->command_id == id &&
+                        last->status == MT5_MANAGER_DISPATCHING && last->barrier_reached &&
+                        !last->command_complete && !last->retcode && !last->executed_nanolots &&
+                        last->needs_reconciliation && std::strstr(error.what(), "after transport"),
+                        "worker exception lost the last published barrier");
+                return true;
+            }
+        });
+        expect_error(MT5_MANAGER_FAILURE, [&] { manager.refresh(); }, "after transport");
+        expect_error(MT5_MANAGER_FAILURE, [&] { manager.process_trade_events(); }, "after transport");
+        manager.stop();
     } else if (action == L"refuse") {
-        refuses([&] { (void)client.start_trade_manager(options); });
+        expect_error(MT5_MANAGER_UNAVAILABLE, [&] { (void)client.start_trade_manager(options); },
+                     std::filesystem::exists(root / "held") ? "lease" : "pinned demo account");
     } else if (action == L"holder") {
         auto manager = client.start_trade_manager(options);
         std::ofstream(root / "held") << "1";

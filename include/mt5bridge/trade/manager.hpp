@@ -20,6 +20,24 @@ namespace mt5bridge {
 
 class Client;
 
+/// \brief Local API failure, never a broker verdict or permission to repeat a command.
+class ManagerError : public std::runtime_error {
+public:
+    /// \brief Owns the diagnostic text and, if available, the worker's last published state.
+    ManagerError(Mt5ManagerCall code, const char *message,
+                 std::optional<Mt5ManagerSnapshotV1> last = std::nullopt)
+        : std::runtime_error(message), code_(code), last_(last) {}
+
+    /// \brief Machine-readable V1 call result.
+    Mt5ManagerCall code() const { return code_; }
+    /// \brief Historical only; may predate a side effect or a subsequent durable commit.
+    const std::optional<Mt5ManagerSnapshotV1> &last_snapshot() const { return last_; }
+
+private:
+    Mt5ManagerCall code_;
+    std::optional<Mt5ManagerSnapshotV1> last_;
+};
+
 /// \brief Explicit policy for a typed, isolated DEAL. Volumes are integer nanolots.
 enum class TradeSide : std::uint32_t { buy = MT5_MANAGER_BUY, sell = MT5_MANAGER_SELL };
 /// \brief Expected execution mode; the runtime checks the actual symbol.
@@ -100,7 +118,7 @@ public:
     Mt5ManagerSnapshotV1 snapshot() const {
         auto state = checked();
         Mt5ManagerSnapshotV1 out{};
-        state->check(state->api.snapshot(state->handle, &out));
+        state->check(state->api.snapshot(state->handle, &out), &out);
         return out;
     }
 
@@ -190,11 +208,14 @@ private:
         }
 
         /// \brief Copy borrowed diagnostics before invoking the next bridge call.
-        void check(int status) const {
+        void check(int status, const Mt5ManagerSnapshotV1 *snapshot = nullptr) const {
             if (status == MT5_MANAGER_OK)
                 return;
             const auto *message = error();
-            throw std::runtime_error(message && *message ? message : "manager operation failed");
+            throw ManagerError(static_cast<Mt5ManagerCall>(status),
+                message && *message ? message : "manager operation failed",
+                status == MT5_MANAGER_FAILURE && snapshot && snapshot->revision
+                    ? std::optional<Mt5ManagerSnapshotV1>(*snapshot) : std::nullopt);
         }
     };
 
@@ -220,7 +241,7 @@ private:
             throw std::logic_error("empty manager");
         state->owner_only();
         if (!state->alive())
-            throw std::logic_error("manager stopped");
+            throw ManagerError(MT5_MANAGER_STOPPED, "manager stopped");
         return state;
     }
 

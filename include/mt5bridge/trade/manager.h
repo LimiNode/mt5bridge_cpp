@@ -136,6 +136,7 @@ typedef struct Mt5ManagerApiV1 {
     /// \brief Accepts at most one asynchronous command. BUSY accepts nothing.
     int (*submit)(Mt5ManagerHandle, const Mt5ManagerIntentV1 *, uint64_t *command_id);
     /// \brief Copies the latest state independently of event continuity.
+    /// \note On FAILURE a nonzero revision is historical context only, never current evidence.
     int (*snapshot)(Mt5ManagerHandle, Mt5ManagerSnapshotV1 *);
     /// \brief Nonblocking, one host-thread consumer. EMPTY if nothing is ready.
     int (*poll)(Mt5ManagerHandle, Mt5ManagerEventV1 *);

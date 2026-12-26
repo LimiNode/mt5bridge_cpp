@@ -7,6 +7,9 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+#include <windows.h>
+#endif
 
 namespace mt5bridge::trade {
 namespace {
@@ -129,6 +132,11 @@ bool ManagedWorker::ready() {
     return started_ && !stopping_;
 }
 
+std::exception_ptr ManagedWorker::failure() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return failure_;
+}
+
 void ManagedWorker::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -148,6 +156,8 @@ int ManagedWorker::submit(const Mt5ManagerIntentV1 &intent, std::uint64_t &id) {
     if (value.symbol.size() >= sizeof(Mt5SymbolCapabilities{}.symbol))
         return MT5_MANAGER_INVALID;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (failure_)
+        return MT5_MANAGER_FAILURE;
     if (!started_ || stopping_)
         return MT5_MANAGER_STOPPED;
     if (busy_)
@@ -163,6 +173,10 @@ int ManagedWorker::submit(const Mt5ManagerIntentV1 &intent, std::uint64_t &id) {
 
 int ManagedWorker::snapshot(Mt5ManagerSnapshotV1 &out) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (failure_) {
+        out = latest_;
+        return MT5_MANAGER_FAILURE;
+    }
     if (!started_ || stopping_)
         return MT5_MANAGER_STOPPED;
     out = latest_;
@@ -171,6 +185,8 @@ int ManagedWorker::snapshot(Mt5ManagerSnapshotV1 &out) {
 
 int ManagedWorker::poll(Mt5ManagerEventV1 &out) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (failure_)
+        return MT5_MANAGER_FAILURE;
     if (!started_ || stopping_)
         return MT5_MANAGER_STOPPED;
     out = {};
@@ -266,6 +282,11 @@ void ManagedWorker::run() try {
         }
         if (command) {
             state = run_command(session, *command);
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+            if (state.barrier_reached &&
+                GetEnvironmentVariableW(L"MT5BRIDGE_TEST_FAIL_AFTER_COMMAND", nullptr, 0))
+                throw std::runtime_error("test worker failure after transport");
+#endif
             command->status = state.replay_status.value_or(state.status);
             if (state.status == Status::blocked || state.status == Status::invalid_intent ||
                 state.status == Status::conflict) {
@@ -285,6 +306,7 @@ void ManagedWorker::run() try {
     }
 } catch (...) {
     std::lock_guard<std::mutex> lock(mutex_);
+    failure_ = std::current_exception();
     stopping_ = true;
     changed_.notify_all();
 }

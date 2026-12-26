@@ -37,6 +37,18 @@ Startup is synchronous. It checks the current DEMO account, acquires the
 lease, scans the complete journal and returns a session with a snapshot.
 An unresolved or conflicting snapshot is **not** permission to send.
 
+V1 call failures throw `ManagerError` (also a `std::runtime_error`).
+`code()` distinguishes INVALID, BUSY (nothing accepted), UNAVAILABLE (including
+account or lease failure at startup), STOPPED and FAILURE. The exception owns
+the diagnostic text, including the worker's reason. For C callers, copy
+`mt5bridge_last_error()` on the calling thread before another DLL call.
+
+If a running worker fails, call `snapshot()` before stop. The call **fails**:
+the exception's optional `last_snapshot()` (C: nonzero output revision on
+FAILURE) is the last publication, possibly older than the broker side effect
+or journal commit. Do not treat this as a fresh observation. Stop, reopen the
+same journal and reconcile; never issue a replacement command on this basis.
+
 - Use a new nonzero TradeId for each trade. Operation 1 is OPEN. Give each
   following CLOSE or CANCEL the next consecutive OperationId (up to 128).
   Recovery selects the active trade first. With only terminal trades

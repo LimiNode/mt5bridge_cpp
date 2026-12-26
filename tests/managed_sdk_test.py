@@ -20,6 +20,9 @@ def environment(home, root, scenario):
                    "refused-remove", "uncertain-remove", "blocked-remove", "return-partial",
                    "aged-return") else "2")
     env.pop("MT5BRIDGE_FAKE_EVENT_MSC", None)
+    env.pop("MT5BRIDGE_TEST_FAIL_AFTER_COMMAND", None)
+    if scenario == "worker-error":
+        env["MT5BRIDGE_TEST_FAIL_AFTER_COMMAND"] = "1"
     env["PATH"] = os.pathsep.join((str(home), env["PATH"]))
     return env
 
@@ -57,6 +60,12 @@ def example(exe, dll, home):
 
 def lifecycle(exe, dll, home):
     runner = Path(exe).with_name("managed_sdk_lifecycle.exe")
+    with tempfile.TemporaryDirectory() as root:
+        child(runner, dll, home, root, "worker-error", "worker-error")
+        rows = child(exe, dll, home, root, "open")
+        if (rows[-1] != "result 7 1 9 30000000 30000000 0 10009" or
+                Path(root, "calls.txt").read_text().splitlines() != ["1"]):
+            raise AssertionError(("worker failure replay", rows))
     for action in ("replace", "shutdown-error"):
         with tempfile.TemporaryDirectory() as root:
             child(runner, dll, home, root, action, action)

@@ -3,6 +3,7 @@
 
 #include "manager_api.hpp"
 #include "managed_worker.hpp"
+#include <mt5bridge/abi.h>
 
 #include <limits>
 #include <memory>
@@ -13,6 +14,22 @@ namespace {
 
 using Worker = mt5bridge::trade::ManagedWorker;
 using Registry = std::unordered_map<Mt5ManagerHandle, std::shared_ptr<Worker>>;
+
+/// \brief Copy the worker's reason to the caller's TLS, never across the C ABI.
+int worker_result(Worker &worker, int status) {
+    if (status != MT5_MANAGER_FAILURE && status != MT5_MANAGER_UNAVAILABLE)
+        return status;
+    if (const auto cause = worker.failure()) {
+        try {
+            std::rethrow_exception(cause);
+        } catch (const std::exception &error) {
+            mt5bridge::bridge::manager_error(error.what());
+        } catch (...) {
+            mt5bridge::bridge::manager_error("unknown manager worker failure");
+        }
+    }
+    return status;
+}
 
 /// \brief Never hold this mutex across runtime entry, initial recovery or a join.
 std::mutex registry_mutex;
@@ -25,6 +42,8 @@ template<class Function>
 int manager_call(Function operation) try {
     mt5bridge::bridge::manager_error(nullptr);
     const int rc = operation();
+    if (rc != MT5_MANAGER_OK && mt5bridge_last_error())
+        return rc;
     switch (rc) {
     case MT5_MANAGER_OK: break;
     case MT5_MANAGER_INVALID: mt5bridge::bridge::manager_error("invalid V1 manager arguments"); break;
@@ -36,6 +55,9 @@ int manager_call(Function operation) try {
     default: mt5bridge::bridge::manager_error("manager operation failed"); break;
     }
     return rc;
+} catch (const std::invalid_argument &error) {
+    try { mt5bridge::bridge::manager_error(error.what()); } catch (...) {}
+    return MT5_MANAGER_INVALID;
 } catch (...) {
     try { mt5bridge::bridge::manager_error("manager call failed"); } catch (...) {}
     return MT5_MANAGER_FAILURE;
@@ -90,7 +112,7 @@ static int start_manager(const Mt5ManagerOptionsV1 *options, Mt5ManagerHandle *o
         }
         if (!worker->ready() || lookup(id) != worker) {
             retire(id, worker);
-            return MT5_MANAGER_UNAVAILABLE;
+            return worker_result(*worker, MT5_MANAGER_UNAVAILABLE);
         }
         *out = id;
         return MT5_MANAGER_OK;
@@ -106,7 +128,7 @@ static int submit_intent(Mt5ManagerHandle id, const Mt5ManagerIntentV1 *input, s
         if (!input)
             return MT5_MANAGER_INVALID;
         const auto worker = lookup(id);
-        return worker ? worker->submit(*input, *command) : MT5_MANAGER_STOPPED;
+        return worker ? worker_result(*worker, worker->submit(*input, *command)) : MT5_MANAGER_STOPPED;
     });
 }
 
@@ -117,7 +139,7 @@ static int snapshot(Mt5ManagerHandle id, Mt5ManagerSnapshotV1 *out) {
             return MT5_MANAGER_INVALID;
         *out = {};
         const auto worker = lookup(id);
-        return worker ? worker->snapshot(*out) : MT5_MANAGER_STOPPED;
+        return worker ? worker_result(*worker, worker->snapshot(*out)) : MT5_MANAGER_STOPPED;
     });
 }
 
@@ -128,7 +150,7 @@ static int poll_event(Mt5ManagerHandle id, Mt5ManagerEventV1 *out) {
             return MT5_MANAGER_INVALID;
         *out = {};
         const auto worker = lookup(id);
-        return worker ? worker->poll(*out) : MT5_MANAGER_STOPPED;
+        return worker ? worker_result(*worker, worker->poll(*out)) : MT5_MANAGER_STOPPED;
     });
 }
 

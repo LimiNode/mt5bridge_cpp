@@ -367,6 +367,32 @@ struct ManagedExitDeal {
 /// \brief Bounds each typed CLOSE journal extension before allocation.
 inline constexpr std::size_t kMaxManagedExitDeals = 4096;
 
+/// \brief V11 typed OPEN: only the order ticket came from the immutable receipt.
+enum class OpeningObservationKind : std::uint32_t {
+    waiting = 0, execution = 1, cancelled = 2, expired = 3
+};
+
+/// \brief One append-only correlation from complete history, not a result binding.
+struct OpeningObservation {
+    OpeningObservationKind kind = OpeningObservationKind::waiting;
+    std::uint64_t deal = 0;
+    std::uint64_t position = 0;
+    std::uint64_t nanolots = 0;
+    std::int64_t setup_msc = 0;
+    std::int64_t time_msc = 0; ///< Anchor deal time or no-fill order completion.
+
+    /// \brief No amount, ticket or timestamp may be substituted after publication.
+    bool operator==(const OpeningObservation &other) const {
+        return kind == other.kind && deal == other.deal && position == other.position &&
+               nanolots == other.nanolots && setup_msc == other.setup_msc && time_msc == other.time_msc;
+    }
+
+    /// \brief Positive terminal history, never inferred from disappearance.
+    bool terminal_empty() const {
+        return kind == OpeningObservationKind::cancelled || kind == OpeningObservationKind::expired;
+    }
+};
+
 /// \struct OperationRecord
 /// \brief Durable operation intent and lifecycle state.
 struct OperationRecord {
@@ -392,6 +418,66 @@ struct OperationRecord {
     std::uint64_t settled_volume = 0; ///< Authoritative managed volume proved by settlement.
     bool remainder_final = false; ///< Terminal partial: unfilled quantity cannot execute.
     std::vector<ManagedExitDeal> exit_deals; ///< Complete sorted cumulative CLOSE evidence.
+    std::optional<OpeningObservation> order_first; ///< Absent in journal v1-v10.
+
+    /// \brief A working correlation only. Never serialize it as part of the receipt.
+    std::vector<ReconciliationBinding> observation_bindings() const {
+        auto bindings = reconciliation_bindings;
+        if (order_first && deal_anchor())
+            bindings.push_back({2, deal_anchor()});
+        return bindings;
+    }
+
+    /// \brief Typed DEAL anchor from the receipt or an independently proved execution.
+    std::uint64_t deal_anchor() const {
+        if (order_first)
+            return reconciliation_bindings.size() == 1 &&
+                   order_first->kind == OpeningObservationKind::execution ? order_first->deal : 0;
+        return reconciliation_bindings.size() == 2 && reconciliation_bindings[1].correlation_id == 2
+            ? reconciliation_bindings[1].broker_ticket : 0;
+    }
+
+    /// \brief Narrow exception to complete result bindings for an order-only OPEN.
+    bool valid_order_first() const {
+        if (!order_first || request_encoding != RequestPayloadEncoding::typed_managed_open ||
+            operation_kind != OperationKind::open || key.operation_id != 1 ||
+            !result_source_revision || !reconciliation_descriptor ||
+            !reconciliation_descriptor->requested_volume ||
+            reconciliation_descriptor->settled_state != OperationState::filled ||
+            reconciliation_bindings.size() != 1 || reconciliation_bindings[0].correlation_id != 1)
+            return false;
+        const auto &p = reconciliation_descriptor->predicates;
+        if (p.size() != 2 || p[0].ticket || p[1].ticket ||
+            p[0].correlation_id != 1 || p[1].correlation_id != 2 ||
+            (p[0].kind != ReconciliationPredicateKind::broker_order_present &&
+             p[0].kind != ReconciliationPredicateKind::history_order_present) ||
+            p[1].kind != ReconciliationPredicateKind::history_deal_present ||
+            !p[0].history_window || !p[1].history_window ||
+            p[0].history_window->from_msc != p[1].history_window->from_msc ||
+            p[0].history_window->to_msc != p[1].history_window->to_msc)
+            return false;
+        const auto &proof = *order_first;
+        if (proof.kind == OpeningObservationKind::waiting)
+            return proof == OpeningObservation{} && !settled_volume &&
+                   (operation_state == OperationState::submitting ||
+                    operation_state == OperationState::accepted ||
+                    operation_state == OperationState::reconciling);
+        if (journal_state != JournalState::reconciling || revision <= result_source_revision ||
+            proof.setup_msc <= 0 || proof.setup_msc < p[0].history_window->from_msc ||
+            proof.setup_msc > p[0].history_window->to_msc || proof.time_msc < proof.setup_msc)
+            return false;
+        if (proof.terminal_empty())
+            return !proof.deal && !proof.position && !proof.nanolots && !settled_volume &&
+                   operation_state == (proof.kind == OpeningObservationKind::expired
+                                           ? OperationState::expired : OperationState::cancelled);
+        return proof.kind == OpeningObservationKind::execution && proof.deal &&
+               proof.deal != reconciliation_bindings[0].broker_ticket && proof.position && proof.nanolots &&
+               proof.nanolots <= reconciliation_descriptor->requested_volume &&
+               (!settled_volume || proof.nanolots <= settled_volume) &&
+               (operation_state == OperationState::reconciling ||
+                operation_state == OperationState::partially_filled ||
+                operation_state == OperationState::filled || operation_state == OperationState::ambiguous);
+    }
 
     /// \brief Tests whether the record can be persisted or recovered safely.
     /// \return True when identity, payload, state pair, revision, and fencing agree.
@@ -520,7 +606,9 @@ struct OperationRecord {
                     return false;
             }
         }
-        if (reconciliation_descriptor &&
+        if (order_first && !valid_order_first())
+            return false;
+        if (!order_first && reconciliation_descriptor &&
             journal_at_least_result_persisted(journal_state) &&
             !(journal_state == JournalState::result_persisted &&
               operation_state == OperationState::rejected) &&

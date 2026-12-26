@@ -55,7 +55,8 @@ same journal and reconcile; never issue a replacement command on this basis.
   it shows the **greatest TradeId**, not the latest wall-clock event.
   Supply increasing IDs to make these orders coincide.
   Reuse of the same operation never issues a new broker call. A new trade
-  requires a confirmed exit or a rejected opening without any exposure.
+  requires a confirmed exit, a rejected opening, or proven cancellation
+  or expiry of the entire unfilled opening order.
 - All V1 volumes are unsigned integer nanolots: 10,000,000 = 0.01 lots.
   Do not convert a binary floating-point user input by truncation. An
   incompatible lot grid is refused, not rounded. A requested partial
@@ -86,8 +87,30 @@ same journal and reconcile; never issue a replacement command on this basis.
   including after restart, must cover the original interval and the later
   history through the current observation. Only executions of that same
   order and position count. A missing earlier fill or a contradictory
-  terminal order blocks progress. A result containing an order but no
-  deal does not establish this binding.
+  terminal order blocks progress.
+
+### OPEN accepted before its first deal
+
+A complete, matching OPEN response with `PLACED` (10008) or `DONE` (10009),
+zero external code, a nonzero order and no deal allows **observation only**.
+The snapshot retains the retcode and order. While waiting it reports
+RECONCILING, OPENING, the requested amount pending and no execution or
+ownership. Do not retry. CLOSE and CANCEL before a proved fill are not
+supported. A different OPEN cannot bypass this wait.
+
+The worker checks the same account and order against complete active orders,
+positions, order history and deal history. Order setup must be in the original
+interval. The first execution can arrive days later, or several fills can
+arrive before the first poll. After settlement, `deal_ticket` identifies the
+earliest observed execution (ticket breaks a time tie); quantities cover all
+verified fills. The original retcode does not change. A proved partial RETURN
+can then be cancelled under the normal remainder rules.
+
+Disappearance is not cancellation. A terminal historical CANCELLED or
+EXPIRED order with the full initial volume left, no executions and no
+conflicting inventory proves zero exposure. V1 reports CANCELLED / FLAT
+for either outcome. Missing or contradictory observations never authorize
+an exit or a replacement send.
 
 A successful submission returns a session-local command ID, not a durable
 acknowledgement. At most one command is in progress. BUSY accepts nothing.

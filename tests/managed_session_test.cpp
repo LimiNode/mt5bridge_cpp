@@ -131,6 +131,21 @@ void terminal_order(const std::filesystem::path &root, const AccountKey &account
     }
 }
 
+/// \brief Public CAS cannot install or replace observation authority, even with valid fields.
+void refuse_forged_proof(const std::filesystem::path &root, const AccountKey &account) {
+    WindowsFileJournalStore store(root / "journal");
+    const auto loaded = store.load({account, 7, 1});
+    if (!loaded.record || !loaded.record->order_first)
+        throw std::runtime_error("expected an order-first receipt");
+    auto next = *loaded.record;
+    const auto revision = next.revision++;
+    const auto setup = next.reconciliation_descriptor->predicates.front().history_window->from_msc + 86400000;
+    next.order_first = OpeningObservation{OpeningObservationKind::execution, 7012, 7010,
+                                          10000000, setup, setup};
+    if (!next.valid() || store.commit(next, revision) != StoreCommitStatus::conflict)
+        throw std::runtime_error("public CAS did not reject a forged observation");
+}
+
 /// \brief Runs exactly one caller command then a bounded observation step.
 void run(const std::filesystem::path &root, const std::string &action, const std::string &mutation,
          dispatch::ManagedExecution mode, dispatch::ManagedOpenFilling filling,
@@ -138,6 +153,8 @@ void run(const std::filesystem::path &root, const std::string &action, const std
     const AccountKey account{"Manager-Demo", 424242};
     if (action == "terminal-order")
         terminal_order(root, account);
+    if (action == "forge-proof")
+        refuse_forged_proof(root, account);
     ManagedSession session(root / "journal", account);
     if (history_time)
         session.history_now_msc = std::stoll(history_time);

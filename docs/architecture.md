@@ -435,8 +435,8 @@ worker process.
    deterministic rejection or provenance-backed ambiguity may be applied,
    while a confirmed order-presence observation leaves managed state unchanged
    until executed-volume evidence exists. For an `OPEN` slice, the bounded
-   history-deal settlement path uses exactly one result-derived broker deal
-   binding, attributes all fresh entry deals by their `DEAL_ORDER`, and commits
+   history-deal settlement path uses exactly one broker deal anchor,
+   attributes all fresh entry deals by their `DEAL_ORDER`, and commits
    either `partially_filled` or `filled` only for an exact, non-overfilled
    aggregate; exit deals, missing fields, fractional logical totals, anomalous
    overfills, and unproven rows remain unresolved. It converts
@@ -448,6 +448,19 @@ worker process.
    proven; active-order absence alone cannot erase a late OPEN fill. The
    bounded restart slice persists requested/settled volume and reconstructs
    OPEN, CLOSE, and CANCEL exposure fail-closed from durable records.
+   The usual anchor comes from the immutable result. Journal v11 is specific
+   to an accepted nanolot OPEN with an order-only receipt. It stores just
+   the order as a result binding and appends a separate observation state
+   (waiting, execution, cancelled or expired). Only the owning session can
+   advance waiting once, under the writer lease and revision CAS. It checks
+   a complete current account sample and anchors the earliest deal by
+   (time, ticket), position, exact quantity and original order setup, or
+   records explicit terminal zero-fill history. The effective deal binding
+   is constructed only for observation. Settlement still requires a fresh
+   reconciliation and B3 publication. No receipt bytes, result revision,
+   predicate windows or dispatch rights are rewritten. Versions 1–10
+   retain their encodings; an older reader must refuse v11. See the
+   [V1 guide](managed-trade-manager.md#open-accepted-before-its-first-deal).
    `DEAL_ENTRY_INOUT` remains fail-closed in managed settlement, but its
    broker-level decomposition can now be captured in a proof-gated broker
    allocation envelope. Both broker legs remain explicitly unallocated;

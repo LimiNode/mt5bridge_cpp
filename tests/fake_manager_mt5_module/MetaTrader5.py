@@ -228,6 +228,14 @@ def _late_fill(amount):
     _save()
 
 
+if _scenario == "first-execution" and _book["orders"]:
+    pending, = _book["orders"]
+    _book["orders"].clear()
+    _fill(_book["requests"][0], pending["ticket"], pending["ticket"] + 1)
+    _book["history"][-1]["time_setup_msc"] = pending["time_setup_msc"]
+    _save()
+
+
 if _scenario == "late-return" and _book["orders"]:
     _late_fill(0.01)
 
@@ -285,7 +293,8 @@ def order_send(request):
     retcode = {"reject": 10006, "requote": 10004, "closed": 10018,
                "closed-with-deal": 10018}.get(_scenario, 10009)
     if retcode == 10009:
-        returning = _scenario in ("return-partial", "refused-remove", "uncertain-remove", "blocked-remove")
+        returning = _scenario in ("return-partial", "refused-remove", "uncertain-remove",
+                                  "blocked-remove", "placed-partial")
         fill = dict(request, volume=0.01) if returning or _scenario == "ioc-close" else request
         _fill(fill, order, deal)
         if _scenario in ("split", "first"):
@@ -317,6 +326,29 @@ def order_send(request):
     else:
         order = 0
         deal = deal if _scenario == "closed-with-deal" else 0
+    if _scenario.startswith("placed"):
+        retcode, deal = 10008, 0
+        if _scenario in ("placed", "placed-reused"):
+            row = _book["history"].pop()
+            _book["positions"].clear()
+            _book["deals"].clear()
+            if _scenario == "placed-reused":
+                # The only matching history belongs to an earlier cancelled order.
+                order = _book["history"][0]["ticket"]
+            else:
+                _book["orders"].append(dict(row, state=1, position_id=0, time_done_msc=0,
+                                            volume_current=request["volume"]))
+        elif _scenario == "placed-timeout":
+            retcode = 10012
+        elif _scenario == "placed-echo":
+            request = dict(request, symbol="GBPUSD")
+        elif _scenario == "placed-split":
+            first = _book["deals"][-1]
+            first["volume"] = 0.01
+            _book["deals"].insert(0, dict(first, ticket=order + 2, volume=0.02))
+        elif _scenario == "placed-done":
+            retcode = 10009
+        _save()
     if _scenario == "wrong-echo":
         request = dict(request, price=1.111)
     if _scenario == "bool-ticket":
@@ -331,7 +363,14 @@ def order_send(request):
                     type_time=0, expiration=0, comment="", position=0, position_by=0)
         echo.update(request)
         request = namedtuple("TradeRequest", echo)(**echo)
-    result = dict(retcode=retcode, order=order, deal=deal, retcode_external=0,
+    result = dict(retcode=retcode, order=order, deal=deal,
+                  retcode_external=int(_scenario == "placed-external"),
                   request_id=71, volume=_book["requests"][-1]["volume"], price=1.2, bid=1.19,
                   ask=1.2, comment="fake", request=request)
+    if _scenario == "placed-volume":
+        result["volume"] = 0.015
+    elif _scenario == "placed-overfill":
+        result["volume"] = 0.04
+    elif _scenario == "placed":
+        result["volume"] = 0.0
     return namedtuple("OrderSendResult", result)(**result) if _scenario == "named" else result

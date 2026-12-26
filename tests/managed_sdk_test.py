@@ -61,6 +61,11 @@ def example(exe, dll, home):
 def lifecycle(exe, dll, home):
     runner = Path(exe).with_name("managed_sdk_lifecycle.exe")
     with tempfile.TemporaryDirectory() as root:
+        for action in ("placed", "first-execution"):
+            child(runner, dll, home, root, action, action)
+        if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
+            raise AssertionError("order-first recovery repeated a request")
+    with tempfile.TemporaryDirectory() as root:
         child(runner, dll, home, root, "worker-error", "worker-error")
         rows = child(exe, dll, home, root, "open")
         if (rows[-1] != "result 7 1 9 30000000 30000000 0 10009" or

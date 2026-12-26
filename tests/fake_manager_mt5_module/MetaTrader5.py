@@ -35,7 +35,9 @@ def initialize(*args, **kwargs):
 
 
 def shutdown():
-    pass
+    if _scenario == "shutdown-error" and not (_root / "shutdown.called").exists():
+        (_root / "shutdown.called").touch()
+        raise RuntimeError("forced shutdown failure")
 
 
 def configure(name):
@@ -278,7 +280,10 @@ def order_send(request):
                     volume=0.0, price=0.0, bid=0.0, ask=0.0, comment="fake", request=request)
     order = 7000 + 10 * len(_book["requests"])
     deal = order + 1
-    retcode = {"reject": 10006, "requote": 10004}.get(_scenario, 10009)
+    if _scenario == "closed-short":
+        return {"retcode": 10018}
+    retcode = {"reject": 10006, "requote": 10004, "closed": 10018,
+               "closed-with-deal": 10018}.get(_scenario, 10009)
     if retcode == 10009:
         returning = _scenario in ("return-partial", "refused-remove", "uncertain-remove", "blocked-remove")
         fill = dict(request, volume=0.01) if returning or _scenario == "ioc-close" else request
@@ -310,7 +315,8 @@ def order_send(request):
         if _scenario == "lost-close":
             os._exit(73)
     else:
-        order = deal = 0
+        order = 0
+        deal = deal if _scenario == "closed-with-deal" else 0
     if _scenario == "wrong-echo":
         request = dict(request, price=1.111)
     if _scenario == "bool-ticket":

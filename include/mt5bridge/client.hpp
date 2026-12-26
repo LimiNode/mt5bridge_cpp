@@ -121,15 +121,16 @@ public:
     /// \brief Replaces this client with the state owned by another client.
     /// \param other Client whose state is transferred.
     /// \return Reference to this client.
-    Client &operator=(Client &&other) noexcept {
-        if (this != &other) {
-            // A failed shutdown deliberately keeps the runtime alive.  Do not
-            // overwrite this object's ownership in that case.
-            if (initialized_)
-                return *this;
-            unload();
-            move_from(other);
-        }
+    /// \throws std::runtime_error On wrong owner thread or a failed shutdown.
+    /// \note On failure both clients retain their original handles and ownership.
+    Client &operator=(Client &&other) {
+        if (this == &other)
+            return *this;
+        if (other.initialized_ && std::this_thread::get_id() != other.owner_thread_)
+            throw std::runtime_error("mt5bridge move assignment requires initialize owner thread");
+        shutdown();
+        unload();
+        move_from(other);
         return *this;
     }
 

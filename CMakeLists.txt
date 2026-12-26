@@ -463,6 +463,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                 src/bridge/manager_api.cpp
                 src/trade/managed_worker.cpp
                 src/trade/managed_session.cpp
+                src/trade/managed_runtime.cpp
                 src/trade/managed_open_capability_collector.cpp
                 src/trade/typed_managed_open_request.cpp
                 src/trade/python_dispatch_transport.cpp)
@@ -487,6 +488,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                                     src/dispatch/typed_managed_open_validation.cpp
                                     tests/typed_managed_open_validation_test.cpp
                                     src/trade/managed_session.cpp
+                                    src/trade/managed_runtime.cpp
                                     src/trade/typed_managed_open_request.cpp
                                     src/trade/python_dispatch_transport.cpp
                                     src/dispatch/typed_managed_open_binding.cpp

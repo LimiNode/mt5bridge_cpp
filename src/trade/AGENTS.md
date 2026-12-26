@@ -21,8 +21,9 @@ concrete lease, never caller JSON/PODs. Its canonical request is distinct from
 historical decoded binding data. Shared Python request decoding must validate
 the exact tuple before persistence and defensively before any later send.
 Factory persistence creates only a queued journal record; it is not manager
-preparation or a dispatch permit. Keep the typed path unwired to manager until
-the binding review and following pre-barrier recollection integration.
+preparation or a dispatch permit. Only the leased ManagedSession may use the
+checked path after pre-barrier recollection. Its worker owns the session;
+never hold an event mutex during journal work, Python entry or worker joins.
 The legacy transport must reject typed submission, while the shared decoder
 remains available for the factory's no-send round trip. Interpret typed bytes
-only when the journal record carries the explicit v7 encoding discriminator.
+only when the journal record carries an explicit encoding (v7 or newer).

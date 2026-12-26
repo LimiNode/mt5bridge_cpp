@@ -99,6 +99,7 @@ struct ExecutionSlice {
     OperationState state = OperationState::idle;
     Volume requested_volume = 0;
     Volume result_volume = 0;
+    bool remainder_final = false; ///< Order history proves the unfilled part cannot execute.
     BrokerOutcome broker_outcome = BrokerOutcome::none;
     std::uint64_t send_count = 0;
     std::uint64_t last_attempt_epoch = 0;
@@ -174,17 +175,18 @@ struct ManagedTradeState {
     /// \return Applied, invalid, or ambiguous status.
     MutationStatus start_close(Volume volume);
 
-    /// \brief Starts cancellation of an observed entry remainder.
+    /// \brief Starts cancellation of an observed entry or reduction remainder.
     /// \return Applied, invalid, or ambiguous status.
     MutationStatus start_cancel();
 
     /// \brief Restores a durable CANCEL operation without allocating a new id.
     /// \param operation_id Durable operation identifier recovered from the journal.
     /// \param requested_volume Volume captured when cancellation was requested.
+    /// \param rejected Replay a proved refusal without reopening a completed CLOSE.
     /// \return Applied or invalid state when the recovered intent cannot follow the
-    ///         current OPEN frontier.
+    ///         current execution frontier.
     MutationStatus restore_cancel_reconciliation(std::uint64_t operation_id,
-                                                 Volume requested_volume);
+                                                 Volume requested_volume, bool rejected = false);
 
     /// \brief Advances the durable operation to the one-shot submission edge.
     /// \return Applied or invalid state.
@@ -216,10 +218,11 @@ struct ManagedTradeState {
     /// \return Applied or invalid state.
     MutationStatus observe_pending_remainder(Volume volume);
 
-    /// \brief Applies a late entry fill while a CANCEL operation is pending.
-    /// \param volume Newly observed volume from the durable OPEN frontier.
+    /// \brief Applies a late fill while a CANCEL operation is pending.
+    /// \param volume Newly observed volume from the durable parent frontier.
+    /// \param reducing True only when the verified parent is a CLOSE.
     /// \return Applied or invalid state.
-    MutationStatus observe_cancel_remainder(Volume volume);
+    MutationStatus observe_cancel_remainder(Volume volume, bool reducing = false);
 
     /// \brief Applies a late exit fill to the same partial CLOSE operation.
     /// \param volume Newly observed close volume from the cumulative frontier.

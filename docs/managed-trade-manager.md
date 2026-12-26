@@ -1,0 +1,163 @@
+# TradeManager V1: installed C++17 client
+
+**Candidate, DEMO only.** Use one account, one stable absolute UTF-8 journal
+directory and one isolated symbol with one active trade. Competing terminals,
+manual orders or external writers are not excluded by the Windows lease. All
+cooperating processes must use the **same directory**. There is no live mode,
+credential input, automatic account switch, sliced strategy or raw request input.
+
+## Build and run without a terminal
+
+From the repository root, with the Windows x64 CPython 3.11 development
+installation and MSVC available:
+
+```powershell
+cmake -S . -B build -A x64 -DMT5BRIDGE_BUILD_RUNTIME=ON -DBUILD_TESTING=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release -R "^mt5bridge_managed_sdk$" -V
+```
+
+This installs the package into a temporary prefix, stages the matching
+`python311.dll` next to `mt5_bridge.dll`, configures an unrelated application
+build using `find_package(mt5bridge CONFIG REQUIRED)` and links only
+`mt5bridge::client`. The loader does not rely on an arbitrary PATH entry.
+See [consumer CMake](../tests/installed_manager/CMakeLists.txt),
+[example](../examples/managed_trade_example.cpp) and
+[driver](../tests/managed_sdk_test.py). The driver supplies temporary journal
+and broker directories and selects the file-backed fake through PYTHONPATH.
+The example requires a process marker from that fake. Each command runs in
+a new process: open, reduce, recover, duplicate reduce, finish, recover, next.
+The broker's cumulative call counts must be 1, 2, 2, 2, 3, 3, 4.
+
+## Intent, observation and replay
+
+After loading the DLL, check `Client::has_trade_manager()`, initialize on the
+owner thread and call `start_trade_manager({server, login, directory})`.
+Startup is synchronous. It checks the current DEMO account, acquires the
+lease, scans the complete journal and returns a session with a snapshot.
+An unresolved or conflicting snapshot is **not** permission to send.
+
+- Use a new nonzero TradeId for each trade. Operation 1 is OPEN. Give each
+  following CLOSE or CANCEL the next consecutive OperationId (up to 128).
+  Recovery selects the active trade first. With only terminal trades
+  it shows the **greatest TradeId**, not the latest wall-clock event.
+  Supply increasing IDs to make these orders coincide.
+  Reuse of the same operation never issues a new broker call. A new trade
+  requires a confirmed exit or a rejected opening without any exposure.
+- All V1 volumes are unsigned integer nanolots: 10,000,000 = 0.01 lots.
+  Do not convert a binary floating-point user input by truncation. An
+  incompatible lot grid is refused, not rounded. A requested partial
+  reduction cannot leave a positive amount below the current minimum.
+  This does not prevent an involuntary sub-minimum fill at the broker.
+  A legacy whole-lot intent cannot authorize a new V1 reduction.
+- A DEAL specifies the expected execution and an explicit filling policy.
+  Supply deviation in points only for INSTANT and REQUEST. The runtime
+  supplies price when required. For the full policy table see the
+  [campaign ledger](trade-manager-campaign-progress.md).
+- CLOSE supplies neither a side nor a ticket. It uses proven remaining volume,
+  position identity and a freshly checked ticket. CANCEL targets only the
+  preceding proven RETURN remainder. LONGONLY and SHORTONLY constrain OPEN;
+  a proved reduction can use the opposite side. CLOSEONLY bars OPEN, not
+  verified exits and order removal. Disabled symbols stay blocked.
+  INOUT and ambiguous external ownership are refused. Late fills of a
+  RETURN order update the open and pending quantities even if REMOVE is
+  unresolved or rejected. A retained refusal keeps its code. An unresolved
+  REMOVE still blocks new operations, even when the exposure reaches zero.
+  An interrupted pre-barrier REMOVE remains BLOCKED with no broker receipt.
+  The worker still observes its original RETURN while that order has a
+  pending quantity. Zero pending does not resume a blocked command.
+  V1 does not automatically retry cancellation or
+  issue a second REMOVE for a non-adjacent order. A missing result or missing
+  broker identifiers can leave the operation unresolved indefinitely.
+- For RETURN, the original history window constrains order setup and the
+  result-bound deal, not the lifetime of the remainder. Each observation,
+  including after restart, must cover the original interval and the later
+  history through the current observation. Only executions of that same
+  order and position count. A missing earlier fill or a contradictory
+  terminal order blocks progress. A result containing an order but no
+  deal does not establish this binding.
+
+A successful submission returns a session-local command ID, not a durable
+acknowledgement. At most one command is in progress. BUSY accepts nothing.
+While a synchronous transport call is in flight, DISPATCHING reports the
+committed barrier, command identity and requested quantity, not a result.
+Fast operations may advance before the host reads that intermediate state.
+Wait for the matching `command_id` and `command_complete`. Inspect
+`command_action`, `command_trade_id`, `command_operation_id` and
+`command_status` separately from the retained trade: refusing another OPEN
+does not replace the first trade or interrupt its reconciliation.
+When replaying an older operation of the retained trade, `command_status`
+refers to that operation. `status`, `retcode`, broker IDs and quantities
+continue to describe the retained trade's current operation.
+`barrier_reached` means a send **may** have occurred. Only observations can
+confirm executions. Requested, executed, open and pending quantities are
+different. A partial IOC can have zero pending; a partial RETURN can have
+a live order. A confirmed rejection is not a fill. Zero tickets mean that
+the evidence is unavailable. Use `refresh()` or restart the session to
+reconcile, never a new command to work around an uncertain result.
+
+## Thread and memory ownership
+
+The worker owns the session and observes unresolved executions periodically.
+It never calls the application. On the Client owner thread, call
+`process_trade_events(limit)`. The global handler runs before the handler
+registered for the operation. Querying the bridge and stopping from a callback
+are supported; stopping or destroying the session in the global handler
+suppresses the operation handler. Recursive pumps are rejected. A callback argument lives through
+that call only. Copy it for retention. The bounded queue holds 2–1024 entries.
+When the consumer falls behind it receives GAP with the last delivered
+revision, then a fresh snapshot. Read `snapshot()` independently of the queue.
+Revisions are local to the session, not durable sequence numbers.
+
+Stop or destroy the move-only manager on its owner thread. Repeated stop is
+safe. Stop can discard a queued but unstarted command; it waits for an active
+worker, including a synchronous transport call. It does not cancel a broker
+order. Runtime shutdown joins workers before Python finalization. A manager
+cannot be used after Client shutdown or unload. Do not unload the DLL while
+any C API call is running. A foreign-thread destructor defers cleanup until
+Client shutdown; the C++ facade rejects foreign-thread operations.
+
+ABI 8 and the observation API are unchanged. Resolve the optional
+`mt5bridge_manager_api_v1` export and pass exactly `sizeof(Mt5ManagerApiV1)`.
+Verify both returned size and version before using its five C functions.
+Handles belong to that runtime and DLL instance only. Input strings are
+borrowed during calls; all outputs belong to the caller. Copy thread-local
+`mt5bridge_last_error()` text before another bridge call. See the
+[C contract](../include/mt5bridge/trade/manager.h). There is no cross-CRT
+allocation, Python object, C++ callback or opaque function context to free.
+
+## Optional terminal qualification
+
+The [smoke harness](../examples/managed_demo_smoke.py) uses the matching
+64-bit CPython 3.11 and the V1 table. Use a trusted DLL, the official
+MetaTrader5 package and an already selected DEMO account. No login or
+password is set by the harness. Do not select the test module on a broker
+machine. The separate installed-SDK test runs this harness only against the
+file-backed fake.
+
+Read-only inspection from the repository root (sample placeholders):
+
+```powershell
+py -3.11 examples/managed_demo_smoke.py --dll C:\sdk\bin\mt5_bridge.dll --server Your-Demo --login 123456 --symbol EURUSD
+```
+
+It reports the observed identity, execution, filling mask, volume grid and
+preflight duration. This is diagnostic timing, **not** a broker latency SLA.
+The native collector repeats strict permission, freshness and inventory
+checks; the host probe grants no authority. The smoke accepts only full
+Market Execution and an exact 0.01-lot step multiple. FOK is preferred
+over IOC. Test another symbol by inspecting it first, never by increasing
+volume or changing accounts automatically.
+
+For observation-only recovery add `--journal C:\stable\account --observe`.
+The shared directory must already exist and must be the same for every
+cooperating process. Never point a second invocation at a fresh directory
+to bypass a durable trade. Only following explicit approval for that pinned
+DEMO account and symbol, the mutually exclusive
+`--confirm-one-demo-round-trip` option starts one 0.01-lot BUY in an empty
+session. The only possible reduction is one CLOSE of the same freshly
+confirmed position and amount. A partial, rejection, changed identity or
+timeout never causes resubmission. Use observation-only recovery and
+inspect the broker and journal if interrupted. An unresolved execution can
+leave real **demo** exposure requiring manual supervision.
+No live-account operation is permitted.

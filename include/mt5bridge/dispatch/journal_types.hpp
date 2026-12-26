@@ -43,12 +43,16 @@ enum class ManagedSettlementMode : std::uint32_t {
 enum class RequestPayloadEncoding : std::uint32_t {
     opaque = 0,             ///< Legacy bytes; never infer a newer authority contract.
     typed_managed_open = 1, ///< Explicit v7 typed Market OPEN binding.
+    typed_managed_close = 2, ///< A typed DEAL consuming one isolated position.
+    typed_managed_cancel = 3, ///< REMOVE of the proved live RETURN remainder only.
 };
 
 /// \brief Tests whether a request encoding discriminator is supported.
 inline constexpr bool valid_request_payload_encoding(RequestPayloadEncoding encoding) {
     return encoding == RequestPayloadEncoding::opaque ||
-           encoding == RequestPayloadEncoding::typed_managed_open;
+           encoding == RequestPayloadEncoding::typed_managed_open ||
+           encoding == RequestPayloadEncoding::typed_managed_close ||
+           encoding == RequestPayloadEncoding::typed_managed_cancel;
 }
 
 /// \enum OperationState
@@ -104,6 +108,7 @@ struct ReconciliationDescriptor {
                 (predicate.ticket == 0 && predicate.correlation_id == 0))
                 return false;
             const bool history =
+                predicate.kind == ReconciliationPredicateKind::broker_order_present ||
                 predicate.kind == ReconciliationPredicateKind::history_order_present ||
                 predicate.kind == ReconciliationPredicateKind::history_order_absent ||
                 predicate.kind == ReconciliationPredicateKind::history_deal_present ||
@@ -126,6 +131,7 @@ struct ReconciliationDescriptor {
             case ReconciliationPredicateKind::active_order_absent:
             case ReconciliationPredicateKind::position_present:
             case ReconciliationPredicateKind::position_absent:
+            case ReconciliationPredicateKind::broker_order_present:
             case ReconciliationPredicateKind::history_order_present:
             case ReconciliationPredicateKind::history_order_absent:
             case ReconciliationPredicateKind::history_deal_present:
@@ -346,6 +352,21 @@ struct OperationKey {
     }
 };
 
+/// \brief One consumed exit in a position-targeted operation's cumulative settlement.
+struct ManagedExitDeal {
+    std::uint64_t ticket = 0;
+    std::uint64_t nanolots = 0;
+    std::int64_t time_msc = 0;
+
+    /// \brief Historical replay must preserve the identity, amount and execution time.
+    bool operator==(const ManagedExitDeal &other) const {
+        return ticket == other.ticket && nanolots == other.nanolots && time_msc == other.time_msc;
+    }
+};
+
+/// \brief Bounds each typed CLOSE journal extension before allocation.
+inline constexpr std::size_t kMaxManagedExitDeals = 4096;
+
 /// \struct OperationRecord
 /// \brief Durable operation intent and lifecycle state.
 struct OperationRecord {
@@ -369,6 +390,8 @@ struct OperationRecord {
     std::vector<ReconciliationBinding>
         reconciliation_bindings; ///< Durable broker identities derived from result evidence.
     std::uint64_t settled_volume = 0; ///< Authoritative managed volume proved by settlement.
+    bool remainder_final = false; ///< Terminal partial: unfilled quantity cannot execute.
+    std::vector<ManagedExitDeal> exit_deals; ///< Complete sorted cumulative CLOSE evidence.
 
     /// \brief Tests whether the record can be persisted or recovered safely.
     /// \return True when identity, payload, state pair, revision, and fencing agree.
@@ -380,9 +403,41 @@ struct OperationRecord {
             (request_encoding == RequestPayloadEncoding::typed_managed_open &&
              (operation_kind != OperationKind::open ||
               settlement_mode != ManagedSettlementMode::legacy)) ||
+            (request_encoding == RequestPayloadEncoding::typed_managed_cancel &&
+             (operation_kind != OperationKind::cancel ||
+              settlement_mode != ManagedSettlementMode::legacy || !reconciliation_bindings.empty())) ||
             !valid_operation_state(operation_state) || !valid_journal_state(journal_state))
             return false;
+        if (request_encoding == RequestPayloadEncoding::typed_managed_close) {
+            if (operation_kind != OperationKind::close || settlement_mode != ManagedSettlementMode::legacy ||
+                exit_deals.size() > kMaxManagedExitDeals)
+                return false;
+            std::uint64_t total = 0;
+            std::uint64_t previous = 0;
+            for (const auto &deal : exit_deals) {
+                if (deal.ticket <= previous || !deal.nanolots || deal.time_msc <= 0 ||
+                    deal.nanolots > settled_volume - total)
+                    return false;
+                previous = deal.ticket;
+                total += deal.nanolots;
+            }
+            if (total != settled_volume)
+                return false;
+        } else if (!exit_deals.empty()) {
+            return false;
+        }
         if (!valid_state_pair(journal_state, operation_state))
+            return false;
+        if (request_encoding == RequestPayloadEncoding::opaque && reconciliation_descriptor) {
+            for (const auto &predicate : reconciliation_descriptor->predicates)
+                if (predicate.kind == ReconciliationPredicateKind::broker_order_present)
+                    return false;
+        }
+        if (remainder_final &&
+            (request_encoding == RequestPayloadEncoding::opaque ||
+             operation_state != OperationState::partially_filled || !settled_volume ||
+             journal_state != JournalState::reconciling || result_payload.empty() ||
+             reconciliation_bindings.empty()))
             return false;
         if (reconciliation_descriptor &&
             (!reconciliation_descriptor->valid() ||

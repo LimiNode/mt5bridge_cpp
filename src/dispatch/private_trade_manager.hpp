@@ -9,6 +9,8 @@
 #include <memory>
 #include <optional>
 
+namespace mt5bridge::trade { class ManagedSession; }
+
 namespace mt5bridge::dispatch {
 
 /// \enum PrivateTradeManagerStatus
@@ -40,9 +42,8 @@ struct PrivateTradeManagerResult {
 /// account lease, establish the fresh environment proof, and invoke it only
 /// from the trade-critical runtime lane. A Python-backed transport remains
 /// responsible for the GIL, module lifetime, request decoding, and the
-/// bounded pre-send request-shape gate. This class does not grant those
-/// capabilities or expose an ABI; managed symbol/side authority remains a
-/// future owner-factory responsibility.
+/// bounded pre-send request-shape gate. Only the lease-owning ManagedSession
+/// can pass a checked typed record. The raw entry points cannot adopt it.
 class PrivateTradeManager final {
 public:
     /// \brief Binds one initially empty managed trade to existing private seams.
@@ -99,6 +100,20 @@ public:
     void shutdown();
 
 private:
+    friend class trade::ManagedSession;
+
+    /// \brief Installs a state reconstructed by the lease-owning session.
+    bool bind_session_state(managed_trade::ManagedTradeState state,
+                            ManagedOwnership *ownership = nullptr);
+
+    /// \brief Continues the unique queued operation created by the sealed factory.
+    OwnerStepResult prepare_created(const OperationRecord &created,
+                                    ReconciliationDescriptor descriptor);
+
+    /// \brief Routes only the exact, freshly revalidated record to the common gate.
+    PrivateTradeManagerResult execute_pending(const DispatchAdmissionRequest &request,
+                                               const OperationRecord *checked);
+
     PrivateTradeManagerResult check_action(const OperationKey &key,
                                            PrivateOwnerLoopStepStatus required);
 

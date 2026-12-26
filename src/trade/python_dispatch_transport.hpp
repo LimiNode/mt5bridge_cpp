@@ -9,6 +9,8 @@
 
 struct _object;
 
+namespace mt5bridge::trade { class ManagedOpenCapabilitySnapshot; }
+
 namespace mt5bridge::runtime {
 
 /// \brief Decodes legacy JSON or validates/extracts canonical typed request JSON.
@@ -18,13 +20,18 @@ namespace mt5bridge::runtime {
 /// shared by factory round-trip checks and submit_once; it never submits.
 _object *decode_dispatch_request(const OperationRecord &record);
 
+/// \brief Rechecks a retained broker receipt against exact typed intent and tickets.
+/// \note Caller holds runtime admission/GIL. No terminal access or send authority.
+std::optional<std::uint32_t> decode_managed_receipt(const OperationRecord &record);
+
 /// \class Mt5PythonAccountProbe
 /// \brief Reads the selected account from an embedded MetaTrader5 module.
 class Mt5PythonAccountProbe final : public CurrentAccountProbe {
 public:
     /// \brief Binds the probe to a borrowed `MetaTrader5` module.
     /// \param mt5 Borrowed module object; the caller owns its lifetime.
-    explicit Mt5PythonAccountProbe(_object *mt5) : mt5_(mt5) {}
+    explicit Mt5PythonAccountProbe(_object *mt5, bool require_demo = false)
+        : mt5_(mt5), require_demo_(require_demo) {}
 
     /// \brief Reads the current server/login identity.
     /// \return A complete account key, or empty when Python returned invalid data.
@@ -32,6 +39,7 @@ public:
 
 private:
     _object *mt5_ = nullptr;
+    bool require_demo_ = false;
 };
 
 /// \class Mt5PythonDispatchTransport
@@ -56,6 +64,12 @@ public:
     BackendCallResult submit_once(const OperationRecord &record) override;
 
 private:
+    friend class ManagedRuntime;
+
+    /// \brief Common decoder and Python call after the applicable authority gate.
+    BackendCallResult submit_checked(const OperationRecord &record,
+                                     const trade::ManagedOpenCapabilitySnapshot *source);
+
     _object *mt5_ = nullptr;
     CurrentAccountProbe &account_probe_;
 };

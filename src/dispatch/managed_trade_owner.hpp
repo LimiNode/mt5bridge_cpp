@@ -13,7 +13,11 @@
 #include <optional>
 #include <vector>
 
+namespace mt5bridge::trade { class ManagedSession; }
+
 namespace mt5bridge::dispatch {
+
+class ManagedOwnership;
 
 /// \enum OwnerStepStatus
 /// \brief Reports one bounded owner-loop progression step.
@@ -190,6 +194,23 @@ public:
         bool deadline_expired = false);
 
 private:
+    friend class PrivateTradeManager;
+    friend class trade::ManagedSession;
+
+    /// \brief Replays one validated durable settlement through the logical owner.
+    static bool replay_settlement(managed_trade::ManagedTradeState &state,
+                                  const OperationRecord &record);
+
+    /// \brief Shared candidate transition for typed and opaque preparation.
+    static bool start_close(managed_trade::ManagedTradeState &state, managed_trade::Volume volume);
+
+    /// \brief Continues the unique queued creation, never replacing its request bytes.
+    OwnerStepResult finish_preparation(managed_trade::ManagedTradeState candidate,
+                                       ReconciliationDescriptor descriptor);
+
+    /// \brief Runs the shared barrier after the raw or sealed manager gate.
+    OwnerStepResult dispatch_prepared(const DispatchAdmissionRequest &request);
+
     enum class DealDirection { entry, exit };
 
     /// \struct HistoryDealAttributionContext
@@ -243,6 +264,11 @@ private:
         const OperationReconciliationWorker &worker,
         const OperationRecord &open_record) const;
 
+    /// \brief Reconciles a proved RETURN cancellation and any last racing fill.
+    OwnerStepResult settle_return_removal(const OperationRecord &remove,
+        const OperationRecord &parent, const OperationReconciliationCycle &cycle,
+        OperationReconciliationWorker &worker);
+
     /// \brief Moves the durable journal record to observation-only reconciliation.
     bool mark_journal_reconciling(const OperationKey &key);
 
@@ -266,7 +292,8 @@ private:
     /// \return The fenced durable transition, or empty when ownership moved.
     std::optional<JournalMutationResult> fenced_settlement_transition(
         const OperationKey &key, OperationState target_state,
-        std::uint64_t settled_volume) const;
+        std::optional<std::uint64_t> settled_volume, bool remainder_final = false,
+        std::vector<ManagedExitDeal> exits = {}) const;
 
     /// \brief Validates the authoritative history-deal attribution context.
     /// \param cycle Confirmed observation cycle carrying the graph sample.
@@ -279,24 +306,17 @@ private:
         const OperationReconciliationWorker &worker,
         const OperationRecord &record, DealDirection direction) const;
 
-    /// \brief Aggregates post-baseline entry deals for initial OPEN settlement.
+    /// \brief Requires fresh B3D publication before any exact OPEN settlement.
+    bool publish_open(const OperationRecord &record, const ObservationGraph &graph,
+                      std::uint64_t executed) const;
+
+    /// \brief Aggregates each unique attributed deal for initial and late settlement.
     /// \param cycle Confirmed observation cycle carrying the graph sample.
     /// \param worker Worker that produced the cycle and its baseline.
     /// \param record Durable operation record with result-derived bindings.
     /// \return Fresh logical executed volume, or empty when attribution is
     ///         incomplete or the broker volume cannot be represented safely.
     std::optional<managed_trade::Volume> history_deal_volume(
-        const OperationReconciliationCycle &cycle,
-        const OperationReconciliationWorker &worker,
-        const OperationRecord &record, DealDirection direction) const;
-
-    /// \brief Aggregates cumulative attributed volume for a late OPEN or CLOSE fill.
-    /// \param cycle Confirmed observation cycle carrying a complete history window.
-    /// \param worker Worker that produced the cycle and its baseline.
-    /// \param record Durable operation record with result-derived bindings.
-    /// \return Cumulative logical entry volume, or empty when the authoritative
-    ///         window or deal fields are incomplete.
-    std::optional<managed_trade::Volume> history_deal_cumulative_volume(
         const OperationReconciliationCycle &cycle,
         const OperationReconciliationWorker &worker,
         const OperationRecord &record, DealDirection direction) const;
@@ -310,6 +330,7 @@ private:
     const SingleWriterLease &lease_;
     runtime::DispatchTransport &transport_;
     std::uint64_t session_fencing_token_ = 0;
+    ManagedOwnership *ownership_ = nullptr; ///< Only installed by the typed session.
 };
 
 } // namespace mt5bridge::dispatch

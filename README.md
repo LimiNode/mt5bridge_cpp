@@ -183,8 +183,8 @@ active domains explicitly; an observed empty active snapshot clears that
 namespace, while history observations retain revision-tagged coverage windows.
 Use the domain revision and baseline-aware history coverage helpers before
 treating absence as evidence. The graph never calls MT5 or sends an order;
-durable journal and managed `TradeId`/`OperationId` association remain the next
-stage. Each graph has a process-local `instance_id()` and is non-copyable; a
+the managed session binds this evidence to a durable operation.
+Each graph has a process-local `instance_id()` and is non-copyable; a
 `ReconciliationBaseline` captured from one graph cannot be reused with another
 graph, even when account and revision values happen to match.
 
@@ -274,7 +274,21 @@ deterministically as `rejected`; transport failures remain unresolved and are
 never retried. No
 unmanaged public `order_send` is exposed.
 
-The complete source is [`examples/trade_observation_example.cpp`](examples/trade_observation_example.cpp).
+The complete observation source is [`examples/trade_observation_example.cpp`](examples/trade_observation_example.cpp).
+
+### Optional TradeManager V1 (DEMO only)
+
+The [installed C++17 example](examples/managed_trade_example.cpp) uses an
+isolated fake terminal. It opens 0.03 lots, closes 0.01, recovers in another
+process, closes 0.02 and can start the next trade. Build and run it with
+[the V1 SDK guide](docs/managed-trade-manager.md). The optional table extends
+ABI 8 without making the new export a dependency of existing consumers.
+
+Use the same absolute journal directory for every writer of the account.
+The manager accepts one active managed trade, requires unambiguous ownership,
+and does not automatically retry uncertain operations. Session startup and
+broker submission require a pinned DEMO account. There is no live-account
+or general-purpose order entry point.
 
 With a logged-in terminal, run the bounded native market-data smoke check from
 the build output directory (optionally pass a broker-specific symbol):
@@ -299,8 +313,7 @@ embedded runtime cannot discover it automatically.
   advisory `order_check`, and active/history order, position, and deal POD
   records through `trade.h`; it does not expose an unmanaged `order_send`.
 - The legacy JSON `open_market_buy` convenience method is disabled in ABI 8;
-  the Stage 2 journal now defines the pre-side-effect barrier, while the
-  internal backend call remains a later slice.
+  managed sends use the journal barrier and one-shot internal backend.
 - Realtime consumers use `mt5bridge_subscribe_ticks()` and host-driven
   `mt5bridge_process_events()`; overflow is reported as an explicit GAP event.
 - Only 64‑bit Windows builds are supported.

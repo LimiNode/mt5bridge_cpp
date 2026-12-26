@@ -2,7 +2,7 @@
 /// \brief Implements Python-free quantity/policy checks on unauthenticated inputs.
 
 #include "typed_managed_open_validation.hpp"
-#include "managed_opening_quantity_contract.hpp"
+#include "managed_quantity.hpp"
 
 #include <mt5bridge/dispatch/managed_broker_volume_mapping.hpp>
 
@@ -52,29 +52,25 @@ std::string_view bounded_identity(const char (&text)[Capacity]) {
 
 /// \brief Keeps SYMBOL_FILLING flags distinct from ORDER_FILLING enum values.
 bool supported_policy(const TypedManagedOpenIntent &intent,
-                      const Mt5SymbolCapabilities &symbol) {
+                      const Mt5SymbolCapabilities &symbol, OperationKind kind) {
     constexpr auto required = MT5BRIDGE_SYMBOL_KNOWN_TRADE_MODE |
                               MT5BRIDGE_SYMBOL_KNOWN_ORDER_MODE |
                               MT5BRIDGE_SYMBOL_KNOWN_TRADE_EXEMODE |
                               MT5BRIDGE_SYMBOL_KNOWN_FILLING_MODE;
-    // Only MARKET execution is supported: no price/deviation policy is inferred.
-    if ((symbol.known_fields & required) != required || symbol.trade_exemode != 2 ||
+    if ((symbol.known_fields & required) != required ||
+        symbol.trade_exemode != static_cast<std::uint32_t>(intent.execution) ||
         (symbol.order_mode & 1U) == 0 || (symbol.order_mode & ~127U) != 0 ||
-        (symbol.filling_mode & ~7U) != 0)
+        !valid_deal_policy(symbol.trade_exemode, static_cast<std::uint32_t>(intent.filling),
+                           symbol.filling_mode, intent.deviation_points.has_value()))
         return false;
-    const bool side_allowed = symbol.trade_mode == 4 ||
-        (symbol.trade_mode == 1 && intent.side == ManagedOpenSide::buy) ||
-        (symbol.trade_mode == 2 && intent.side == ManagedOpenSide::sell);
-    const std::uint32_t filling_flag =
-        intent.filling == ManagedOpenFilling::fok ? 1U : 2U;
-    return side_allowed && (symbol.filling_mode & filling_flag) != 0;
+    return symbol_permits(symbol.trade_mode, static_cast<std::uint32_t>(intent.side), kind);
 }
 
 } // namespace
 
 ManagedOpenValidationResult validate_typed_managed_open(
     const TypedManagedOpenIntent &intent,
-    const SuppliedManagedOpenMetadata &supplied) {
+    const SuppliedManagedOpenMetadata &supplied, OperationKind kind) {
     using Status = ManagedOpenValidationStatus;
     const auto reject = [](Status status) {
         return ManagedOpenValidationResult{status, std::nullopt};
@@ -84,7 +80,9 @@ ManagedOpenValidationResult validate_typed_managed_open(
         intent.logical_volume == 0 ||
         (intent.side != ManagedOpenSide::buy && intent.side != ManagedOpenSide::sell) ||
         (intent.filling != ManagedOpenFilling::fok &&
-         intent.filling != ManagedOpenFilling::ioc))
+         intent.filling != ManagedOpenFilling::ioc &&
+         (intent.filling != ManagedOpenFilling::return_order ||
+          intent.execution == ManagedExecution::market)))
         return reject(Status::invalid_intent);
     const auto server = bounded_identity(supplied.account.server);
     if (!valid_identity(server, sizeof(supplied.account.server)) ||
@@ -101,7 +99,10 @@ ManagedOpenValidationResult validate_typed_managed_open(
     if (!valid_identity(intent.symbol, sizeof(symbol.symbol)) ||
         !valid_identity(name, sizeof(symbol.symbol)) || name != intent.symbol)
         return reject(Status::invalid_symbol);
-    if (!supported_policy(intent, symbol))
+    const bool priced = intent.execution != ManagedExecution::market;
+    if (!supported_policy(intent, symbol, kind) || supplied.quote.has_value() != priced ||
+        (priced && (intent.quantity_domain != ManagedQuantityDomain::nanolots ||
+                    !supplied.quote->valid())))
         return reject(Status::unsupported_policy);
     if ((symbol.known_fields & MT5BRIDGE_SYMBOL_KNOWN_VOLUME_LIMITS) == 0 ||
         !supplied.normalization.valid())
@@ -120,18 +121,22 @@ ManagedOpenValidationResult validate_typed_managed_open(
     };
     const auto minimum = convert(symbol.volume_min);
     const auto maximum = convert(symbol.volume_max);
-    const auto broker = map_managed_logical_units_to_broker_volume(
-        intent.logical_volume, normalization);
+    const auto broker = managed_broker_volume(
+        intent.quantity_domain, intent.logical_volume, normalization);
     if (!minimum || !maximum || !broker ||
         minimum->broker_units() > maximum->broker_units() ||
         broker->units < minimum->broker_units() || broker->units > maximum->broker_units())
         return reject(Status::invalid_quantity);
-    // B2's step-count logical map is temporary and never enters the owner state.
-    const auto round_trip = convert(static_cast<double>(intent.logical_volume));
-    if (!round_trip || round_trip->broker_units() != broker->units ||
-        !matches_managed_opening_quantity(
-            static_cast<double>(intent.logical_volume), *round_trip))
+    if (intent.quantity_domain == ManagedQuantityDomain::whole_lots) {
+        // A v1 lot count can be valid even when scaling it to nanolots would overflow.
+        const auto raw = static_cast<double>(intent.logical_volume);
+        const auto round_trip = convert(raw);
+        if (!round_trip || round_trip->broker_units() != broker->units ||
+            !matches_managed_opening_quantity(raw, *round_trip))
+            return reject(Status::invalid_quantity);
+    } else if (!exact_broker_round_trip(*broker)) {
         return reject(Status::invalid_quantity);
+    }
 
     if (!std::isfinite(symbol.volume_limit) || std::signbit(symbol.volume_limit))
         return reject(Status::invalid_quantity);

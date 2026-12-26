@@ -2,6 +2,7 @@
 /// \brief Implements fenced authoritative OPEN source verification.
 
 #include "managed_opening_source_verifier.hpp"
+#include "typed_managed_open_binding.hpp"
 
 #include "managed_opening_source_digest.hpp"
 
@@ -65,6 +66,13 @@ bool latest_complete_sample_contains(const ObservationGraph &graph,
 
 } // namespace
 
+ObservationWindow opening_fact_window(ObservationWindow declared, bool returning,
+                                      std::int64_t deal_time_msc) {
+    if (returning)
+        declared.to_msc = (std::max)(declared.to_msc, deal_time_msc);
+    return declared;
+}
+
 ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_locked(
     const ManagedOpeningProvenanceRequest &request) const {
     const auto &journal_store = journal_store_;
@@ -88,15 +96,16 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     if (!journal.record || !journal.record->valid())
         return invalid_evidence();
     const auto &record = *journal.record;
+    const bool managed = typed_open_source_available(record);
     if (record.key != request.operation_key || record.operation_kind != OperationKind::open ||
         record.revision != request.operation_revision ||
         !journal_at_least_result_persisted(record.journal_state) ||
         record.result_payload.empty() ||
-        record.journal_state != JournalState::result_persisted ||
         record.result_source_revision == 0 ||
         record.result_source_revision > record.revision ||
-        (record.operation_state != OperationState::accepted &&
-         record.operation_state != OperationState::reconciling) ||
+        (!managed && (record.journal_state != JournalState::result_persisted ||
+                      (record.operation_state != OperationState::accepted &&
+                       record.operation_state != OperationState::reconciling))) ||
         !record.reconciliation_descriptor)
         return invalid_evidence();
     const auto &descriptor = *record.reconciliation_descriptor;
@@ -204,16 +213,24 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     if (order_ticket == 0 || !direction)
         return invalid_evidence();
 
+    const bool returning = managed && descriptor.predicates.front().kind ==
+        ReconciliationPredicateKind::broker_order_present;
+    if (returning && (record.reconciliation_bindings.front().correlation_id != 1 ||
+                      record.reconciliation_bindings.front().broker_ticket != order_ticket))
+        return invalid_evidence();
     const auto authoritative_deals = graph.deals_for_order(order_ticket);
     if (authoritative_deals.empty())
         return invalid_evidence();
     std::map<std::uint64_t, const Mt5DealSnapshot *> deals_by_ticket;
     for (const auto &deal : authoritative_deals) {
+        const auto required = opening_fact_window(*declared_window, returning, deal.time_msc);
         if ((deal.known_fields & kRequiredDealFields) != kRequiredDealFields ||
             deal.entry != static_cast<std::uint32_t>(BrokerDealEntry::in) ||
             deal.position_id != request.position_identifier ||
             deal.time_msc < declared_window->from_msc ||
-            deal.time_msc > declared_window->to_msc ||
+            (!returning && deal.time_msc > declared_window->to_msc) ||
+            (returning && graph.history_deal_evidence_revision(deal.ticket) !=
+                              graph.domain_revision(ObservationDomain::history_deals)) ||
             direction_for_type(deal.type) != direction ||
             !latest_complete_sample_contains(graph, deal) ||
             (same_graph_instance &&
@@ -223,7 +240,7 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
              graph.history_deal_first_evidence_revision(deal.ticket) <=
                  descriptor.baseline.history_deals_revision()) ||
             !graph.history_deals_covered_at_exact(
-                *declared_window, graph.history_deal_evidence_revision(deal.ticket)) ||
+                required, graph.history_deal_evidence_revision(deal.ticket)) ||
             !deals_by_ticket.emplace(deal.ticket, &deal).second)
             return invalid_evidence();
     }
@@ -238,7 +255,7 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     }
     for (const auto &deal : graph.deals_for_position(request.position_identifier)) {
         if (deal.time_msc < declared_window->from_msc ||
-            deal.time_msc > declared_window->to_msc)
+            (!returning && deal.time_msc > declared_window->to_msc))
             continue;
         if (deal.order_ticket != order_ticket)
             return invalid_evidence();
@@ -264,7 +281,7 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
             !same_window(
                 {fact.admission_receipt().history_window_from_msc,
                  fact.admission_receipt().history_window_to_msc},
-                *declared_window) ||
+                opening_fact_window(*declared_window, returning, fact.deal_time_msc())) ||
             !fact_tickets.insert(fact.deal_ticket()).second)
             return invalid_evidence();
         const auto deal_it = deals_by_ticket.find(fact.deal_ticket());
@@ -287,7 +304,10 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
         // A restarted graph may contribute only a receipt that it can prove
         // from its own first complete observation. It cannot claim the old
         // graph's baseline by selecting a matching numeric revision.
-        if ((!original_graph_receipt && !current_graph_receipt) ||
+        // A typed operation may have crashed after writing a receipt in an
+        // intermediate process. Never compare its clock with this graph's:
+        // require the same immutable result and a fresh complete source set.
+        if ((!original_graph_receipt && !current_graph_receipt && !managed) ||
             receipt.history_coverage_revision != receipt.source_revision ||
             (original_graph_receipt &&
              receipt.source_revision <= descriptor.baseline.history_deals_revision()) ||
@@ -323,6 +343,9 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     if (descriptor.requested_volume == 0 ||
         frontier->cumulative_managed_logical_units() > descriptor.requested_volume ||
         (record.settled_volume != 0 &&
+         !(managed && record.operation_state == OperationState::partially_filled &&
+           !record.remainder_final &&
+           record.settled_volume < frontier->cumulative_managed_logical_units()) &&
          record.settled_volume != frontier->cumulative_managed_logical_units()))
         return invalid_evidence();
 

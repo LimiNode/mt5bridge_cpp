@@ -100,8 +100,8 @@ public:
         : journal_(journal),
           key_(std::move(key)),
           descriptor_(journal_descriptor(journal_, key_)),
-          worker_(coordinator, std::move(collection_request),
-                  request_from_journal(journal_, key_, coordinator.graph())),
+          worker_(coordinator, collection_request,
+                  request_from_journal(journal_, key_, coordinator.graph(), collection_request)),
           settled_state_(descriptor_ ? descriptor_->settled_state
                                      : OperationState::filled) {}
 
@@ -263,12 +263,24 @@ private:
 
     static ReconciliationRequest request_from_journal(
         OperationJournal &journal, const OperationKey &key,
-        const ObservationGraph &graph) {
+        const ObservationGraph &graph, const ObservationCollectionRequest &collection) {
         const auto record = journal.find(key);
         if (!record)
             return {};
-        return request_from_descriptor(record->reconciliation_descriptor,
-                                       record->reconciliation_bindings, graph);
+        auto request = request_from_descriptor(record->reconciliation_descriptor,
+                                                record->reconciliation_bindings, graph);
+        // A bound RETURN order can leave the active book long after its first fill.
+        // Extend only this cycle's completion predicate, never the descriptor or deal anchor.
+        if (record->result_source_revision && record->reconciliation_bindings.size() == 2 &&
+            request.predicates.size() == 2 && collection.history_orders_window) {
+            auto &order = request.predicates.front();
+            if (order.kind == ReconciliationPredicateKind::broker_order_present &&
+                order.ticket && order.history_window &&
+                collection.history_orders_window->from_msc <= order.history_window->from_msc)
+                order.history_window->to_msc = (std::max)(
+                    order.history_window->to_msc, collection.history_orders_window->to_msc);
+        }
+        return request;
     }
 
     static bool baseline_usable(const ReconciliationBaseline &baseline,

@@ -457,49 +457,29 @@ worker process.
    the non-resendable submitting edge. A fresh private owner loop and a new
    observation graph can settle that same operation only after matching
    history-deal evidence; the transport call is never repeated.
-   A private, caller-driven `PrivateTradeManager` now composes this path for
-   exactly one OPEN slice and one managed `TradeId`: lease-checked startup,
-   durable intent preparation, fresh dispatch admission, one-shot execution,
-   read-only state, observation-only reconciliation, and local shutdown. It
-   reconstructs a complete prepared intent or a dispatched/settled OPEN from
-   the journal. An incomplete pre-dispatch write or a may-have-sent barrier
-   without reconstructable result remains blocked; it never creates resend
-   permission. This is internal orchestration, not a public asynchronous API.
-   Its caller remains responsible for the account lease, trade-critical runtime
-   lane, and fresh environment proof. The Python transport owns GIL/module
-   lifetime and a bounded request-shape gate; managed symbol/side/volume
-   authority remains with the future owner factory and is not implied here.
-   The separate [typed OPEN owner-factory plan](typed-managed-open-owner-factory-plan.md)
-   defines the review slices. Its first Python-free typed numeric/policy validator
-   now checks supplied account/symbol consistency, whole-lot quantity and Market
-   FOK/IOC compatibility. The candidate grants no authority and is not wired to
-   the manager/runtime. Market-only support is a temporary first-slice boundary,
-   not a permanent bridge restriction. The next reviewed slices are runtime-owned
-   capability collection, then canonical Market FOK/IOC serialization with a
-   versioned immutable journal binding, and private manager integration before
-   the existing barrier to prove the first fake-MT5 end-to-end OPEN. INSTANT ->
-   REQUEST -> EXCHANGE policy expansion follows that first vertical path with
-   mode-specific price/deviation/filling, including RETURN where allowed, using
-   the same journal, transport and reconciliation. This is not an implemented factory
-   or a live-trading permission; fractional managed settlement remains separate.
-   The separate [runtime-owned capability collector](runtime-owned-open-capability-collector.md)
-   now reads strict, bracketed account/symbol and complete account-wide position/
-   active-order observations through the existing trade-critical runtime lane.
-   It derives volume normalization from observed symbol step, retains local
-   age/runtime-generation/fencing scope, and conservatively blocks an
-   unencumbered OPEN on any existing symbol exposure. Collection success and
-   empty observed books are not dispatch permission or an external-trading lock.
-   No request serializer, journal binding or manager integration is added here.
-   The following private [canonical typed request/binding slice](typed-managed-open-request-binding.md)
-   now creates source-checked Market FOK/IOC values, checks actual shared Python
-   decoding and stores an immutable versioned inner payload in journal v7 with
-   explicit request encoding; v1-v6 remain opaque regardless of payload prefix.
-   It creates only queued intent, not a dispatch permit. The legacy manager and
-   transport reject typed submission until separately reviewed integration.
-   [Campaign evidence and remaining gates](trade-manager-campaign-progress.md)
-   separate this no-send slice from the next fake-MT5 end-to-end milestone.
-   The next public-facing layer is the high-level asynchronous `TradeManager`;
-   its side-effecting methods must follow [ADR-0004](adr/0004-trade-reconciliation.md).
+   The legacy, caller-driven `PrivateTradeManager` has no typed send right.
+   The internal `ManagedSession` owns its Windows lease and composes that
+   manager with the [runtime collector](runtime-owned-open-capability-collector.md),
+   [typed factory](typed-managed-open-request-binding.md), shared Python decoder,
+   observation coordinator and one-shot backend. The factory creates the
+   unique queued record. Only a fresh source comparison and a consistent
+   environment proof can precede the non-resendable barrier. A crash during
+   preparation blocks the intent. Recovery never sends.
+   Versions 1–6 remain opaque; v7 introduced the explicit encoding. New typed
+   requests use exact nanolots and a retained grid instead of overloading the
+   old whole-lot unit. V8 records terminal partials. V9 retains the consumed
+   exit ticket set in the same journal CAS as the settlement. The current
+   [ownership decision](adr/0047-managed-opening-ownership-authority.md)
+   explains isolation, opening allocations, service ticket changes and why
+   terminal closure is distinct from an absent position. Tests use an
+   embedded fake terminal and real Windows stores; see the
+   [campaign ledger](trade-manager-campaign-progress.md).
+   V10 adds typed REMOVE against an identified RETURN remainder.
+   The [TradeManager V1 SDK](managed-trade-manager.md) exposes a single
+   optional table through ABI 8. Its worker owns one session and its lease;
+   the host polls copied events and runs callbacks outside the DLL. Shutdown
+   closes admission, joins workers outside the lifecycle mutex and drains
+   runtime calls before finalizing CPython. No worker survives DLL unload.
 9. Add timed close obligations, then a separate execution planner for sliced
    entry/exit. Slicing must not be hidden inside a single-trade manager.
 10. Add hybrid virtual/broker exit policies and a risk engine only after the

@@ -21,6 +21,16 @@ class PythonAdapterTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(mt5bridge_py.Mt5OrderSnapshot), 472)
         self.assertEqual(ctypes.sizeof(mt5bridge_py.Mt5PositionSnapshot), 440)
         self.assertEqual(ctypes.sizeof(mt5bridge_py.Mt5DealSnapshot), 440)
+        api = mt5bridge_py.manager_api_v1()
+        self.assertIsNotNone(api)
+        self.assertEqual(api.struct_size, 48)
+        self.assertEqual(ctypes.sizeof(mt5bridge_py.Mt5ManagerOptionsV1), 32)
+        self.assertEqual(ctypes.sizeof(mt5bridge_py.Mt5ManagerIntentV1), 64)
+        self.assertEqual(ctypes.sizeof(mt5bridge_py.Mt5ManagerSnapshotV1), 152)
+        self.assertEqual(ctypes.sizeof(mt5bridge_py.Mt5ManagerEventV1), 168)
+        self.assertNotEqual(mt5bridge_py._lib.mt5bridge_manager_api_v1(0, ctypes.byref(api)), 0)
+        self.assertEqual(api.stop(0), 0)
+        self.assertNotEqual(api.snapshot(0, ctypes.byref(mt5bridge_py.Mt5ManagerSnapshotV1())), 0)
 
 
 if __name__ == "__main__":

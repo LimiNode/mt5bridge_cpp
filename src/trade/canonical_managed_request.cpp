@@ -1,14 +1,14 @@
-/// \file typed_managed_open_request.cpp
+/// \file canonical_managed_request.cpp
 /// \brief Joins authentic source to canonical durable intent without dispatching.
 
-#include "typed_managed_open_request.hpp"
+#include "canonical_managed_request.hpp"
 #include "managed_quantity.hpp"
 
 namespace mt5bridge::trade {
 namespace {
 
-using Status = TypedManagedOpenRequestStatus;
-using Binding = dispatch::TypedManagedOpenBinding;
+using Status = ManagedRequestStatus;
+using Binding = dispatch::ManagedRequestBinding;
 
 /// \brief Requires a matching isolated book on both collection passes.
 bool book_matches(const ManagedOpenCapabilitySnapshot &source,
@@ -115,18 +115,18 @@ bool same_policy(const Binding &left, const Binding &right) {
 
 } // namespace
 
-TypedManagedOpenRequestResult make_typed_managed_open_request(
+ManagedRequestResult make_typed_managed_open_request(
     const OperationKey &key, const dispatch::TypedManagedOpenIntent &intent,
     const ManagedOpenCapabilitySnapshot &snapshot, const WindowsSingleWriterLease &lease) {
-    return CanonicalManagedOpenRequest::create(key, intent, snapshot, lease, std::nullopt);
+    return CanonicalManagedRequest::create(key, intent, snapshot, lease, std::nullopt);
 }
 
-TypedManagedOpenRequestResult CanonicalManagedOpenRequest::create(
+ManagedRequestResult CanonicalManagedRequest::create(
     const OperationKey &key, const dispatch::TypedManagedOpenIntent &intent,
     const ManagedOpenCapabilitySnapshot &snapshot, const WindowsSingleWriterLease &lease,
     std::optional<dispatch::ManagedPositionTarget> close,
     std::optional<dispatch::ManagedRemainderTarget> cancel) {
-    TypedManagedOpenRequestResult result{Status::source_not_current, std::nullopt};
+    ManagedRequestResult result{Status::source_not_current, std::nullopt};
     if (!key.valid() || key.account != intent.account)
         return {Status::invalid_intent, std::nullopt};
     const bool held = lease.with_fencing_capability(key.account, snapshot.fencing_token(), [&] {
@@ -146,13 +146,13 @@ TypedManagedOpenRequestResult CanonicalManagedOpenRequest::create(
         auto binding = bind_source(key, *validated.candidate, snapshot, lease);
         binding.close = close;
         binding.cancel = cancel;
-        const auto json = dispatch::canonical_managed_open_json(binding);
+        const auto json = dispatch::canonical_managed_request_json(binding);
         if (!json) {
             result.status = Status::invalid_binding;
             return;
         }
         binding.request_json = *json;
-        auto payload = dispatch::encode_typed_managed_open_binding(binding);
+        auto payload = dispatch::encode_managed_request_binding(binding);
         if (!payload) {
             result.status = Status::invalid_binding;
             return;
@@ -163,20 +163,20 @@ TypedManagedOpenRequestResult CanonicalManagedOpenRequest::create(
         record.revision = 1;
         record.request_payload = *payload;
         record.request_encoding = binding.encoding();
-        if (!detail::typed_managed_open_decodes_in_runtime(record, snapshot.runtime_generation())) {
+        if (!detail::managed_request_decodes_in_runtime(record, snapshot.runtime_generation())) {
             result.status = Status::python_decode_failed;
             return;
         }
         if (!managed_open_capabilities_current(snapshot, lease))
             return;
-        result.request = CanonicalManagedOpenRequest(std::move(binding), std::move(*payload), snapshot);
+        result.request = CanonicalManagedRequest(std::move(binding), std::move(*payload), snapshot);
         result.status = Status::created;
     });
-    return held ? result : TypedManagedOpenRequestResult{Status::source_not_current, std::nullopt};
+    return held ? result : ManagedRequestResult{Status::source_not_current, std::nullopt};
 }
 
-JournalMutationResult persist_typed_managed_open_request(
-    WindowsFileJournalStore &store, const CanonicalManagedOpenRequest &request,
+JournalMutationResult persist_managed_request(
+    WindowsFileJournalStore &store, const CanonicalManagedRequest &request,
     const WindowsSingleWriterLease &lease) {
     JournalMutationResult result{JournalMutationStatus::invalid_record, std::nullopt};
     if (!store.ready() || store.directory() != lease.directory() ||
@@ -196,13 +196,13 @@ JournalMutationResult persist_typed_managed_open_request(
     return held ? result : JournalMutationResult{JournalMutationStatus::conflict, std::nullopt};
 }
 
-TypedManagedOpenRequestStatus revalidate_typed_managed_open_record(
+ManagedRequestStatus revalidate_managed_request_record(
     const OperationRecord &record, const ManagedOpenCapabilitySnapshot &snapshot,
     const WindowsSingleWriterLease &lease) {
     if (record.request_encoding == RequestPayloadEncoding::opaque ||
-        !record.valid() || !dispatch::typed_managed_open_record_valid(record))
+        !record.valid() || !dispatch::managed_request_record_valid(record))
         return Status::invalid_binding;
-    const auto binding = dispatch::decode_typed_managed_open_binding(record.request_payload);
+    const auto binding = dispatch::decode_managed_request_binding(record.request_payload);
     if (!binding)
         return Status::invalid_binding;
     // No source refresh can turn a may-have-sent historical record into new admission.
@@ -230,7 +230,7 @@ TypedManagedOpenRequestStatus revalidate_typed_managed_open_record(
             result = Status::capabilities_changed;
             return;
         }
-        if (!detail::typed_managed_open_decodes_in_runtime(record, snapshot.runtime_generation())) {
+        if (!detail::managed_request_decodes_in_runtime(record, snapshot.runtime_generation())) {
             result = Status::python_decode_failed;
             return;
         }

@@ -3,7 +3,7 @@
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
-#include "typed_managed_open_request.hpp"
+#include "canonical_managed_request.hpp"
 #include "file_store_support.hpp"
 #include "python_ref.hpp"
 #include "private_owner_loop.hpp"
@@ -26,10 +26,10 @@ using namespace mt5bridge;
 using namespace mt5bridge::trade;
 using namespace mt5bridge::dispatch;
 using runtime::PyRef;
-using Status = TypedManagedOpenRequestStatus;
+using Status = ManagedRequestStatus;
 
-static_assert(!std::is_default_constructible_v<CanonicalManagedOpenRequest>);
-static_assert(!std::is_constructible_v<CanonicalManagedOpenRequest, TypedManagedOpenBinding,
+static_assert(!std::is_default_constructible_v<CanonicalManagedRequest>);
+static_assert(!std::is_constructible_v<CanonicalManagedRequest, ManagedRequestBinding,
                                      std::vector<std::uint8_t>, ManagedOpenCapabilitySnapshot>);
 
 /// \brief Keeps all checks active in Windows Release.
@@ -84,7 +84,7 @@ ManagedOpenCapabilitySnapshot source(const AccountKey &account,
 }
 
 /// \brief Produces one whole-lot request with no JSON parameter or dispatch capability.
-CanonicalManagedOpenRequest request(const OperationKey &key,
+CanonicalManagedRequest request(const OperationKey &key,
                                    const ManagedOpenCapabilitySnapshot &snapshot,
                                    const WindowsSingleWriterLease &lease,
                                    ManagedOpenSide side = ManagedOpenSide::buy,
@@ -97,11 +97,11 @@ CanonicalManagedOpenRequest request(const OperationKey &key,
 }
 
 /// \brief Regenerates a self-consistent alternate tuple to exercise CAS, not just corruption.
-std::vector<std::uint8_t> encode(TypedManagedOpenBinding binding) {
-    const auto json = canonical_managed_open_json(binding);
+std::vector<std::uint8_t> encode(ManagedRequestBinding binding) {
+    const auto json = canonical_managed_request_json(binding);
     require(json.has_value(), "alternate binding not valid");
     binding.request_json = *json;
-    const auto bytes = encode_typed_managed_open_binding(binding);
+    const auto bytes = encode_managed_request_binding(binding);
     require(bytes.has_value(), "alternate binding encode failed");
     return *bytes;
 }
@@ -121,7 +121,7 @@ void immutable(WindowsFileJournalStore &store, const OperationRecord &record,
 
 /// \brief Checks every source-bound tuple member against native validation or immutable CAS.
 void test_tampering(WindowsFileJournalStore &store, const OperationRecord &record) {
-    const auto original = *decode_typed_managed_open_binding(record.request_payload);
+    const auto original = *decode_managed_request_binding(record.request_payload);
     for (unsigned field = 0; field != 19; ++field) {
         auto value = original;
         switch (field) {
@@ -149,16 +149,16 @@ void test_tampering(WindowsFileJournalStore &store, const OperationRecord &recor
     }
     auto domain = original;
     domain.quantity_domain = ManagedQuantityDomain::nanolots;
-    require(!canonical_managed_open_json(domain), "legacy units silently reinterpreted");
+    require(!canonical_managed_request_json(domain), "legacy units silently reinterpreted");
     domain.logical_volume = 1000000000;
     auto encoded_nanos = encode(domain);
-    require(decode_typed_managed_open_binding(encoded_nanos).has_value(),
+    require(decode_managed_request_binding(encoded_nanos).has_value(),
             "same lot amount with exact units did not round-trip");
     immutable(store, record, encoded_nanos);
     for (const auto offset : {8U, 16U}) {
         auto mixed = encoded_nanos;
         mixed[offset] = 1;
-        require(!decode_typed_managed_open_binding(mixed), "mixed domain/version accepted");
+        require(!decode_managed_request_binding(mixed), "mixed domain/version accepted");
     }
     domain = original;
     domain.broker_volume.step_units = 2;
@@ -172,33 +172,33 @@ void test_tampering(WindowsFileJournalStore &store, const OperationRecord &recor
     for (std::size_t index : {8U, 12U, 16U, 20U, 24U}) {
         auto corrupt = record.request_payload;
         corrupt[index] ^= 0x20;
-        require(!decode_typed_managed_open_binding(corrupt), "unknown version/tag accepted");
+        require(!decode_managed_request_binding(corrupt), "unknown version/tag accepted");
         immutable(store, record, corrupt);
     }
     for (std::size_t size : {1U, 5U, 8U, 10U}) {
         auto corrupt = record.request_payload;
         corrupt.resize(size);
-        require(is_typed_managed_open_payload(corrupt) &&
-                !decode_typed_managed_open_binding(corrupt), "truncated typed fell back");
+        require(is_managed_request_payload(corrupt) &&
+                !decode_managed_request_binding(corrupt), "truncated typed fell back");
         immutable(store, record, corrupt);
     }
     auto corrupt = record.request_payload;
     corrupt.push_back(0);
-    require(!decode_typed_managed_open_binding(corrupt), "trailing bytes accepted");
+    require(!decode_managed_request_binding(corrupt), "trailing bytes accepted");
     immutable(store, record, corrupt);
     corrupt = record.request_payload;
     corrupt.back() = ' ';
-    require(!decode_typed_managed_open_binding(corrupt), "edited JSON accepted");
+    require(!decode_managed_request_binding(corrupt), "edited JSON accepted");
     immutable(store, record, corrupt);
     immutable(store, record, {'{','}'});
     immutable(store, record, std::vector<std::uint8_t>(8193, 'M'));
     auto bad = original;
     bad.execution_mode = 0;
-    require(!canonical_managed_open_json(bad), "unsupported execution encoded");
+    require(!canonical_managed_request_json(bad), "unsupported execution encoded");
     bad = original; bad.broker_volume.units = 1;
-    require(!canonical_managed_open_json(bad), "one logical unit became .01 lots");
+    require(!canonical_managed_request_json(bad), "one logical unit became .01 lots");
     bad = original; bad.logical_volume = (std::numeric_limits<std::uint64_t>::max)();
-    require(!canonical_managed_open_json(bad), "overflow encoded");
+    require(!canonical_managed_request_json(bad), "overflow encoded");
     auto downgrade = record;
     ++downgrade.revision;
     downgrade.request_encoding = RequestPayloadEncoding::opaque;
@@ -309,7 +309,7 @@ void test_cas_contract(const AccountKey &account) {
         OperationState::filled, key.trade_id, key.operation_id, 1};
     require(forged.valid() && store.commit(forged, std::nullopt) == StoreCommitStatus::conflict,
             "typed initial insert carried a premature descriptor");
-    require(persist_typed_managed_open_request(store, value, lease).accepted(),
+    require(persist_managed_request(store, value, lease).accepted(),
             "valid typed queued creation rejected");
     OperationJournal journal(store);
     require(journal.recover(key).accepted(), "CAS fixture recovery failed");
@@ -347,7 +347,7 @@ void test_cas_contract(const AccountKey &account) {
     WindowsSingleWriterLease positive_lease(positive_directory.path, account);
     const auto positive_source = source(account, positive_lease);
     const auto positive_request = request(key, positive_source, positive_lease);
-    require(persist_typed_managed_open_request(positive_store, positive_request, positive_lease).accepted(),
+    require(persist_managed_request(positive_store, positive_request, positive_lease).accepted(),
             "rejection positive fixture creation failed");
     OperationJournal positive(positive_store);
     require(positive.recover(key).accepted(), "positive fixture recovery failed");
@@ -401,9 +401,9 @@ void run() {
     }
     const OperationKey key{account, 2, 1};
     auto value = request(key, snapshot, lease);
-    const auto created = persist_typed_managed_open_request(store, value, lease);
+    const auto created = persist_managed_request(store, value, lease);
     require(created.accepted(), "durable typed creation failed");
-    require(!persist_typed_managed_open_request(store, value, lease).accepted(), "duplicate accepted");
+    require(!persist_managed_request(store, value, lease).accepted(), "duplicate accepted");
     test_tampering(store, *created.record);
     test_corrupt_file(directory.path, *created.record);
 
@@ -428,17 +428,17 @@ void run() {
     require(loaded.record && scanned.complete() && scanned.records.size() == 1 &&
             loaded.record->request_payload == value.payload(), "prepared restart changed binding");
     snapshot = source(account, lease);
-    require(revalidate_typed_managed_open_record(*loaded.record, snapshot, lease) == Status::pre_dispatch_match,
+    require(revalidate_managed_request_record(*loaded.record, snapshot, lease) == Status::pre_dispatch_match,
             "prepared historical record does not match fresh source");
     auto rejected = *created.record;
     rejected.operation_state = OperationState::rejected;
-    require(revalidate_typed_managed_open_record(rejected, snapshot, lease) == Status::not_dispatchable,
+    require(revalidate_managed_request_record(rejected, snapshot, lease) == Status::not_dispatchable,
             "rejected pre-barrier operation was reactivated by replay");
     for (const auto terminal : {OperationState::rejected, OperationState::failed}) {
         const OperationKey terminal_key{account, 7, static_cast<std::uint64_t>(terminal) + 1};
         snapshot = source(account, lease);
         const auto terminal_request = request(terminal_key, snapshot, lease);
-        require(persist_typed_managed_open_request(store, terminal_request, lease).accepted(),
+        require(persist_managed_request(store, terminal_request, lease).accepted(),
                 "terminal fixture creation failed");
         OperationJournal terminal_journal(store);
         require(terminal_journal.recover(terminal_key).accepted() &&
@@ -456,10 +456,10 @@ void run() {
                 retained.record->operation_state == terminal, "terminal rewind mutated durable record");
     }
     const auto changed_policy = source(account, lease, "quarter");
-    require(revalidate_typed_managed_open_record(*loaded.record, changed_policy, lease) ==
+    require(revalidate_managed_request_record(*loaded.record, changed_policy, lease) ==
                 Status::capabilities_changed, "changed capability domain accepted");
     const auto changed_maximum = source(account, lease, "changed-maximum");
-    require(revalidate_typed_managed_open_record(*loaded.record, changed_maximum, lease) ==
+    require(revalidate_managed_request_record(*loaded.record, changed_maximum, lease) ==
                 Status::capabilities_changed, "changed still-compatible limits accepted");
     const auto exposure = source(account, lease, "netting-exposure");
     require(!make_typed_managed_open_request({account, 3, 1},
@@ -510,7 +510,7 @@ void run() {
             "dispatching barrier repeated");
     OperationJournal recovered(restarted);
     const auto post = recovered.recover(key);
-    require(post.accepted() && revalidate_typed_managed_open_record(*post.record, snapshot, lease) ==
+    require(post.accepted() && revalidate_managed_request_record(*post.record, snapshot, lease) ==
                 Status::reconcile_only, "post-barrier replay regained send authority");
     ObservationGraph admission_graph(account);
     EnvironmentConsistencyRequest scope;
@@ -532,7 +532,7 @@ void run() {
     const auto reconciling = recovered.transition_operation(key, OperationState::reconciling);
     require(reconciling.accepted(), "legal reconciliation transition rejected");
     test_tampering(store, *reconciling.record);
-    require(revalidate_typed_managed_open_record(*reconciling.record, snapshot, lease) ==
+    require(revalidate_managed_request_record(*reconciling.record, snapshot, lease) ==
                 Status::reconcile_only, "result-bearing replay regained authority");
 
     OperationRecord legacy;
@@ -545,7 +545,7 @@ void run() {
     auto upgraded_binding = value.binding(); upgraded_binding.key = legacy.key;
     upgrade.request_payload = encode(upgraded_binding);
     require(store.commit(upgrade, 1) != StoreCommitStatus::committed, "legacy gained typed authority");
-    require(revalidate_typed_managed_open_record(legacy, snapshot, lease) == Status::invalid_binding,
+    require(revalidate_managed_request_record(legacy, snapshot, lease) == Status::invalid_binding,
             "legacy record gained replay authority");
 
     Directory other;
@@ -557,7 +557,7 @@ void run() {
     require(!make_typed_managed_open_request({account, 5, 2},
                 {account, "EURUSD", ManagedOpenSide::buy, 1, ManagedOpenFilling::fok},
                 snapshot, lease).request, "expired source authorized request");
-    require(!persist_typed_managed_open_request(store, value, lease).accepted(), "expired factory persisted");
+    require(!persist_managed_request(store, value, lease).accepted(), "expired factory persisted");
     python("import MetaTrader5 as mt5\nassert mt5.stats()['order_send']==0");
 }
 } // namespace

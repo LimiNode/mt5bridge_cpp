@@ -2,7 +2,7 @@
 /// \brief Implements durable source-derived OPEN allocation publication.
 
 #include "managed_opening_allocation.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 
 #include "managed_opening_fact_store.hpp"
 #include "managed_opening_source_verifier.hpp"

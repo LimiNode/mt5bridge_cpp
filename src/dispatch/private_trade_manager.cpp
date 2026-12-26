@@ -2,7 +2,7 @@
 /// \brief Implements the bounded private OPEN manager composition.
 
 #include "private_trade_manager.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 
 #include <utility>
 
@@ -110,7 +110,7 @@ OwnerStepResult PrivateTradeManager::prepare_created(
     const OperationRecord &created, ReconciliationDescriptor descriptor) {
     if (!owner_ || !loop_.ready() || !descriptor.valid() ||
         created.request_encoding == RequestPayloadEncoding::opaque ||
-        !typed_managed_open_record_valid(created) ||
+        !managed_request_record_valid(created) ||
         created.key.account != account_ || created.key.trade_id != initial_.trade_id.value ||
         descriptor.account != account_ || descriptor.trade_id != created.key.trade_id ||
         descriptor.operation_id != created.key.operation_id ||
@@ -123,7 +123,7 @@ OwnerStepResult PrivateTradeManager::prepare_created(
         pending->request_payload != created.request_payload)
         return {};
     if (created.operation_kind == OperationKind::cancel) {
-        const auto removal = decode_typed_managed_open_binding(created.request_payload);
+        const auto removal = decode_managed_request_binding(created.request_payload);
         const auto parent = journal_.find({account_, created.key.trade_id, created.key.operation_id - 1});
         if (!parent || !removal || !matches_return_source(*removal, *parent) ||
             parent->remainder_final || parent->operation_state != OperationState::partially_filled ||
@@ -195,7 +195,7 @@ PrivateTradeManagerResult PrivateTradeManager::check_action(
          action.status != PrivateOwnerLoopStepStatus::resume_pre_dispatch) ||
         selected.request_encoding != RequestPayloadEncoding::typed_managed_cancel)
         return {PrivateTradeManagerStatus::blocked, std::nullopt};
-    const auto removal = decode_typed_managed_open_binding(selected.request_payload);
+    const auto removal = decode_managed_request_binding(selected.request_payload);
     const auto parent = journal_.find(key);
     if (!removal || !parent || parent->operation_state != OperationState::partially_filled ||
         parent->remainder_final || !matches_return_source(*removal, *parent))
@@ -235,7 +235,7 @@ PrivateTradeManagerResult PrivateTradeManager::execute_pending(
             const auto pending = journal_.find(key);
             if (!pending || checked->key != key || checked->revision != pending->revision ||
                 checked->request_encoding == RequestPayloadEncoding::opaque ||
-                !typed_managed_open_payload_cas_compatible(*checked, *pending)) {
+                !managed_request_payload_cas_compatible(*checked, *pending)) {
                 result = {PrivateTradeManagerStatus::blocked, std::nullopt};
                 return;
             }

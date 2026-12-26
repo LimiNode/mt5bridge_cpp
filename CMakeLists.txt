@@ -44,7 +44,7 @@ add_library(mt5bridge_journal STATIC
             src/dispatch/file_managed_opening_allocation_store.cpp
             src/dispatch/managed_opening_source_verifier.cpp
             src/dispatch/managed_opening_provenance_producer.cpp
-            src/dispatch/typed_managed_open_binding.cpp)
+            src/dispatch/managed_request_binding.cpp)
 target_include_directories(mt5bridge_journal PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
@@ -467,7 +467,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                 src/trade/managed_session.cpp
                 src/trade/managed_runtime.cpp
                 src/trade/managed_open_capability_collector.cpp
-                src/trade/typed_managed_open_request.cpp
+                src/trade/canonical_managed_request.cpp
                 src/trade/python_dispatch_transport.cpp)
     target_include_directories(mt5_bridge PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
@@ -491,9 +491,9 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                                     tests/typed_managed_open_validation_test.cpp
                                     src/trade/managed_session.cpp
                                     src/trade/managed_runtime.cpp
-                                    src/trade/typed_managed_open_request.cpp
+                                    src/trade/canonical_managed_request.cpp
                                     src/trade/python_dispatch_transport.cpp
-                                    src/dispatch/typed_managed_open_binding.cpp
+                                    src/dispatch/managed_request_binding.cpp
                                     src/dispatch/file_journal_store.cpp
                                     src/dispatch/managed_trade_owner.cpp
                                     src/dispatch/managed_ownership.cpp

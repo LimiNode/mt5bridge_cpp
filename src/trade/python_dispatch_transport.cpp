@@ -10,6 +10,7 @@
 #include "managed_open_capability_collector.hpp"
 #include "managed_execution_trace.hpp"
 #include "python_ref.hpp"
+#include "python_fields.hpp"
 #include "typed_managed_open_binding.hpp"
 #include "managed_opening_quantity_contract.hpp"
 #include "managed_quantity.hpp"
@@ -29,19 +30,10 @@ namespace {
 /// \param name Field name to read.
 /// \return Owned field reference, or empty when the field is absent.
 PyRef field(PyObject *object, const char *name) {
-    if (!object)
-        return PyRef();
-    if (PyDict_Check(object)) {
-        PyObject *value = PyDict_GetItemString(object, name);
-        if (!value)
-            return PyRef();
-        Py_INCREF(value);
-        return PyRef(value);
-    }
-    PyObject *value = PyObject_GetAttrString(object, name);
+    auto value = trade_field(object, name);
     if (!value)
         PyErr_Clear();
-    return PyRef(value);
+    return value;
 }
 
 /// \brief Reads one required non-negative integer field.
@@ -51,16 +43,10 @@ PyRef field(PyObject *object, const char *name) {
 /// \return True when the field is present and representable as uint64.
 bool read_uint64(PyObject *object, const char *name, std::uint64_t *value) {
     PyRef item(field(object, name));
-    if (!item || !PyLong_CheckExact(item.get())) {
+    if (!exact_unsigned(item.get(), *value)) {
         PyErr_Clear();
         return false;
     }
-    const unsigned long long converted = PyLong_AsUnsignedLongLong(item.get());
-    if (PyErr_Occurred()) {
-        PyErr_Clear();
-        return false;
-    }
-    *value = static_cast<std::uint64_t>(converted);
     return true;
 }
 
@@ -106,13 +92,8 @@ bool read_uint32(PyObject *object, const char *name, std::uint32_t *value) {
 /// \return True when the field is a finite Python float or integer.
 bool read_double(PyObject *object, const char *name, double *value = nullptr) {
     PyRef item(field(object, name));
-    if (!item || item.get() == Py_None ||
-        (!PyFloat_CheckExact(item.get()) && !PyLong_CheckExact(item.get()))) {
-        PyErr_Clear();
-        return false;
-    }
-    const double converted = PyFloat_AsDouble(item.get());
-    if (PyErr_Occurred() || !std::isfinite(converted)) {
+    double converted = 0;
+    if (!exact_finite(item.get(), converted)) {
         PyErr_Clear();
         return false;
     }
@@ -132,8 +113,8 @@ bool read_positive_double(PyObject *object, const char *name) {
         PyErr_Clear();
         return false;
     }
-    const double converted = PyFloat_AsDouble(item.get());
-    if (PyErr_Occurred() || !std::isfinite(converted) || converted <= 0.0) {
+    double converted = 0;
+    if (!numeric_value(item.get(), converted) || !std::isfinite(converted) || converted <= 0.0) {
         PyErr_Clear();
         return false;
     }

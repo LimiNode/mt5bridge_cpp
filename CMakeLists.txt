@@ -345,6 +345,8 @@ if(BUILD_TESTING)
                    tests/header_self_containment_reconciliation_graph.cpp
                    tests/header_self_containment_reconciliation_engine.cpp
                    tests/header_self_containment_reconciliation_coordinator.cpp
+                   tests/header_self_containment_observation_coordinator.cpp
+                   tests/header_self_containment_client_observation_provider.cpp
                    tests/header_self_containment_reconciliation_worker.cpp
                    tests/header_self_containment_dispatch_operation_worker.cpp
                    tests/header_self_containment_dispatch_operation_recovery.cpp

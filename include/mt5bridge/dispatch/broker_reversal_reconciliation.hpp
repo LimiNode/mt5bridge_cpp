@@ -5,7 +5,7 @@
 
 #include "broker_reversal.hpp"
 
-#include <mt5bridge/reconciliation/coordinator.hpp>
+#include <mt5bridge/reconciliation/observation_coordinator.hpp>
 
 #include <cmath>
 #include <cstddef>

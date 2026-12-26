@@ -4,7 +4,7 @@
 #include "managed_trade_owner.hpp"
 #include "managed_ownership.hpp"
 #include "managed_quantity.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 
 #include <mt5bridge/reconciliation/graph.hpp>
 #include <mt5bridge/trade/deals.h>
@@ -63,7 +63,7 @@ bool final_partial(const OperationRecord &record, const OperationReconciliationC
     if (record.request_encoding == RequestPayloadEncoding::opaque ||
         !cycle.observation || !cycle.observation->refresh.sample)
         return false;
-    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    const auto binding = decode_managed_request_binding(record.request_payload);
     if (!binding || binding->quantity_domain != ManagedQuantityDomain::nanolots ||
         (binding->filling != 1 && binding->filling != 2) ||
         executed == 0 || executed >= binding->logical_volume ||
@@ -547,7 +547,7 @@ OwnerStepResult ManagedTradeOwner::prepare_durable_operation(
     ManagedTradeIntent intent) {
     intent.reconciliation_descriptor.requested_volume =
         candidate.slice.requested_volume;
-    if (is_typed_managed_open_payload(intent.request_payload) ||
+    if (is_managed_request_payload(intent.request_payload) ||
         !candidate.valid() || !valid_managed_intent(intent) ||
         (kind == OperationKind::open &&
          candidate.slice.kind != managed_trade::OperationKind::open) ||
@@ -652,7 +652,7 @@ OwnerStepResult ManagedTradeOwner::execute_pending(
     const auto key = current_key();
     const auto pending = key ? journal_.find(*key) : std::nullopt;
     if (pending && (pending->request_encoding != RequestPayloadEncoding::opaque ||
-                    is_typed_managed_open_payload(pending->request_payload)))
+                    is_managed_request_payload(pending->request_payload)))
         return result_for(OwnerStepStatus::invalid_request, key, pending);
     return dispatch_prepared(request);
 }
@@ -1217,7 +1217,7 @@ OwnerStepResult ManagedTradeOwner::settle_return_removal(
     const OperationRecord &remove, const OperationRecord &parent,
     const OperationReconciliationCycle &cycle, OperationReconciliationWorker &worker) {
     auto result = result_for(OwnerStepStatus::awaiting_reconciliation, remove.key, remove);
-    const auto binding = decode_typed_managed_open_binding(remove.request_payload);
+    const auto binding = decode_managed_request_binding(remove.request_payload);
     if (!ownership_ || !binding || !binding->cancel || !matches_return_source(*binding, parent) ||
         !cycle.observation || !cycle.observation->refresh.sample)
         return result;
@@ -1475,7 +1475,7 @@ bool ManagedTradeOwner::publish_open(const OperationRecord &record, const Observ
                                      std::uint64_t executed) const {
     if (record.request_encoding == RequestPayloadEncoding::opaque)
         return true;
-    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    const auto binding = decode_managed_request_binding(record.request_payload);
     if (!ownership_ || !binding || !lease_held())
         return false;
     if (binding->quantity_domain == ManagedQuantityDomain::whole_lots)
@@ -1499,8 +1499,8 @@ std::optional<managed_trade::Volume> ManagedTradeOwner::history_deal_volume(
         MT5BRIDGE_DEAL_KNOWN_POSITION_ID | MT5BRIDGE_DEAL_KNOWN_ENTRY |
         MT5BRIDGE_DEAL_KNOWN_VOLUME | MT5BRIDGE_DEAL_KNOWN_TIME;
     const auto binding = record.request_encoding == RequestPayloadEncoding::opaque
-        ? std::optional<TypedManagedOpenBinding>{}
-        : decode_typed_managed_open_binding(record.request_payload);
+        ? std::optional<ManagedRequestBinding>{}
+        : decode_managed_request_binding(record.request_payload);
     if (!binding && record.request_encoding != RequestPayloadEncoding::opaque)
         return std::nullopt;
     std::uint64_t total = 0;

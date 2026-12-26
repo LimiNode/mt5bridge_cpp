@@ -2,6 +2,7 @@
 /// \brief Exercises the Windows-backed durable journal store.
 
 #include <mt5bridge.hpp>
+#include "file_store_support.hpp"
 
 #include <cstdlib>
 #include <cstdint>
@@ -21,6 +22,29 @@ namespace {
 void require(bool condition, const char *message) {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+/// \brief Pin the exact historical tuple independently of the shared encoder.
+void broker_volume_fixture() {
+    using namespace mt5bridge::file_store_support;
+    const std::vector<std::uint8_t> expected{
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+        0x09, 0x00, 0x00, 0x00,
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11};
+    const mt5bridge::BrokerVolume original{0x0102030405060708ULL, 9, 0x1112131415161718ULL};
+    std::vector<std::uint8_t> bytes;
+    append_broker_volume(bytes, original);
+    require(bytes == expected, "volume wire encoding changed");
+    mt5bridge::BrokerVolume actual{};
+    std::size_t offset = 0;
+    require(read_broker_volume(expected, offset, actual) && offset == expected.size() &&
+            actual.units == original.units && actual.scale == original.scale &&
+            actual.step_units == original.step_units, "volume wire decoding changed");
+    for (auto length = bytes.size(); length != 0; --length) {
+        bytes.pop_back();
+        offset = 0;
+        require(!read_broker_volume(bytes, offset, actual), "truncated volume was accepted");
+    }
 }
 
 mt5bridge::OperationKey key(std::uint64_t trade_id = 7,
@@ -508,6 +532,7 @@ int main() {
     try {
         mt5bridge::WindowsFileJournalStore store(directory);
         require(store.ready(), "file journal store did not open its directory");
+        broker_volume_fixture();
         check_request_encoding_compatibility(encoding_compatibility_directory);
 
         const auto legacy_v1_key = key(70, 71);

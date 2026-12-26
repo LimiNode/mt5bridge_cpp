@@ -6,10 +6,11 @@
 #include <mt5bridge/trade.h>
 #include "python_dispatch_transport.hpp"
 #include "managed_open_capability_collector.hpp"
-#include "typed_managed_open_request.hpp"
-#include "managed_session.hpp"
+#include "observation_buffers.hpp"
+#include "runtime_entry.hpp"
 #include "manager_api.hpp"
 #include "python_ref.hpp"
+#include "python_fields.hpp"
 #include "runtime_lane.hpp"
 
 #ifndef PY_SSIZE_T_CLEAN
@@ -50,27 +51,12 @@ struct Mt5RateBuffer {
     Mt5RateCoverageV1 coverage{};      ///< Immutable V1 range-coverage evidence.
 };
 
-/// \struct Mt5OrderBuffer
-/// \brief Owns an active-order snapshot inside the DLL.
-struct Mt5OrderBuffer { std::vector<Mt5OrderSnapshot> values; };
-
-/// \struct Mt5PositionBuffer
-/// \brief Owns an active-position snapshot inside the DLL.
-struct Mt5PositionBuffer { std::vector<Mt5PositionSnapshot> values; };
-
-/// \struct Mt5HistoryOrderBuffer
-/// \brief Owns a history-order snapshot inside the DLL.
-struct Mt5HistoryOrderBuffer { std::vector<Mt5HistoryOrderSnapshot> values; };
-
-/// \struct Mt5DealBuffer
-/// \brief Owns a history-deal snapshot inside the DLL.
-struct Mt5DealBuffer { std::vector<Mt5DealSnapshot> values; };
-
 namespace {
 
 using mt5bridge::runtime::RuntimeCallLane;
 using mt5bridge::runtime::RuntimeLane;
 using mt5bridge::runtime::PyRef;
+using mt5bridge::runtime::trade_field;
 
 std::mutex g_mutex;
 // Serializes calls into the embedded interpreter without extending the state mutex
@@ -425,21 +411,6 @@ bool read_double(PyObject *dict, const char *key, double *value) {
     return true;
 }
 
-/// \brief Retrieves a named attribute or mapping value as an owned reference.
-/// \param object Borrowed Python object returned by MetaTrader.
-/// \param name Field name to retrieve.
-/// \return Owned field reference, or nullptr when the field is absent.
-PyRef trade_field(PyObject *object, const char *name) {
-    if (PyDict_Check(object)) {
-        PyObject *value = PyDict_GetItemString(object, name);
-        if (!value)
-            return PyRef();
-        Py_INCREF(value);
-        return PyRef(value);
-    }
-    return PyRef(PyObject_GetAttrString(object, name));
-}
-
 /// \brief Tests whether a trade record contains a non-None field.
 /// \param object Borrowed Python trade record.
 /// \param name Field name.
@@ -515,12 +486,10 @@ bool trade_uint64(PyObject *object, const char *name, uint64_t *value, bool requ
         PyErr_Clear();
         return !required;
     }
-    const unsigned long long converted = PyLong_AsUnsignedLongLong(field.get());
-    if (PyErr_Occurred()) {
+    if (!mt5bridge::runtime::unsigned_value(field.get(), *value)) {
         set_python_error();
         return false;
     }
-    *value = static_cast<uint64_t>(converted);
     return true;
 }
 
@@ -592,8 +561,7 @@ bool trade_double(PyObject *object, const char *name, double *value, bool requir
         g_last_error += " must be a number";
         return false;
     }
-    *value = PyFloat_AsDouble(field.get());
-    if (PyErr_Occurred()) {
+    if (!mt5bridge::runtime::numeric_value(field.get(), *value)) {
         set_python_error();
         return false;
     }
@@ -2639,17 +2607,6 @@ void realtime_poller() try {
 } // namespace
 
 namespace mt5bridge::trade {
-namespace detail {
-bool typed_managed_open_decodes_in_runtime(const OperationRecord &record,
-                                         std::uint64_t generation) {
-    RuntimeCallAdmission call(RuntimeCallLane::trade_critical);
-    if (!call || call.generation() != generation)
-        return false;
-    GilScope gil(true);
-    PyRef mapping(runtime::decode_dispatch_request(record));
-    return static_cast<bool>(mapping);
-}
-} // namespace detail
 
 ManagedOpenCollectionResult collect_managed_open_capabilities(
     const AccountKey &expected, const std::string &symbol,
@@ -2713,133 +2670,18 @@ bool managed_open_capabilities_current(const ManagedOpenCapabilitySnapshot &snap
 
 namespace mt5bridge::runtime {
 
-ManagedRuntime::ManagedRuntime() {
+std::uint64_t running_generation() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_runtime_state == RuntimeState::running)
-        generation_ = g_runtime_generation;
+    return g_runtime_state == RuntimeState::running ? g_runtime_generation : 0;
 }
 
-std::optional<std::uint32_t> ManagedRuntime::receipt_code(const OperationRecord &record) const {
+bool with_trade_runtime(std::uint64_t generation, const std::function<bool()> &work,
+                        const std::function<bool()> &before_gil) {
     RuntimeCallAdmission call(RuntimeCallLane::trade_critical);
-    if (!call || call.generation() != generation_)
-        return std::nullopt;
-    GilScope gil(true);
-    return decode_managed_receipt(record);
-}
-
-bool ManagedRuntime::with_dispatch(
-    const OperationRecord &checked, const trade::ManagedOpenCapabilitySnapshot &source,
-    const WindowsSingleWriterLease &lease, const std::function<void()> &dispatch) {
-    RuntimeCallAdmission call(RuntimeCallLane::trade_critical);
-    if (!call || call.generation() != generation_ || source.runtime_generation() != generation_ ||
-        !trade::managed_open_capabilities_current(source, lease) ||
-        checked.request_encoding == RequestPayloadEncoding::opaque ||
-        checked.journal_state != JournalState::dispatch_intent_persisted ||
-        checked.operation_state != OperationState::prechecking)
+    if (!call || call.generation() != generation || (before_gil && !before_gil()))
         return false;
     GilScope gil(true);
-    PyRef mt5(PyImport_ImportModule("MetaTrader5"));
-    if (!mt5) {
-        PyErr_Clear();
-        return false;
-    }
-    Mt5PythonAccountProbe probe(mt5.get(), true);
-    if (probe.current_account() != std::optional<AccountKey>(checked.key.account)) {
-        PyErr_Clear();
-        return false;
-    }
-    if (!source.within_deadlines())
-        return false;
-    module_ = mt5.get();
-    source_ = &source;
-    checked_ = &checked;
-    try {
-        dispatch();
-    } catch (...) {
-        checked_ = nullptr;
-        source_ = nullptr;
-        module_ = nullptr;
-        throw;
-    }
-    checked_ = nullptr;
-    source_ = nullptr;
-    module_ = nullptr;
-    return true;
-}
-
-std::optional<AccountKey> ManagedRuntime::current_account() {
-    if (!module_)
-        return std::nullopt;
-    auto account = Mt5PythonAccountProbe(module_, true).current_account();
-    if (!account)
-        PyErr_Clear();
-    return account;
-}
-
-BackendCallResult ManagedRuntime::submit_once(const OperationRecord &record) {
-    const auto *checked = std::exchange(checked_, nullptr);
-    if (!module_ || !checked || record.key != checked->key ||
-        record.journal_state != JournalState::dispatching ||
-        record.operation_state != OperationState::submitting ||
-        record.request_encoding != checked->request_encoding ||
-        record.request_payload != checked->request_payload)
-        return {};
-    if (entering_transport_)
-        entering_transport_();
-    return Mt5PythonDispatchTransport(module_, *this).submit_checked(record, source_);
-}
-
-/// \brief Moves observations out of a DLL-owned buffer without exporting storage.
-template<class Query, class Parameters, class Buffer>
-static auto read_managed_rows(Query query, const Parameters &parameters,
-                              void (*release)(Buffer *)) {
-    Buffer *raw = nullptr;
-    const auto status = query(&parameters, &raw);
-    std::unique_ptr<Buffer, decltype(release)> buffer(raw, release);
-    if (status != 0 || !buffer)
-        throw std::runtime_error("incomplete managed observation");
-    return std::move(buffer->values);
-}
-
-ObservationBatch ManagedRuntime::collect(const ObservationCollectionRequest &request) {
-    if (!request.valid() || !request.observe_active_orders || !request.observe_positions ||
-        !request.history_orders_window || !request.history_deals_window ||
-        request.position_history_order != PositionHistoryOrder::positions_before_history_deals)
-        throw std::invalid_argument("managed observation needs all four domains");
-    const auto account = [&] {
-        Mt5AccountInfo info{};
-        if (mt5bridge_account_info(&info) != 0)
-            throw std::runtime_error("managed observation account unavailable");
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_runtime_state != RuntimeState::running || g_runtime_generation != generation_)
-            throw std::runtime_error("managed observation runtime changed");
-        return make_account_key(info);
-    };
-    ObservationBatch result;
-    result.account = account();
-    result.observed_domains = ObservationDomain::active_orders | ObservationDomain::positions |
-                              ObservationDomain::history_orders | ObservationDomain::history_deals;
-    result.history_orders_window = request.history_orders_window;
-    result.history_deals_window = request.history_deals_window;
-    result.position_history_order = request.position_history_order;
-    // Each existing typed reader owns its lane/GIL and exact millisecond filtering.
-    result.active_orders = read_managed_rows(
-        mt5bridge_query_orders, Mt5OrdersRequest{}, mt5bridge_order_buffer_free);
-    result.positions = read_managed_rows(
-        mt5bridge_query_positions, Mt5PositionsRequest{}, mt5bridge_position_buffer_free);
-    Mt5HistoryOrdersRequest orders{};
-    orders.from_msc = request.history_orders_window->from_msc;
-    orders.to_msc = request.history_orders_window->to_msc;
-    result.history_orders = read_managed_rows(
-        mt5bridge_query_history_orders, orders, mt5bridge_history_order_buffer_free);
-    Mt5HistoryDealsRequest deals{};
-    deals.from_msc = request.history_deals_window->from_msc;
-    deals.to_msc = request.history_deals_window->to_msc;
-    result.history_deals = read_managed_rows(
-        mt5bridge_query_history_deals, deals, mt5bridge_deal_buffer_free);
-    if (account() != result.account)
-        throw std::runtime_error("account changed while collecting managed history");
-    return result;
+    return work();
 }
 
 } // namespace mt5bridge::runtime

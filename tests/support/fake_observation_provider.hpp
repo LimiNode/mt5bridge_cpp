@@ -3,7 +3,7 @@
 /// \file fake_observation_provider.hpp
 /// \brief Provides the deterministic observation sequence fake shared by tests.
 
-#include <mt5bridge/reconciliation/coordinator.hpp>
+#include <mt5bridge/reconciliation/observation_coordinator.hpp>
 
 #include <cstddef>
 #include <stdexcept>

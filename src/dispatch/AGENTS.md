@@ -24,7 +24,7 @@ enter manager admission. Retain the binding's unit (legacy whole lots or
 exact nanolots) and reuse B2 exact conversion. Never use a B2 step count
 as an owner quantity.
 
-`typed_managed_open_binding` is a bounded private historical codec inside the
+`managed_request_binding` is a bounded private historical codec inside the
 existing journal payload, not source authority. Preserve exact typed bytes
 from creation, reject typed/legacy CAS upgrades/downgrades and unknown versions,
 and retain the existing legal baseline-only descriptor rebase before dispatch.

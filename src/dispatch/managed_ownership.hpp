@@ -4,7 +4,7 @@
 /// \brief Isolated position evidence derived from B3 opening allocations and the journal.
 
 #include "managed_opening_provenance_producer.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 
 #include <mt5bridge/dispatch/file_journal_store.hpp>
 

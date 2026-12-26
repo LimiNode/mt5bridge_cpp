@@ -2,7 +2,7 @@
 /// \brief Implements fenced authoritative OPEN source verification.
 
 #include "managed_opening_source_verifier.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 
 #include "managed_opening_source_digest.hpp"
 

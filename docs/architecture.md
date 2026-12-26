@@ -505,6 +505,23 @@ worker process.
    bootstrap/core DLLs, and then produce the self-extracting artifact described
    by [ADR-0002](adr/0002-self-contained-runtime-dll.md).
 
+## Manager dependency boundaries
+
+- `reconciliation/observation_coordinator.hpp` owns the provider contract
+  and admission of observation samples, independent of the DLL loader.
+  `client_observation_provider.hpp` adapts the typed Client. Existing users
+  can still include `reconciliation/coordinator.hpp` for both. The graph
+  continues to use the Windows process nonce source.
+- `src/trade/managed_runtime.cpp` uses the existing runtime via the private
+  `runtime_entry.hpp` seam. Entry pins the generation, accounts for an
+  in-flight call and acquires the trade-critical lane and interpreter mutex.
+  Native source checks precede the GIL. The account probe, barrier and
+  one-shot call share that admission. Observation queries keep their own
+  admissions. No second scheduler, interpreter or shutdown path exists.
+- Python field primitives share lookup and conversion, not the policy for
+  optional values, exceptions or permissions. The historical broker-volume
+  codec shares only the little-endian 64/32/64 tuple, not ledger validation.
+
 ## Proposed compatible extension: restored OPEN identity
 
 V1 omits the retained trade's symbol and side. Do not extend its PODs,

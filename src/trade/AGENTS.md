@@ -7,6 +7,12 @@ they must use the shared runtime admission and GIL ownership rules.
 Keep dispatch orchestration in `src/dispatch/` and interpreter lifecycle in
 `src/runtime/`. Private headers remain beside their implementation files.
 
+`managed_runtime.cpp` uses the private `runtime_entry.hpp` gate. Keep
+generation checks and the trade-critical lane around one synchronous
+dispatch. Native source checks run before the GIL, Python references must
+die inside it, and observations use the existing typed readers with their
+own admission. Never call those readers recursively from an admitted action.
+
 The managed OPEN capability collector takes only identity and a concrete
 Windows lease. Its strict Python reader creates plain data; only the bridge's
 runtime-admitted wrapper constructs the immutable source snapshot. Never add

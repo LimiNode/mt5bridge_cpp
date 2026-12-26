@@ -2,7 +2,13 @@
 
 ## Status and authority boundary
 
-Private follow-up to #85 and merged #86. Market Execution plus explicitly
+Historical scope of the v1 envelope, following #85 and merged #86.
+The private codec is now `ManagedRequestBinding` and the sealed factory
+value is `CanonicalManagedRequest`. They also serve later nanolot DEAL,
+position-targeted CLOSE and RETURN-remainder REMOVE versions without
+changing the original `MT5TOPEN` wire magic. For current behavior see the
+[manager guide](managed-trade-manager.md). The following v1 rules describe
+the initial slice only: Market Execution plus explicitly
 requested FOK/IOC only. No manager integration, order submission, public ABI,
 production CLOSE/INOUT or B3E activation. No live/demo terminal is used.
 
@@ -12,10 +18,11 @@ a capability POD, module, normalization, callback or timestamp. Under the real
 account capability it checks snapshot namespace/epoch/runtime/age and the
 empty-symbol guard, then reuses #85 validation. The actual shared Python
 decoder must agree with the immutable tuple before the factory constructs
-`CanonicalManagedOpenRequest`. Only that function can construct the sealed
-value. Copies of its fields or historical decoded bytes cannot reconstruct it.
+`CanonicalManagedRequest`. The lease-owning session can also invoke its
+private factory with a verified target. Copies of the fields or historical
+decoded bytes cannot reconstruct the sealed value.
 
-`persist_typed_managed_open_request()` requires the same anchored store/lease
+`persist_managed_request()` requires the same anchored store/lease
 directory and still-current source. It calls the existing `OperationJournal`
 to create a revision-1 queued/created record. It does **not** prepare the owner,
 attach an observation descriptor or open the dispatch barrier. An interrupted
@@ -116,7 +123,7 @@ the runtime lane/GIL; they are not a manager callback under an already-held lane
   cannot change or disappear. The existing baseline-only rebase remains legal
   at `dispatch_intent_persisted/prechecking`, preserving restart recovery.
   Existing immutable result-source tuple checks remain in force.
-- `revalidate_typed_managed_open_record()` compares historical intent with a
+- `revalidate_managed_request_record()` compares historical intent with a
   newly collected, still-current snapshot under the real lease. It requires
   empty symbol books and exact relevant policy/domain/bounds, not merely
   continued numerical compatibility. Historical epoch/runtime values are not

@@ -3,6 +3,8 @@
 
 #include "file_store_support.hpp"
 
+#include <mt5bridge/dispatch/broker_reversal.hpp>
+
 #include <algorithm>
 #include <iomanip>
 #include <limits>
@@ -74,6 +76,19 @@ bool read_u64(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
     for (unsigned shift = 0; shift != 64; shift += 8)
         value |= static_cast<std::uint64_t>(bytes[offset++]) << shift;
     return true;
+}
+
+void append_broker_volume(std::vector<std::uint8_t> &bytes, const BrokerVolume &volume) {
+    append_u64(bytes, volume.units);
+    append_u32(bytes, volume.scale);
+    append_u64(bytes, volume.step_units);
+}
+
+bool read_broker_volume(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
+                        BrokerVolume &volume) {
+    return read_u64(bytes, offset, volume.units) &&
+           read_u32(bytes, offset, volume.scale) &&
+           read_u64(bytes, offset, volume.step_units);
 }
 
 bool append_string(std::vector<std::uint8_t> &bytes, const std::string &value,

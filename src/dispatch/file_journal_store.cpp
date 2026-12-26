@@ -19,7 +19,7 @@
 #include <mt5bridge/dispatch/journal.hpp>
 
 #include "file_store_support.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 #if defined(MT5BRIDGE_LEASE_TEST_HOOKS)
 #include "file_journal_store_test_support.hpp"
 #endif
@@ -579,7 +579,7 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     if (version == kRequestEncodingFormatVersion &&
         record.request_encoding == RequestPayloadEncoding::typed_managed_open) {
         // V7 predates nanolots and cannot represent a terminal partial.
-        const auto binding = dispatch::decode_typed_managed_open_binding(record.request_payload);
+        const auto binding = dispatch::decode_managed_request_binding(record.request_payload);
         if (!binding || binding->quantity_domain != dispatch::ManagedQuantityDomain::whole_lots)
             return std::nullopt;
     }
@@ -591,22 +591,8 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
         record.reconciliation_descriptor &&
         record.reconciliation_descriptor->requested_volume != 0)
         record.operation_kind = OperationKind::open;
-    return record.valid() && dispatch::typed_managed_open_record_valid(record)
+    return record.valid() && dispatch::managed_request_record_valid(record)
         ? std::optional<OperationRecord>(std::move(record)) : std::nullopt;
-}
-
-void append_broker_volume(std::vector<std::uint8_t> &bytes,
-                          const BrokerVolume &volume) {
-    append_u64(bytes, volume.units);
-    append_u32(bytes, volume.scale);
-    append_u64(bytes, volume.step_units);
-}
-
-bool read_broker_volume(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
-                        BrokerVolume &volume) {
-    return read_u64(bytes, offset, volume.units) &&
-           read_u32(bytes, offset, volume.scale) &&
-           read_u64(bytes, offset, volume.step_units);
 }
 
 std::optional<std::vector<std::uint8_t>> serialize_broker_reversal_body(
@@ -1074,7 +1060,7 @@ StoreCommitStatus WindowsFileJournalStore::commit_record(
     bool publishing_observation) {
 #if defined(_WIN32)
     last_error_.clear();
-    if (!ready_ || !record.valid() || !dispatch::typed_managed_open_record_valid(record)) {
+    if (!ready_ || !record.valid() || !dispatch::managed_request_record_valid(record)) {
         set_error(last_error_, ready_ ? "invalid operation record" : "journal store is unavailable");
         return StoreCommitStatus::io_error;
     }
@@ -1091,7 +1077,7 @@ StoreCommitStatus WindowsFileJournalStore::commit_record(
          record.result_source_revision != 0 || record.fencing_token != 0 ||
          record.settled_volume != 0 || !record.result_payload.empty() ||
          !record.reconciliation_bindings.empty() || record.reconciliation_descriptor)) {
-        set_error(last_error_, "typed OPEN must be created as an empty queued record");
+        set_error(last_error_, "managed request must be created as an empty queued record");
         return StoreCommitStatus::conflict;
     }
 
@@ -1128,10 +1114,10 @@ StoreCommitStatus WindowsFileJournalStore::commit_record(
             !(*existing->order_first == *record.order_first);
         if (observation_changed != publishing_observation)
             return StoreCommitStatus::conflict;
-        if (!dispatch::typed_managed_open_payload_cas_compatible(*existing, record) ||
+        if (!dispatch::managed_request_payload_cas_compatible(*existing, record) ||
             !typed_state_cas_compatible(*existing, record) ||
             !typed_descriptor_cas_compatible(*existing, record)) {
-            set_error(last_error_, "typed OPEN request/descriptor or state/fencing invariant changed");
+            set_error(last_error_, "managed request/descriptor or state/fencing invariant changed");
             return StoreCommitStatus::conflict;
         }
         if (existing->operation_kind != record.operation_kind ||

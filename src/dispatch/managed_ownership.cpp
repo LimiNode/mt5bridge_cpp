@@ -46,7 +46,7 @@ const Mt5OrderSnapshot *find_order(const ObservationBatch &batch, std::uint64_t 
 ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
     const ObservationBatch &batch, std::uint64_t position_id, std::uint64_t executed) {
     using Evidence = ManagedOrderEvidence;
-    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    const auto binding = decode_managed_request_binding(record.request_payload);
     if (!binding || binding->cancel || !record.reconciliation_descriptor ||
         record.reconciliation_descriptor->predicates.empty() ||
         ((!record.order_first || executed) && (!has_tickets(record) || !position_id)) ||
@@ -139,7 +139,7 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
 namespace {
 
 /// \brief A complete image must explain both the volume and every order on the isolated symbol.
-bool check_inventory(const ObservationBatch &batch, const TypedManagedOpenBinding &original,
+bool check_inventory(const ObservationBatch &batch, const ManagedRequestBinding &original,
                      ManagedPositionTarget &target, std::uint64_t live_order, bool historical) {
     if (!observes(batch.observed_domains, ObservationDomain::active_orders) ||
         !observes(batch.observed_domains, ObservationDomain::positions))
@@ -174,7 +174,7 @@ bool check_inventory(const ObservationBatch &batch, const TypedManagedOpenBindin
 
 bool isolated_open_evidence(const OperationRecord &record, const ObservationBatch &batch,
                             std::uint64_t position_id, std::uint64_t executed) {
-    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    const auto binding = decode_managed_request_binding(record.request_payload);
     if (!binding || binding->close || binding->cancel || !has_tickets(record))
         return false;
     const auto order = record.reconciliation_bindings.front().broker_ticket;
@@ -208,7 +208,7 @@ std::optional<OpeningObservation> observe_opening_order(
         batch.history_deals_window->from_msc != batch.history_orders_window->from_msc ||
         batch.history_deals_window->to_msc != batch.history_orders_window->to_msc)
         return std::nullopt;
-    const auto intent = decode_typed_managed_open_binding(record.request_payload);
+    const auto intent = decode_managed_request_binding(record.request_payload);
     if (!intent || intent->quantity_domain != ManagedQuantityDomain::nanolots)
         return std::nullopt;
     const auto order = record.reconciliation_bindings.front().broker_ticket;
@@ -271,7 +271,7 @@ bool ManagedOwnership::publish_open(const OperationRecord &record, const Observa
         !lease_.held_fencing_token(record.key.account) ||
         !has_tickets(record))
         return false;
-    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    const auto binding = decode_managed_request_binding(record.request_payload);
     const auto &descriptor = *record.reconciliation_descriptor;
     if (!binding || descriptor.predicates.size() != 2 || !descriptor.predicates[1].history_window)
         return false;
@@ -386,7 +386,7 @@ namespace {
 
 /// \brief Returns all broker exits of exactly one target-bound result, ordered by deal ID.
 std::optional<std::vector<ManagedExitDeal>> observed_exits(
-    const OperationRecord &record, const TypedManagedOpenBinding &binding,
+    const OperationRecord &record, const ManagedRequestBinding &binding,
     const ObservationBatch &batch, std::uint64_t executed) {
     if (!binding.close || !has_tickets(record) || !executed || executed > binding.logical_volume)
         return std::nullopt;
@@ -426,7 +426,7 @@ std::optional<ManagedPositionTarget> ManagedOwnership::inspect(
         !batch.history_deals_window)
         return std::nullopt;
     const auto &opening = records.front();
-    const auto original = decode_typed_managed_open_binding(opening.request_payload);
+    const auto original = decode_managed_request_binding(opening.request_payload);
     if (!original || original->close || !typed_open_source_available(opening) ||
         !has_tickets(opening) || !opening.settled_volume || opening.key.operation_id != 1 ||
         original->source_directory != journal_.directory().u8string())
@@ -486,7 +486,7 @@ std::optional<ManagedPositionTarget> ManagedOwnership::inspect(
     std::set<std::uint64_t> orders{entry->order_ticket};
     for (std::size_t i = 1; i < records.size(); ++i) {
         const auto &record = records[i];
-        const auto binding = decode_typed_managed_open_binding(record.request_payload);
+        const auto binding = decode_managed_request_binding(record.request_payload);
         if (binding && binding->cancel) {
             const auto &parent = records[i - 1];
             if (record.key.operation_id != i + 1 || record.key != binding->key ||
@@ -534,7 +534,7 @@ std::optional<ManagedPositionTarget> ManagedOwnership::inspect(
     // exactly the preceding RETURN order active; no other order is allowed.
     const auto &latest = records.back().operation_kind == OperationKind::cancel
         ? records[records.size() - 2] : records.back();
-    const auto tail = decode_typed_managed_open_binding(latest.request_payload);
+    const auto tail = decode_managed_request_binding(latest.request_payload);
     std::uint64_t live_order = 0;
     if (!historical && tail && tail->filling == 2 && latest.settled_volume) {
         const auto evidence = managed_order_evidence(latest, batch, target.identifier, latest.settled_volume);
@@ -550,7 +550,7 @@ std::optional<ManagedPositionTarget> ManagedOwnership::inspect(
 
 std::optional<std::vector<ManagedExitDeal>> ManagedOwnership::prove_exits(
     const OperationRecord &record, const ObservationBatch &batch, std::uint64_t executed) const {
-    const auto binding = decode_typed_managed_open_binding(record.request_payload);
+    const auto binding = decode_managed_request_binding(record.request_payload);
     if (!binding || !binding->close || binding->close->remaining < executed)
         return std::nullopt;
     const auto exits = observed_exits(record, *binding, batch, executed);
@@ -564,7 +564,7 @@ std::optional<std::vector<ManagedExitDeal>> ManagedOwnership::prove_exits(
     }
     std::sort(chain.begin(), chain.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
     if (!chain.empty() && chain.back().request_encoding == RequestPayloadEncoding::typed_managed_cancel) {
-        const auto removal = decode_typed_managed_open_binding(chain.back().request_payload);
+        const auto removal = decode_managed_request_binding(chain.back().request_payload);
         if (!removal || !matches_return_source(*removal, record))
             return std::nullopt;
         chain.pop_back();

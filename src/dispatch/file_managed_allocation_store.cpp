@@ -35,19 +35,6 @@ using namespace file_store_support;
 
 enum class SourceValidation { valid, missing, invalid, io_error };
 
-void append_volume(std::vector<std::uint8_t> &bytes, const BrokerVolume &volume) {
-    append_u64(bytes, volume.units);
-    append_u32(bytes, volume.scale);
-    append_u64(bytes, volume.step_units);
-}
-
-bool read_volume(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
-                 BrokerVolume &volume) {
-    return read_u64(bytes, offset, volume.units) &&
-           read_u32(bytes, offset, volume.scale) &&
-           read_u64(bytes, offset, volume.step_units);
-}
-
 void append_managed_provenance(std::vector<std::uint8_t> &bytes,
                                const ManagedSettlementProvenance &provenance) {
     append_u64(bytes, provenance.graph_instance_id);
@@ -114,7 +101,7 @@ std::optional<std::vector<std::uint8_t>> serialize_body(
     append_u64(body, record.settlement_frontier_digest.value_or(0));
     append_u64(body, record.basis_operation_revision);
     append_u64(body, record.managed_logical_units);
-    append_volume(body, record.broker_volume);
+    append_broker_volume(body, record.broker_volume);
     return body.size() <= kMaxBodyBytes
                ? std::optional<std::vector<std::uint8_t>>(std::move(body))
                : std::nullopt;
@@ -183,7 +170,7 @@ std::optional<ManagedAllocationEntry> deserialize_record(
         (version >= kFormatVersion && !read_u64(body, body_offset, frontier_digest)) ||
         !read_u64(body, body_offset, record.basis_operation_revision) ||
         !read_u64(body, body_offset, record.managed_logical_units) ||
-        !read_volume(body, body_offset, record.broker_volume) ||
+        !read_broker_volume(body, body_offset, record.broker_volume) ||
         body_offset != body.size())
         return std::nullopt;
     record.allocation_key.leg = static_cast<ManagedAllocationLeg>(leg);

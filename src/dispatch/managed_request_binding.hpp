@@ -1,7 +1,7 @@
 #pragma once
 
-/// \file typed_managed_open_binding.hpp
-/// \brief Defines historical typed OPEN bindings, never restored source authority.
+/// \file managed_request_binding.hpp
+/// \brief Defines historical OPEN, CLOSE and CANCEL bindings, never restored source authority.
 
 #include "managed_execution_policy.hpp"
 #include "managed_opening_quantity_contract.hpp"
@@ -55,7 +55,7 @@ struct ManagedRemainderTarget {
 };
 
 /// \brief Historical immutable tuple; constructing this POD grants no authority.
-struct TypedManagedOpenBinding {
+struct ManagedRequestBinding {
     OperationKey key; ///< Account and operation scope.
     std::string symbol; ///< Exact validated UTF-8 symbol.
     std::uint32_t side = 0; ///< ORDER_TYPE_BUY/SELL only.
@@ -99,36 +99,36 @@ struct TypedManagedOpenBinding {
 };
 
 /// \brief Matches a REMOVE to the unique preceding immutable result, allowing only later fills.
-bool matches_return_source(const TypedManagedOpenBinding &remove, const OperationRecord &source);
+bool matches_return_source(const ManagedRequestBinding &remove, const OperationRecord &source);
 
 /// \brief Recognizes typed-looking bytes only for blocking the raw manager seam.
 /// \return True for complete/partial reserved magic; never classifies disk encoding.
-bool is_typed_managed_open_payload(const std::vector<std::uint8_t> &payload);
+bool is_managed_request_payload(const std::vector<std::uint8_t> &payload);
 
-/// \brief Formats only versioned DEAL fields deterministically, without caller overlays.
+/// \brief Formats versioned DEAL or REMOVE fields deterministically, without caller overlays.
 /// \param binding Valid tuple; request_json is not consumed.
 /// \return Canonical JSON bytes or empty for invalid fields.
-std::optional<std::vector<std::uint8_t>> canonical_managed_open_json(
-    const TypedManagedOpenBinding &binding);
+std::optional<std::vector<std::uint8_t>> canonical_managed_request_json(
+    const ManagedRequestBinding &binding);
 
 /// \brief Encodes a bounded valid historical tuple, not a factory value.
 /// \param binding Complete tuple whose JSON must already be canonical.
 /// \return Exact envelope or empty on validation failure.
-std::optional<std::vector<std::uint8_t>> encode_typed_managed_open_binding(
-    const TypedManagedOpenBinding &binding);
+std::optional<std::vector<std::uint8_t>> encode_managed_request_binding(
+    const ManagedRequestBinding &binding);
 
 /// \brief Rejects unknown tags, noncanonical data and trailing bytes.
 /// \return Historical data only; no snapshot, factory request or dispatch permit.
-std::optional<TypedManagedOpenBinding> decode_typed_managed_open_binding(
+std::optional<ManagedRequestBinding> decode_managed_request_binding(
     const std::vector<std::uint8_t> &payload);
 
 /// \brief Validates explicitly typed outer key/kind/descriptor agreement.
 /// \return False for malformed typed records; opaque bytes remain uninterpreted.
-bool typed_managed_open_record_valid(const OperationRecord &record);
+bool managed_request_record_valid(const OperationRecord &record);
 
 /// \brief Forbids typed byte replacement and legacy upgrade/downgrade from creation.
 /// \return False when either payload is typed but the exact immutable bytes differ.
-bool typed_managed_open_payload_cas_compatible(
+bool managed_request_payload_cas_compatible(
     const OperationRecord &previous, const OperationRecord &next);
 
 } // namespace mt5bridge::dispatch

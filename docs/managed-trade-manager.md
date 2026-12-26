@@ -29,6 +29,48 @@ The example requires a process marker from that fake. Each command runs in
 a new process: open, reduce, recover, duplicate reduce, finish, recover, next.
 The broker's cumulative call counts must be 1, 2, 2, 2, 3, 3, 4.
 
+## Typed C++17 calls
+
+The additional types live in `mt5bridge::sdk`, separate from the numeric
+aliases used by the existing journal. No ID is generated for you. For an
+already started manager (the installed example uses a fake):
+
+```cpp
+namespace sdk = mt5bridge::sdk;
+const auto policy = mt5bridge::DealPolicy::market(mt5bridge::FillingPolicy::ioc);
+const sdk::OpenIntent open{sdk::TradeId{7}, "EURUSD", mt5bridge::TradeSide::buy,
+                           sdk::LotQuantity::from_decimal("0.03"), policy};
+const sdk::CommandId id = manager.open(open);
+const auto s = manager.snapshot_view();
+if (s.command.id == id && s.command.complete) {
+    // This command was handled. Inspect its outcome and the retained trade separately.
+    std::cout << sdk::status_name(s.command.status) << " / "
+              << sdk::status_name(s.trade.status) << '\n';
+}
+```
+
+Observe the same session if the command has not finished. Only after
+checking the retained trade identity, certainty, state, executed/open volume
+and pending remainder should the application consider a new operation.
+`manager.close({sdk::TradeId{7}, sdk::OperationId{2}, quantity, policy})`
+reduces proven exposure. `manager.cancel_remainder(trade, operation)` is
+for an eligible RETURN remainder, not for closing the position. Both use
+the same submission and recovery paths as the integer calls.
+
+`from_decimal` accepts positive unsigned ASCII lots with one or more
+integer digits and optionally a point and 1–9 fractional digits. No spaces,
+signs, exponents, binary floating point or rounding. Zero and syntax errors
+throw `std::invalid_argument`; overflow throws `std::out_of_range`.
+The runtime still checks min/max, step and broker constraints.
+`DealPolicy::instant(filling, points)` and `request(filling, points)` require
+explicit deviation (zero allowed). `market(filling)` and `exchange(filling)`
+take none. Only Market forbids RETURN at the policy level.
+
+`sdk::Snapshot(event.snapshot)` and `snapshot_view()` copy one V1 publication
+without retaining a handle or adding a cache. For `ManagerError`, use
+`sdk::call_name(error.code())` for display, not for control flow.
+Legacy aggregate policies, integer methods and raw `snapshot()` remain valid.
+
 ## Intent, observation and replay
 
 After loading the DLL, check `Client::has_trade_manager()`, initialize on the

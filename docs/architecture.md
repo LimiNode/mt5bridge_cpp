@@ -505,6 +505,29 @@ worker process.
    bootstrap/core DLLs, and then produce the self-extracting artifact described
    by [ADR-0002](adr/0002-self-contained-runtime-dll.md).
 
+## Proposed compatible extension: restored OPEN identity
+
+V1 omits the retained trade's symbol and side. Do not extend its PODs,
+derive identity from a live position, or cache the most recent submitted
+intent in the facade. A blocked command, CLOSE or restart can make all
+three incorrect. The C++17 snapshot view is a projection of V1 only.
+
+A future **optional** V2 resolver should negotiate its own table size and
+version. Preserve the existing V1 export, structs and event layout for old
+consumers. A V2 snapshot and V2 event should each carry one immutable
+publication: V1 fields plus an explicit identity-known flag, opening side,
+byte length and bounded inline UTF-8 symbol. Specify the bound from the
+accepted binding format before freezing V2; never truncate or return a
+borrowed string. Publish identity for the retained account/trade, not the
+last command. Use the validated operation-1 binding even while prepared,
+unresolved or partially closed. Idle, incompatible or unverified records
+have no known identity; contradictory records still fail recovery.
+
+Qualify V1-only and V2-aware clients against both DLL generations, wrong
+sizes/versions, startup without a position, fresh-process recovery, a
+different blocked trade, reduction, stale events, GAP and invalid UTF-8.
+No V2 table or symbol/side accessor is implemented in this slice.
+
 ## Sources
 
 - VNote `AGENTS.md` (repository routing and scoped documentation pattern),

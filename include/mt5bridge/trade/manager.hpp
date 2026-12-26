@@ -3,7 +3,7 @@
 /// \file manager.hpp
 /// \brief Move-only, host-thread C++17 facade for an optional V1 TradeManager session.
 
-#include "manager.h"
+#include "manager_types.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -36,25 +36,6 @@ public:
 private:
     Mt5ManagerCall code_;
     std::optional<Mt5ManagerSnapshotV1> last_;
-};
-
-/// \brief Explicit policy for a typed, isolated DEAL. Volumes are integer nanolots.
-enum class TradeSide : std::uint32_t { buy = MT5_MANAGER_BUY, sell = MT5_MANAGER_SELL };
-/// \brief Expected execution mode; the runtime checks the actual symbol.
-enum class ExecutionMode : std::uint32_t {
-    market = MT5_MANAGER_MARKET, instant = MT5_MANAGER_INSTANT,
-    request = MT5_MANAGER_REQUEST, exchange = MT5_MANAGER_EXCHANGE
-};
-/// \brief No implicit filling default is selected by the broker adapter.
-enum class FillingPolicy : std::uint32_t {
-    fok = MT5_MANAGER_FOK, ioc = MT5_MANAGER_IOC, return_order = MT5_MANAGER_RETURN
-};
-
-/// \brief Non-Market prices are always supplied by the runtime, never the host.
-struct DealPolicy {
-    ExecutionMode execution{};
-    FillingPolicy filling{};
-    std::optional<std::uint32_t> deviation_points; ///< Required only for INSTANT and REQUEST.
 };
 
 /// \brief Pins an existing DEMO account and a stable, absolute UTF-8 journal directory.
@@ -111,6 +92,25 @@ public:
         return submit(intent(MT5_MANAGER_CANCEL, trade_id, operation_id, 0, {}));
     }
 
+    /// \brief Submits the caller's exact OPEN intent through the same V1 admission path.
+    sdk::CommandId open(const sdk::OpenIntent &input) {
+        return sdk::CommandId{open(static_cast<std::uint64_t>(input.trade_id), input.symbol,
+                                   input.side, input.quantity.nanolots(), input.policy)};
+    }
+
+    /// \brief Submits a typed reduction; the manager still proves the target and side.
+    sdk::CommandId close(const sdk::CloseIntent &input) {
+        return sdk::CommandId{close(static_cast<std::uint64_t>(input.trade_id),
+                                    static_cast<std::uint64_t>(input.operation_id),
+                                    input.quantity.nanolots(), input.policy)};
+    }
+
+    /// \brief Removes only the verified preceding RETURN remainder, never the position.
+    sdk::CommandId cancel_remainder(sdk::TradeId trade, sdk::OperationId operation) {
+        return sdk::CommandId{cancel(static_cast<std::uint64_t>(trade),
+                                    static_cast<std::uint64_t>(operation))};
+    }
+
     /// \brief Rebuilds the session from durable records and broker observations. Never sends.
     std::uint64_t refresh() { return submit(intent(MT5_MANAGER_REFRESH, 0, 0, 0, {})); }
 
@@ -121,6 +121,9 @@ public:
         state->check(state->api.snapshot(state->handle, &out), &out);
         return out;
     }
+
+    /// \brief Reads one V1 publication with distinct local command and retained trade fields.
+    sdk::Snapshot snapshot_view() const { return sdk::Snapshot(snapshot()); }
 
     /// \brief Installs or clears the global event handler, including GAP notifications.
     void on_event(Handler handler) { checked()->global = std::move(handler); }

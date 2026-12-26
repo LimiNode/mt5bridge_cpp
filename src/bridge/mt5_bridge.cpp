@@ -10,6 +10,7 @@
 #include "runtime_entry.hpp"
 #include "manager_api.hpp"
 #include "python_ref.hpp"
+#include "python_fields.hpp"
 #include "runtime_lane.hpp"
 
 #ifndef PY_SSIZE_T_CLEAN
@@ -55,6 +56,7 @@ namespace {
 using mt5bridge::runtime::RuntimeCallLane;
 using mt5bridge::runtime::RuntimeLane;
 using mt5bridge::runtime::PyRef;
+using mt5bridge::runtime::trade_field;
 
 std::mutex g_mutex;
 // Serializes calls into the embedded interpreter without extending the state mutex
@@ -409,21 +411,6 @@ bool read_double(PyObject *dict, const char *key, double *value) {
     return true;
 }
 
-/// \brief Retrieves a named attribute or mapping value as an owned reference.
-/// \param object Borrowed Python object returned by MetaTrader.
-/// \param name Field name to retrieve.
-/// \return Owned field reference, or nullptr when the field is absent.
-PyRef trade_field(PyObject *object, const char *name) {
-    if (PyDict_Check(object)) {
-        PyObject *value = PyDict_GetItemString(object, name);
-        if (!value)
-            return PyRef();
-        Py_INCREF(value);
-        return PyRef(value);
-    }
-    return PyRef(PyObject_GetAttrString(object, name));
-}
-
 /// \brief Tests whether a trade record contains a non-None field.
 /// \param object Borrowed Python trade record.
 /// \param name Field name.
@@ -499,12 +486,10 @@ bool trade_uint64(PyObject *object, const char *name, uint64_t *value, bool requ
         PyErr_Clear();
         return !required;
     }
-    const unsigned long long converted = PyLong_AsUnsignedLongLong(field.get());
-    if (PyErr_Occurred()) {
+    if (!mt5bridge::runtime::unsigned_value(field.get(), *value)) {
         set_python_error();
         return false;
     }
-    *value = static_cast<uint64_t>(converted);
     return true;
 }
 
@@ -576,8 +561,7 @@ bool trade_double(PyObject *object, const char *name, double *value, bool requir
         g_last_error += " must be a number";
         return false;
     }
-    *value = PyFloat_AsDouble(field.get());
-    if (PyErr_Occurred()) {
+    if (!mt5bridge::runtime::numeric_value(field.get(), *value)) {
         set_python_error();
         return false;
     }

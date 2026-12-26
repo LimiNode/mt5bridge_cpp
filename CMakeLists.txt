@@ -341,6 +341,7 @@ if(BUILD_TESTING)
                    tests/header_self_containment_trade_orders.c
                    tests/header_self_containment_trade_positions.c
                    tests/header_self_containment_trade_deals.c
+                   tests/header_self_containment_manager_types.cpp
                    tests/header_self_containment_reconciliation_graph.cpp
                    tests/header_self_containment_reconciliation_engine.cpp
                    tests/header_self_containment_reconciliation_coordinator.cpp

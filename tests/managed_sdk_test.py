@@ -51,6 +51,9 @@ def example(exe, dll, home):
             events = [row for row in rows if row.startswith("event ")]
             if not events or rows[-1] != "result " + expected:
                 raise AssertionError((expected, rows))
+            label = "CLOSED" if expected.split()[2] == "11" else "FILLED"
+            if rows[-2] != f"command handled: {label}; retained trade: {label}; needs observation: no":
+                raise AssertionError(("command/trade presentation", rows))
             book = json.loads(Path(root, "broker.json").read_text())
             if len(book["requests"]) != calls or len(Path(root, "calls.txt").read_text().splitlines()) != calls:
                 raise AssertionError((command, book))
@@ -60,6 +63,15 @@ def example(exe, dll, home):
 
 def lifecycle(exe, dll, home):
     runner = Path(exe).with_name("managed_sdk_lifecycle.exe")
+    for scenario, label in (("closed", "REJECTED"), ("closed-short", "RECONCILING")):
+        with tempfile.TemporaryDirectory() as root:
+            for broker in (scenario, "ok"):
+                rows = child(exe, dll, home, root, "open", broker, expect=2)
+                pending = "yes" if label == "RECONCILING" else "no"
+                if rows[-2] != f"command handled: {label}; retained trade: {label}; needs observation: {pending}":
+                    raise AssertionError(("command completion mistaken for execution", rows))
+            if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
+                raise AssertionError("typed example retried an unresolved or refused OPEN")
     with tempfile.TemporaryDirectory() as root:
         for action in ("placed", "first-execution"):
             child(runner, dll, home, root, action, action)

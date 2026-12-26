@@ -43,6 +43,37 @@ void refuses(Action action) {
     throw std::runtime_error("expected rejection");
 }
 
+/// \brief Installed C++17 surface: exact units, disjoint IDs, no inferred policy or status.
+void sdk_contracts() {
+    using namespace mt5bridge::sdk;
+    require(LotQuantity::from_decimal("0.000000001").nanolots() == 1 &&
+            LotQuantity::from_decimal("0.03").nanolots() == 30000000 &&
+            LotQuantity::from_decimal("1").nanolots() == MT5BRIDGE_NANOLOTS_PER_LOT &&
+            LotQuantity::from_decimal("0001.20").nanolots() == 1200000000 &&
+            LotQuantity::from_decimal("18446744073.709551615").nanolots() == UINT64_MAX,
+            "inexact decimal conversion");
+    for (const auto text : {"", ".1", "3.", "1.2.3", "-1", "+0.1", " 1", "1 ", "1,5",
+                            "1e2", "0", "0.0", "0.0000000001", "1.0000000000",
+                            "18446744073.709551616", "18446744074", "9999999999999999999999"})
+        refuses([&] { (void)LotQuantity::from_decimal(text); });
+    refuses([] { (void)LotQuantity::from_nanolots(0); });
+    refuses([] { (void)LotQuantity::from_nanolots(-1); });
+    refuses([] { (void)DealPolicy::market(FillingPolicy::return_order); });
+    refuses([] { (void)DealPolicy::exchange(static_cast<FillingPolicy>(0)); });
+    const auto instant = DealPolicy::instant(FillingPolicy::fok, 0);
+    const auto request = DealPolicy::request(FillingPolicy::ioc, 7);
+    const auto exchange = DealPolicy::exchange(FillingPolicy::return_order);
+    require(!DealPolicy::market(FillingPolicy::ioc).deviation_points &&
+            instant.execution == ExecutionMode::instant && instant.deviation_points == 0 &&
+            request.execution == ExecutionMode::request && request.deviation_points == 7 &&
+            exchange.execution == ExecutionMode::exchange && !exchange.deviation_points &&
+            exchange.filling == FillingPolicy::return_order, "typed policy drift");
+    require(std::strcmp(status_name(MT5_MANAGER_RECONCILING), "RECONCILING") == 0 &&
+            std::strcmp(status_name(UINT32_MAX), "UNKNOWN") == 0 &&
+            std::strcmp(call_name(MT5_MANAGER_BUSY), "BUSY") == 0,
+            "manager diagnostics must not imply a fill");
+}
+
 /// \brief Local status is machine-readable even when diagnostic text changes.
 template<class Action>
 void expect_error(Mt5ManagerCall code, Action action, const char *reason = "") {
@@ -135,8 +166,20 @@ void closed_market(TradeManager &manager, bool rejected, bool restart) {
         await(manager, manager.refresh());
         check();
     }
-    await(manager, open_one(manager));
+    const sdk::OpenIntent intent{sdk::TradeId{7}, "EURUSD", TradeSide::buy,
+                                 sdk::LotQuantity::from_decimal("0.03"),
+                                 DealPolicy::market(FillingPolicy::ioc)};
+    const auto command = manager.open(intent);
+    await(manager, static_cast<std::uint64_t>(command));
     check();
+    const auto view = manager.snapshot_view();
+    require(view.command.id == command && view.command.complete &&
+            view.command.trade_id == intent.trade_id && view.trade.id == intent.trade_id &&
+            view.trade.operation_id == sdk::OperationId{1} &&
+            view.trade.needs_reconciliation != rejected &&
+            view.trade.status == static_cast<std::uint32_t>(
+                rejected ? MT5_MANAGER_REJECTED : MT5_MANAGER_RECONCILING),
+            "command handling must not imply a fill");
     const auto s = manager.snapshot();
     require(s.command_trade_id == 7 && s.command_operation_id == 1 &&
             s.command_status == s.status, "duplicate command outcome lost");
@@ -185,19 +228,25 @@ void command_outcomes(TradeManager &manager, const std::wstring &action) {
                     state.retcode == 10009 && !state.open_nanolots, "duplicate borrowed the last outcome");
         };
         replay(manager.open(7, "EURUSD", TradeSide::buy, 30000000, entry), 1, MT5_MANAGER_PARTIAL);
-        replay(manager.cancel(7, 2), 2, MT5_MANAGER_CANCELLED);
+        const auto duplicate = manager.cancel_remainder(sdk::TradeId{7}, sdk::OperationId{2});
+        replay(static_cast<std::uint64_t>(duplicate), 2, MT5_MANAGER_CANCELLED);
         replay(manager.close(7, 3, 10000000, exit), 3, MT5_MANAGER_REJECTED);
         return;
     }
     const bool removed = action == L"after-remove";
     if (removed) {
         await(manager, manager.open(7, "EURUSD", TradeSide::buy, 30000000, entry));
-        await(manager, manager.cancel(7, 2));
+        const auto removal = manager.cancel_remainder(sdk::TradeId{7}, sdk::OperationId{2});
+        await(manager, static_cast<std::uint64_t>(removal));
     } else {
         await(manager, manager.close(7, 3, 10000000, exit));
     }
     await(manager, manager.open(8, "EURUSD", TradeSide::buy, 10000000, removed ? entry : exit));
     const auto state = manager.snapshot();
+    const auto view = sdk::Snapshot(state);
+    require(view.command.trade_id == sdk::TradeId{8} && view.command.status == MT5_MANAGER_BLOCKED &&
+            view.trade.id == sdk::TradeId{7} && view.trade.status == state.status &&
+            view.trade.retcode == state.retcode, "retained state was overwritten by a refused intent");
     require(state.command_trade_id == 8 && state.command_operation_id == 1 &&
             state.command_status == MT5_MANAGER_BLOCKED && state.trade_id == 7 &&
             state.operation_id == (removed ? 2U : 3U) && state.open_nanolots == 10000000 &&
@@ -320,6 +369,10 @@ void stop_during_send(Client &client, const TradeManagerOptions &options,
             in_flight.requested_nanolots == 30000000 && in_flight.needs_reconciliation,
             "durable barrier was invisible during transport");
     expect_error(MT5_MANAGER_BUSY, [&] { (void)session->refresh(); });
+    expect_error(MT5_MANAGER_BUSY, [&] {
+        (void)session->close({sdk::TradeId{7}, sdk::OperationId{2}, sdk::LotQuantity::from_decimal("0.01"),
+                              DealPolicy::market(FillingPolicy::ioc)});
+    });
     if (action == L"reinitialize") {
         const auto init = exported<decltype(&mt5bridge_initialize)>("mt5bridge_initialize");
         require(init(nullptr) == 0, "repeat initialize failed");
@@ -350,6 +403,7 @@ int wmain(int argc, wchar_t **argv) try {
     require(proof == "test-only", "test module missing");
     const TradeManagerOptions options{"Manager-Demo", 424242, (root / "journal").u8string(), 2};
     if (action == L"replace" || action == L"shutdown-error") {
+        sdk_contracts();
         replacement(client, argv[1], root, action == L"shutdown-error");
     } else if (action == L"rejected" || action == L"uncertain" ||
                action == L"restart-rejected" || action == L"restart-uncertain") {

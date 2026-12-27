@@ -37,7 +37,11 @@ void on_commit(const OperationRecord &record) {
               << " journal=" << static_cast<int>(record.journal_state)
               << " operation=" << static_cast<int>(record.operation_state)
               << " settled=" << record.settled_volume << '\n';
-    if (crash_revision == record.revision)
+    if (crash_revision == record.revision ||
+        (record.order_first && !record.settled_volume &&
+         ((opening_boundary == "proof" && record.order_first->kind == OpeningObservationKind::execution) ||
+          (opening_boundary == "witness" && record.order_first->kind == OpeningObservationKind::waiting &&
+           !record.order_first->witnesses.empty()))))
         std::_Exit(73);
 }
 
@@ -139,6 +143,12 @@ void refuse_forged_proof(const std::filesystem::path &root, const AccountKey &ac
         throw std::runtime_error("expected an order-first receipt");
     auto next = *loaded.record;
     const auto revision = next.revision++;
+    if (next.order_first->kind == OpeningObservationKind::waiting &&
+        (!next.order_first->witnesses.empty() || next.order_first->observing)) {
+        next.order_first = OpeningObservation{};
+        if (!next.valid() || store.commit(next, revision) != StoreCommitStatus::conflict)
+            throw std::runtime_error("public CAS erased an unresolved observation");
+    }
     const auto setup = next.reconciliation_descriptor->predicates.front().history_window->from_msc + 86400000;
     next.order_first = OpeningObservation{OpeningObservationKind::execution, 7012, 7010,
                                           10000000, setup, setup};
@@ -159,7 +169,25 @@ void run(const std::filesystem::path &root, const std::string &action, const std
     if (history_time)
         session.history_now_msc = std::stoll(history_time);
     ManagedSession::observe_commits(on_commit, on_opening_write);
-    if (!mutation.empty())
+    if (mutation == "read-lease" || mutation == "read-crash" || mutation == "write-fail") {
+        session.after_order_read = [&](auto &lease) {
+            if (mutation == "read-crash")
+                std::_Exit(73);
+            if (mutation == "read-lease") {
+                WindowsSingleWriterLeaseTestAccess::revoke(lease);
+                return;
+            }
+            // Block CreateFile for the journal CAS after the read marker is durable.
+            for (const auto &entry : std::filesystem::directory_iterator(root / "journal")) {
+                if (entry.path().extension() == ".bin" &&
+                    entry.path().filename().wstring().rfind(L"op-", 0) == 0) {
+                    std::filesystem::create_directory(entry.path().wstring() + L".tmp");
+                    return;
+                }
+            }
+            throw std::runtime_error("missing journal operation");
+        };
+    } else if (!mutation.empty())
         session.after_prepare = [&](auto &lease) { mutate(lease, mutation); };
     if (action == "before")
         std::_Exit(73);
@@ -180,6 +208,9 @@ void run(const std::filesystem::path &root, const std::string &action, const std
                                                     dispatch::ManagedOpenSide::buy,
                               std::stoull(action.substr(5)), filling,
                               dispatch::ManagedQuantityDomain::nanolots, mode, deviation}));
+    } else if (action == "two-polls") {
+        session.recover();
+        trace(session.observe());
     } else {
         trace(session.recover());
     }

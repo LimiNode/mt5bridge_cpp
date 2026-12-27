@@ -47,6 +47,8 @@ constexpr std::uint32_t kExitDealVersion = 9;
 constexpr std::uint32_t kRemoveVersion = 10;
 /// \brief Typed OPEN with a receipt-bound order and separate observation state.
 constexpr std::uint32_t kOrderFirstVersion = 11;
+/// \brief V11 plus a read-in-progress marker and bounded immutable OPEN deal witnesses.
+constexpr std::uint32_t kOpeningWitnessVersion = 12;
 constexpr std::array<char, 8> kEpochMagic{{'M', 'T', '5', 'E', 'P', 'C', '0', '1'}};
 constexpr std::uint32_t kEpochFormatVersion = 1;
 constexpr std::uint32_t kMaxReconciliationPredicates = 1U << 20;
@@ -136,6 +138,7 @@ bool typed_state_cas_compatible(const OperationRecord &previous,
     if (next.order_first && previous.order_first &&
         !(*previous.order_first == *next.order_first)) {
         if (previous.order_first->kind != OpeningObservationKind::waiting ||
+            !next.order_first->retains(*previous.order_first) ||
             previous.operation_state != OperationState::reconciling ||
             previous.journal_state != JournalState::reconciling ||
             next.settled_volume || (next.operation_state != OperationState::reconciling &&
@@ -425,6 +428,16 @@ std::optional<std::vector<std::uint8_t>> serialize_body(const OperationRecord &r
         append_u64(body, proof.nanolots);
         append_u64(body, static_cast<std::uint64_t>(proof.setup_msc));
         append_u64(body, static_cast<std::uint64_t>(proof.time_msc));
+        if (proof.observing || !proof.witnesses.empty()) {
+            append_u32(body, proof.observing ? 1U : 0U);
+            append_u32(body, static_cast<std::uint32_t>(proof.witnesses.size()));
+            for (const auto &seen : proof.witnesses) {
+                append_u64(body, seen.ticket);
+                append_u64(body, seen.position);
+                append_u64(body, seen.nanolots);
+                append_u64(body, static_cast<std::uint64_t>(seen.time_msc));
+            }
+        }
     }
     return body;
 }
@@ -438,7 +451,10 @@ std::optional<std::vector<std::uint8_t>> serialize_record(const OperationRecord 
     result.reserve(kMagic.size() + sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t) +
                    body->size());
     result.insert(result.end(), kMagic.begin(), kMagic.end());
-    append_u32(result, record.order_first ? kOrderFirstVersion :
+    const bool witnessed = record.order_first &&
+        (record.order_first->observing || !record.order_first->witnesses.empty());
+    append_u32(result, witnessed ? kOpeningWitnessVersion :
+                      record.order_first ? kOrderFirstVersion :
                       record.request_encoding == RequestPayloadEncoding::opaque
                           ? kRequestEncodingFormatVersion :
                       record.request_encoding == RequestPayloadEncoding::typed_managed_open
@@ -462,7 +478,8 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     std::uint64_t expected_checksum = 0;
     if (!read_u32(bytes, offset, version) || !read_u64(bytes, offset, body_size) ||
         !read_u64(bytes, offset, expected_checksum) ||
-        (version != kOrderFirstVersion && version != kRemoveVersion && version != kExitDealVersion &&
+        (version != kOpeningWitnessVersion && version != kOrderFirstVersion &&
+         version != kRemoveVersion && version != kExitDealVersion &&
          version != kTerminalRemainderVersion &&
          version != kRequestEncodingFormatVersion &&
          version != kResultSourceAnchorFormatVersion &&
@@ -555,7 +572,7 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
             record.exit_deals.push_back(deal);
         }
     }
-    if (version == kOrderFirstVersion) {
+    if (version == kOrderFirstVersion || version == kOpeningWitnessVersion) {
         auto &proof = record.order_first.emplace();
         std::uint32_t kind = 0;
         std::uint64_t setup = 0;
@@ -570,6 +587,23 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
         proof.kind = static_cast<OpeningObservationKind>(kind);
         proof.setup_msc = static_cast<std::int64_t>(setup);
         proof.time_msc = static_cast<std::int64_t>(time);
+        if (version == kOpeningWitnessVersion) {
+            std::uint32_t reading = 0, count = 0;
+            if (!read_u32(body, body_offset, reading) || reading > 1 ||
+                !read_u32(body, body_offset, count) || (!reading && !count) || count > kMaxOpeningWitnesses ||
+                body.size() - body_offset != count * 4U * sizeof(std::uint64_t))
+                return std::nullopt;
+            proof.observing = reading != 0;
+            proof.witnesses.resize(count);
+            for (auto &seen : proof.witnesses) {
+                if (!read_u64(body, body_offset, seen.ticket) ||
+                    !read_u64(body, body_offset, seen.position) ||
+                    !read_u64(body, body_offset, seen.nanolots) ||
+                    !read_u64(body, body_offset, time) || time > INT64_MAX)
+                    return std::nullopt;
+                seen.time_msc = static_cast<std::int64_t>(time);
+            }
+        }
     }
     if (body_offset != body.size())
         return std::nullopt;

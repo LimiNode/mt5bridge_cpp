@@ -297,6 +297,8 @@ or general-purpose order entry point.
 
 For a validated OPEN receipt with an order but no deal, V1 reports OPENING
 and observes that order across restarts. The order ticket is not a fill.
+If a matching execution disappears from a later poll, the manager keeps
+reconciling; an empty history cannot erase a previously observed deal.
 Until history proves execution or terminal cancellation/expiry, a new OPEN,
 CLOSE and cancellation of the unfilled order are unavailable.
 

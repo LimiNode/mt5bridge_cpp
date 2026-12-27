@@ -108,9 +108,20 @@ can then be cancelled under the normal remainder rules.
 
 Disappearance is not cancellation. A terminal historical CANCELLED or
 EXPIRED order with the full initial volume left, no executions and no
-conflicting inventory proves zero exposure. V1 reports CANCELLED / FLAT
-for either outcome. Missing or contradictory observations never authorize
-an exit or a replacement send.
+conflicting inventory proves zero exposure only if no matching execution
+was previously observed and no earlier read was interrupted. V1 reports
+CANCELLED / FLAT for either proved outcome.
+
+The order and position reads can lag the deal history. An attributable
+entry deal is remembered across polls and restarts, **not** counted as a
+fill. A later complete image must reproduce every such ticket, position,
+time and exact quantity. Neither a different ticket for the same amount
+nor a later empty history resolves the discrepancy. A crash or write
+failure during observation can leave the manager unable to prove zero
+even if no deal was seen. Keep the same journal and obtain a complete
+positive execution proof; do not retry in another directory. Until the
+discrepancy is resolved V1 remains RECONCILING / OPENING / UNCERTAIN,
+with the full amount pending and no authority to exit or replace the OPEN.
 
 A successful submission returns a session-local command ID, not a durable
 acknowledgement. At most one command is in progress. BUSY accepts nothing.

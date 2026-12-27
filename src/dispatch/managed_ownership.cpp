@@ -88,6 +88,7 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
             record.order_first->setup_msc != row->time_setup_msc))
             return Evidence::inconsistent;
         bool anchor_seen = false;
+        std::size_t repeated = 0;
         for (const auto &deal : batch.history_deals) {
             if (deal.order_ticket != ticket)
                 continue;
@@ -97,6 +98,18 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
             if (record.order_first && (!executed || deal.time_msc < record.order_first->time_msc ||
                 (deal.time_msc == record.order_first->time_msc && deal.ticket < record.deal_anchor())))
                 return Evidence::inconsistent;
+            if (record.order_first && !record.order_first->witnesses.empty()) {
+                const auto &seen = record.order_first->witnesses;
+                const auto it = std::lower_bound(seen.begin(), seen.end(), deal.ticket,
+                    [](const auto &item, auto ticket_id) { return item.ticket < ticket_id; });
+                if (it != seen.end() && it->ticket == deal.ticket) {
+                    const auto amount = exact_observed_quantity(deal.volume, binding->broker_volume);
+                    if (!amount || it->position != deal.position_id || it->time_msc != deal.time_msc ||
+                        it->nanolots != amount->managed_logical_units())
+                        return Evidence::inconsistent;
+                    ++repeated;
+                }
+            }
             if (deal.ticket != record.deal_anchor())
                 continue;
             anchor_seen = true;
@@ -110,7 +123,8 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
                     return Evidence::inconsistent;
             }
         }
-        if (record.order_first && executed && !anchor_seen)
+        if (record.order_first && ((executed && !anchor_seen) ||
+            repeated != record.order_first->witnesses.size()))
             return Evidence::inconsistent;
         if (record.order_first && !executed)
             return !position_id && !active && (row->state == 2 || row->state == 6) &&
@@ -209,38 +223,90 @@ std::optional<OpeningObservation> observe_opening_order(
         batch.history_deals_window->to_msc != batch.history_orders_window->to_msc)
         return std::nullopt;
     const auto intent = decode_typed_managed_open_binding(record.request_payload);
-    if (!intent || intent->quantity_domain != ManagedQuantityDomain::nanolots)
+    if (!intent || intent->key != record.key || intent->close || intent->cancel ||
+        intent->quantity_domain != ManagedQuantityDomain::nanolots ||
+        intent->logical_volume != record.reconciliation_descriptor->requested_volume)
+        return std::nullopt;
+    const auto &window = *record.reconciliation_descriptor->predicates.front().history_window;
+    if (batch.history_deals_window->from_msc > window.from_msc ||
+        batch.history_deals_window->to_msc < window.to_msc)
         return std::nullopt;
     const auto order = record.reconciliation_bindings.front().broker_ticket;
     bool active = false;
     const auto *row = find_order(batch, order, active);
-    if (!row || row->time_setup_msc > observed_through ||
-        (active ? row->time_done_msc != 0 : row->time_done_msc > observed_through))
-        return std::nullopt;
+    // A deal can precede both the order and the position in separate MT5 reads.
+    // Retain its identity even then. Only a complete, fresh batch may prove a fill.
+    auto waiting = *record.order_first;
+    auto remaining = intent->logical_volume;
+    for (const auto &seen : waiting.witnesses)
+        remaining -= seen.nanolots;
+    bool consistent = true;
     OpeningObservation proof;
-    proof.setup_msc = row->time_setup_msc;
     std::uint64_t total = 0;
     for (const auto &deal : batch.history_deals) {
-        if (!(deal.known_fields & MT5BRIDGE_DEAL_KNOWN_ORDER_TICKET))
-            return std::nullopt;
+        if (!(deal.known_fields & MT5BRIDGE_DEAL_KNOWN_ORDER_TICKET)) {
+            consistent = false;
+            continue;
+        }
         if (deal.order_ticket != order)
             continue;
+        constexpr auto fields = kManagedOpeningRequiredDealFields | MT5BRIDGE_DEAL_KNOWN_SYMBOL;
         const auto amount = exact_observed_quantity(deal.volume, intent->broker_volume);
-        if (!deal.ticket || !deal.position_id || deal.time_msc > observed_through || !amount ||
-            amount->managed_logical_units() > intent->logical_volume - total)
-            return std::nullopt;
-        total += amount->managed_logical_units();
+        if ((deal.known_fields & fields) != fields || !deal.ticket || deal.ticket == order ||
+            !deal.position_id || deal.entry != 0 || deal.type != intent->side ||
+            deal.symbol != intent->symbol || !amount || deal.time_msc <= 0 ||
+            deal.time_msc < window.from_msc || deal.time_msc > observed_through ||
+            deal.time_msc > batch.history_deals_window->to_msc ||
+            (row && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_POSITION_ID) &&
+             row->position_id && row->position_id != deal.position_id) ||
+            (row && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_TIME_SETUP) &&
+             deal.time_msc < row->time_setup_msc) ||
+            (row && !active && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_TIME_DONE) &&
+             row->time_done_msc && deal.time_msc > row->time_done_msc)) {
+            consistent = false;
+            continue;
+        }
+        const OpeningDealWitness item{deal.ticket, deal.position_id,
+                                      amount->managed_logical_units(), deal.time_msc};
+        auto &seen = waiting.witnesses;
+        const auto it = std::lower_bound(seen.begin(), seen.end(), item.ticket,
+            [](const auto &witness, auto ticket) { return witness.ticket < ticket; });
+        if (it != seen.end() && it->ticket == item.ticket) {
+            if (!(*it == item))
+                consistent = false;
+        } else if (item.nanolots <= remaining && seen.size() < kMaxOpeningWitnesses &&
+                   (seen.empty() || seen.front().position == item.position)) {
+            seen.insert(it, item);
+            remaining -= item.nanolots;
+        } else {
+            consistent = false;
+        }
+        if (item.nanolots > intent->logical_volume - total) {
+            consistent = false;
+            continue;
+        }
+        total += item.nanolots;
         if (!proof.deal || deal.time_msc < proof.time_msc ||
             (deal.time_msc == proof.time_msc && deal.ticket < proof.deal)) {
             proof.kind = OpeningObservationKind::execution;
             proof.deal = deal.ticket;
             proof.position = deal.position_id;
-            proof.nanolots = amount->managed_logical_units();
+            proof.nanolots = item.nanolots;
             proof.time_msc = deal.time_msc;
         }
     }
+    const auto pending = [&]() -> std::optional<OpeningObservation> {
+        if (waiting.kind != OpeningObservationKind::waiting || waiting == *record.order_first)
+            return std::nullopt;
+        return waiting;
+    };
+    if (!consistent || !row || row->time_setup_msc > observed_through ||
+        (active ? row->time_done_msc != 0 : row->time_done_msc > observed_through))
+        return pending();
+    proof.setup_msc = row->time_setup_msc;
     if (!total) {
         if ((row->state != 2 && row->state != 6) ||
+            !waiting.witnesses.empty() ||
             managed_order_evidence(record, batch, 0, 0) != ManagedOrderEvidence::cancelled)
             return std::nullopt;
         ManagedPositionTarget flat{};
@@ -250,12 +316,13 @@ std::optional<OpeningObservation> observe_opening_order(
         proof.time_msc = row->time_done_msc;
         return proof;
     }
+    proof.witnesses = waiting.witnesses;
     auto candidate = record;
     candidate.order_first = proof;
     const auto status = managed_order_evidence(candidate, batch, proof.position, total);
     if (status == ManagedOrderEvidence::inconsistent || status == ManagedOrderEvidence::awaiting_deals ||
         !isolated_open_evidence(candidate, batch, proof.position, total))
-        return std::nullopt;
+        return pending();
     return proof;
 }
 

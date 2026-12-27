@@ -427,8 +427,15 @@ bool typed_managed_open_record_valid(const OperationRecord &record) {
     if (record.remainder_final && (binding->quantity_domain != ManagedQuantityDomain::nanolots ||
                                    (binding->filling != 1 && binding->filling != 2)))
         return false;
-    if (record.order_first && binding->quantity_domain != ManagedQuantityDomain::nanolots)
-        return false;
+    if (record.order_first) {
+        if (binding->quantity_domain != ManagedQuantityDomain::nanolots)
+            return false;
+        const auto &volume = binding->broker_volume;
+        for (const auto &seen : record.order_first->witnesses)
+            if (!managed_broker_volume(binding->quantity_domain, seen.nanolots,
+                                       {volume.scale, volume.step_units}))
+                return false;
+    }
     if (!record.reconciliation_descriptor)
         return true;
     const auto &descriptor = *record.reconciliation_descriptor;

@@ -65,6 +65,14 @@ def lifecycle(exe, dll, home):
             child(runner, dll, home, root, action, action)
         if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
             raise AssertionError("order-first recovery repeated a request")
+    for scenario in ("vanish-cancel", "vanish-expire"):
+        with tempfile.TemporaryDirectory() as root:
+            child(runner, dll, home, root, "placed", "placed")
+            child(runner, dll, home, root, "vanished", scenario)
+            child(runner, dll, home, root, "vanished")
+            if (Path(root, "calls.txt").read_text().splitlines() != ["1"] or
+                    len(list(Path(root, "journal").glob("op-*.bin"))) != 1):
+                raise AssertionError("contradiction admitted another operation")
     with tempfile.TemporaryDirectory() as root:
         child(runner, dll, home, root, "worker-error", "worker-error")
         rows = child(exe, dll, home, root, "open")

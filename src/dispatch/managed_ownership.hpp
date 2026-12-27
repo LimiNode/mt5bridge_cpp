@@ -21,7 +21,7 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
 bool isolated_open_evidence(const OperationRecord &record, const ObservationBatch &batch,
                             std::uint64_t position_id, std::uint64_t executed);
 
-/// \brief Prove a first fill or an explicit terminal zero from one complete account sample.
+/// \brief Retain new deal witnesses or prove a fill or explicit zero from one complete sample.
 std::optional<OpeningObservation> observe_opening_order(
     const OperationRecord &record, const ObservationBatch &batch,
     std::int64_t observed_through, bool historical = false);

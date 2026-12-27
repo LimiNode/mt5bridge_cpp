@@ -171,6 +171,38 @@ void order_first(TradeManager &manager, bool filled) {
     check();
 }
 
+/// \brief Startup observes the deal; refresh sees terminal history without that deal.
+void vanished_deal(TradeManager &manager) {
+    await(manager, manager.refresh());
+    const auto pending = [&] {
+        const auto s = manager.snapshot();
+        std::cout << "trade " << s.status << ' ' << s.trade_state << ' ' << s.certainty
+                  << " observe=" << s.needs_reconciliation << " pending=" << s.pending_nanolots << '\n';
+        require(s.status == MT5_MANAGER_RECONCILING && s.trade_state == MT5_MANAGER_OPENING &&
+                s.certainty == MT5_MANAGER_UNCERTAIN && s.needs_reconciliation &&
+                s.trade_id == 7 && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
+                s.barrier_reached && s.order_ticket == 7010 && s.retcode == 10008 &&
+                s.requested_nanolots == 30000000 && s.pending_nanolots == 30000000 &&
+                !s.executed_nanolots && !s.open_nanolots && !s.position_ticket &&
+                !s.position_identifier && !s.deal_ticket, "disappearing execution lost");
+        return s;
+    };
+    pending();
+    await(manager, open_one(manager));
+    require(pending().command_status == MT5_MANAGER_RECONCILING, "duplicate was resolved");
+    const auto blocked = [&](std::uint64_t id, unsigned action, unsigned trade, unsigned operation) {
+        await(manager, id);
+        const auto s = pending();
+        require(s.command_complete && s.command_status == MT5_MANAGER_BLOCKED &&
+                s.command_trade_id == trade && s.command_operation_id == operation &&
+                s.command_action == action, "blocked command replaced the retained OPEN");
+    };
+    const DealPolicy policy{ExecutionMode::market, FillingPolicy::ioc, {}};
+    blocked(manager.close(7, 2, 10000000, policy), MT5_MANAGER_CLOSE, 7, 2);
+    blocked(manager.cancel(7, 2), MT5_MANAGER_CANCEL, 7, 2);
+    blocked(manager.open(8, "EURUSD", TradeSide::buy, 10000000, policy), MT5_MANAGER_OPEN, 8, 1);
+}
+
 /// \brief The local command outcome must not borrow a different operation's broker status.
 void command_outcomes(TradeManager &manager, const std::wstring &action) {
     const DealPolicy entry{ExecutionMode::exchange, FillingPolicy::return_order, {}};
@@ -359,6 +391,9 @@ int wmain(int argc, wchar_t **argv) try {
     } else if (action == L"placed" || action == L"first-execution") {
         auto manager = client.start_trade_manager(options);
         order_first(manager, action == L"first-execution");
+    } else if (action == L"vanished") {
+        auto manager = client.start_trade_manager(options);
+        vanished_deal(manager);
     } else if (action == L"events") {
         events(client, options);
     } else if (action == L"stop-race") {

@@ -87,7 +87,22 @@ ManagedSession::ManagedSession(std::filesystem::path directory, AccountKey accou
       journal_(store_), ownership_(store_, lease_), coordinator_(runtime_, account_),
       admission_(journal_, coordinator_.graph(), {}) {}
 
-ManagedSession::~ManagedSession() = default;
+ManagedSession::~ManagedSession() {
+    // One guard per reader, not one write per poll. A crash or failed cleanup
+    // leaves uncertainty on disk instead of authorizing a later zero-fill.
+    if (!observing_ || incomplete_read_ || !manager_)
+        return;
+    try {
+        const auto record = journal_.find(*observing_);
+        if (record && record->order_first && record->order_first->observing) {
+            auto next = *record->order_first;
+            next.observing = false;
+            publish_observation(*record, std::move(next));
+        }
+    } catch (...) {
+        // Shutdown cannot turn an uncertain read into a clean one.
+    }
+}
 
 std::int64_t ManagedSession::history_now() const {
     using namespace std::chrono;
@@ -167,7 +182,7 @@ SessionSnapshot ManagedSession::snapshot(SessionStatus status) {
             if (record->order_first || record->reconciliation_bindings.size() == 2) {
                 snapshot_.order_ticket = record->reconciliation_bindings[0].broker_ticket;
                 snapshot_.deal_ticket = record->deal_anchor();
-                if (record->order_first && record->order_first->kind == OpeningObservationKind::waiting)
+                if (record->order_first && !record->order_first->terminal_empty() && !record->settled_volume)
                     snapshot_.pending = snapshot_.requested;
                 for (const auto &deal : coordinator_.graph().history_deals()) {
                     if (record->operation_kind == OperationKind::open &&
@@ -672,16 +687,9 @@ SessionSnapshot ManagedSession::observe() {
     return observe_current();
 }
 
-bool ManagedSession::resolve_order_first(const OperationRecord &record) {
-    if (!runtime_.receipt_code(record))
-        return false;
-    const auto fresh = coordinator_.refresh(manager_->collection_);
-    if (!fresh.sample || !fresh.apply.accepted() ||
-        fresh.sample->graph_instance_id() != coordinator_.graph().instance_id() ||
-        fresh.sample->graph_revision() != coordinator_.graph().revision())
-        return false;
-    const auto proof = dispatch::observe_opening_order(record, fresh.sample->batch(), history_now());
-    if (!proof)
+bool ManagedSession::publish_observation(OperationRecord record, OpeningObservation next) {
+    if (record.key.account != account_ || store_.directory() != lease_.directory() ||
+        record.revision == (std::numeric_limits<std::uint64_t>::max)())
         return false;
     bool committed = false;
     return manager_->loop_.with_dispatch_capability([&] {
@@ -697,23 +705,70 @@ bool ManagedSession::resolve_order_first(const OperationRecord &record) {
                 other.reconciliation_bindings.front() == record.reconciliation_bindings.front())
                 return;
         }
-        if (record.operation_state != OperationState::reconciling &&
-            !journal_.transition_operation(key, OperationState::reconciling).accepted())
-            return;
-        if (record.journal_state != JournalState::reconciling &&
-            !journal_.transition_journal(key, JournalState::reconciling).accepted())
-            return;
-        auto current = journal_.find(key);
-        if (!current || current->revision == (std::numeric_limits<std::uint64_t>::max)())
-            return;
-        const auto prior = current->revision++;
-        current->order_first = *proof;
-        if (proof->terminal_empty())
-            current->operation_state = proof->kind == OpeningObservationKind::expired
+        const auto prior = record.revision++;
+        if (next.terminal_empty())
+            record.operation_state = next.kind == OpeningObservationKind::expired
                 ? OperationState::expired : OperationState::cancelled;
-        committed = store_.commit_record(*current, prior, true) == StoreCommitStatus::committed &&
+        record.order_first = std::move(next);
+        committed = store_.commit_record(record, prior, true) == StoreCommitStatus::committed &&
                     journal_.recover_all().accepted();
     }) && committed;
+}
+
+bool ManagedSession::resolve_order_first(const OperationRecord &record) {
+    if (incomplete_read_ || !runtime_.receipt_code(record) ||
+        record.key.account != account_ || store_.directory() != lease_.directory())
+        return false;
+    const auto &key = record.key;
+    if (!record.order_first->observing) {
+        if (runtime_.observation_account() != account_)
+            return false;
+        bool ready = false;
+        if (!manager_->loop_.with_dispatch_capability([&] {
+                if (record.operation_state != OperationState::reconciling &&
+                    !journal_.transition_operation(key, OperationState::reconciling).accepted())
+                    return;
+                ready = record.journal_state == JournalState::reconciling ||
+                        journal_.transition_journal(key, JournalState::reconciling).accepted();
+            }) || !ready)
+            return false;
+        const auto current = journal_.find(key);
+        if (!current || !current->order_first)
+            return false;
+        auto guard = *current->order_first;
+        guard.observing = true;
+        if (!publish_observation(*current, std::move(guard)))
+            return false;
+        observing_ = key;
+    }
+
+    const auto current = journal_.find(key);
+    if (!current || !current->order_first || !current->order_first->observing)
+        return false;
+    const auto fresh = coordinator_.refresh(manager_->collection_);
+    if (!fresh.sample || !fresh.apply.accepted() ||
+        fresh.sample->graph_instance_id() != coordinator_.graph().instance_id() ||
+        fresh.sample->graph_revision() != coordinator_.graph().revision())
+        return false;
+    incomplete_read_ = true;
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+    if (after_order_read)
+        after_order_read(lease_);
+#endif
+    const auto next = dispatch::observe_opening_order(*current, fresh.sample->batch(), history_now());
+    // An inherited marker is not a negative observation. It can only be
+    // resolved by positive evidence, never by an empty history.
+    if (!next || (next->terminal_empty() && (!observing_ || *observing_ != key))) {
+        incomplete_read_ = false;
+        return false;
+    }
+    if (!publish_observation(*current, *next))
+        return false;
+    incomplete_read_ = false;
+    if (next->kind == OpeningObservationKind::waiting)
+        return false;
+    observing_.reset();
+    return true;
 }
 
 SessionSnapshot ManagedSession::observe_current() {

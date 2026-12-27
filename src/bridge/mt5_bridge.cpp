@@ -2801,22 +2801,23 @@ static auto read_managed_rows(Query query, const Parameters &parameters,
     return std::move(buffer->values);
 }
 
+AccountKey ManagedRuntime::observation_account() const {
+    Mt5AccountInfo info{};
+    if (mt5bridge_account_info(&info) != 0)
+        throw std::runtime_error("managed observation account unavailable");
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_runtime_state != RuntimeState::running || g_runtime_generation != generation_)
+        throw std::runtime_error("managed observation runtime changed");
+    return make_account_key(info);
+}
+
 ObservationBatch ManagedRuntime::collect(const ObservationCollectionRequest &request) {
     if (!request.valid() || !request.observe_active_orders || !request.observe_positions ||
         !request.history_orders_window || !request.history_deals_window ||
         request.position_history_order != PositionHistoryOrder::positions_before_history_deals)
         throw std::invalid_argument("managed observation needs all four domains");
-    const auto account = [&] {
-        Mt5AccountInfo info{};
-        if (mt5bridge_account_info(&info) != 0)
-            throw std::runtime_error("managed observation account unavailable");
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_runtime_state != RuntimeState::running || g_runtime_generation != generation_)
-            throw std::runtime_error("managed observation runtime changed");
-        return make_account_key(info);
-    };
     ObservationBatch result;
-    result.account = account();
+    result.account = observation_account();
     result.observed_domains = ObservationDomain::active_orders | ObservationDomain::positions |
                               ObservationDomain::history_orders | ObservationDomain::history_deals;
     result.history_orders_window = request.history_orders_window;
@@ -2837,7 +2838,7 @@ ObservationBatch ManagedRuntime::collect(const ObservationCollectionRequest &req
     deals.to_msc = request.history_deals_window->to_msc;
     result.history_deals = read_managed_rows(
         mt5bridge_query_history_deals, deals, mt5bridge_deal_buffer_free);
-    if (account() != result.account)
+    if (observation_account() != result.account)
         throw std::runtime_error("account changed while collecting managed history");
     return result;
 }

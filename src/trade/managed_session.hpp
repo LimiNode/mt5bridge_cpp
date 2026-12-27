@@ -28,6 +28,8 @@ class ManagedRuntime final : public ObservationProvider, public CurrentAccountPr
     ManagedRuntime();
     /// \brief Revalidates the historical receipt without touching the terminal.
     std::optional<std::uint32_t> receipt_code(const OperationRecord &record) const;
+    /// \brief Identifies the observation account in the session's runtime generation.
+    AccountKey observation_account() const;
     /// \brief Collects a complete native batch, bracketing the reads with account probes.
     ObservationBatch collect(const ObservationCollectionRequest &request) override;
     /// \brief Runs the barrier and one-shot backend in one critical lane and GIL scope.
@@ -117,6 +119,8 @@ public:
 
     /// \brief Test history clock only; never used by quote or capability freshness checks.
     std::optional<std::int64_t> history_now_msc;
+    /// \brief Test-only boundary after the broker read, before the fenced write.
+    std::function<void(WindowsSingleWriterLease &)> after_order_read;
 #endif
 
 private:
@@ -143,6 +147,8 @@ private:
     SessionSnapshot observe_current();
     /// \brief Fences a first observation separately from the immutable accepted receipt.
     bool resolve_order_first(const OperationRecord &record);
+    /// \brief Replace only the observation state of the exact version read by this session.
+    bool publish_observation(OperationRecord record, OpeningObservation next);
     /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.
     SessionSnapshot submit(const OperationRecord &prepared);
     /// \brief Mirrors committed facts without synthesizing sends or broker fills.
@@ -159,6 +165,8 @@ private:
     runtime::OneShotDispatchBackend backend_;
     std::unique_ptr<dispatch::PrivateTradeManager> manager_;
     std::vector<OperationRecord> chain_;
+    std::optional<OperationKey> observing_; ///< Only this uninterrupted reader can prove zero.
+    bool incomplete_read_ = false; ///< Never clear a read marker after a failed publication.
     SessionSnapshot snapshot_;
 };
 

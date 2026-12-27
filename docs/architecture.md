@@ -452,14 +452,34 @@ worker process.
    to an accepted nanolot OPEN with an order-only receipt. It stores just
    the order as a result binding and appends a separate observation state
    (waiting, execution, cancelled or expired). Only the owning session can
-   advance waiting once, under the writer lease and revision CAS. It checks
+   update waiting and resolve it once, under the writer lease and revision CAS. It checks
    a complete current account sample and anchors the earliest deal by
    (time, ticket), position, exact quantity and original order setup, or
    records explicit terminal zero-fill history. The effective deal binding
    is constructed only for observation. Settlement still requires a fresh
    reconciliation and B3 publication. No receipt bytes, result revision,
-   predicate windows or dispatch rights are rewritten. Versions 1–10
-   retain their encodings; an older reader must refuse v11. See the
+   predicate windows or dispatch rights are rewritten.
+
+   V12 extends the v11 body only when an order-first read is in progress
+   or there are observed deals. Its checksummed suffix is two little-endian
+   u32s (read marker and count) followed by at most 4096 entries sorted
+   by unique deal ticket (u64 ticket, position identifier and nanolots,
+   i64 time in ms). The account, operation, order, side, symbol, volume
+   grid and lower time bound come from the immutable record. The set can
+   grow but cannot be replaced. It vetoes zero and incomplete or changed
+   execution images; it is **not** settlement, a B3 source or a send permit.
+   The extra version prevents an older reader from silently losing this
+   veto. Unextended records and v1–v11 decoding retain their prior formats.
+
+   Before its first poll a reader arms the marker durably. Unchanged polls
+   require no further write. The same uninterrupted reader can clear it
+   on clean shutdown or resolve the order. A failed initial CAS prevents
+   the read. A crash or failed write after the read leaves either the
+   marker or the new observation on disk. A successor cannot infer which
+   deals were read but not saved: it must refuse zero and require complete
+   positive evidence reproducing every durable witness. A previously
+   unwitnessed v11 record cannot reconstruct lost observations retroactively.
+   Public journal CAS cannot install, replace or erase this evidence. See the
    [V1 guide](managed-trade-manager.md#open-accepted-before-its-first-deal).
    `DEAL_ENTRY_INOUT` remains fail-closed in managed settlement, but its
    broker-level decomposition can now be captured in a proof-gated broker

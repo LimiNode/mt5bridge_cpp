@@ -156,6 +156,16 @@ def history_orders_get(start, end):
 
 def history_deals_get(start, end):
     rows = _history(_book["deals"], "time_msc", start, end)
+    if _scenario == "catch-up" and rows and not _book["history"]:
+        # A sees the deal first. The next read in this process sees the rest.
+        _book["positions"], _book["history"] = complete_fill
+        _save()
+    if _scenario in ("vanish-cancel", "vanish-expire") and rows:
+        # A ends with one deal. Publish the contradictory image B for the next poll.
+        _book["deals"].clear()
+        _book["history"].append(dict(pending, state=2 if _scenario == "vanish-cancel" else 6,
+                                      time_done_msc=rows[0]["time_msc"]))
+        _save()
     if _scenario == "entry-missing":
         return [{key: value for key, value in row.items() if key != "entry"}
                 for row in rows]
@@ -228,11 +238,14 @@ def _late_fill(amount):
     _save()
 
 
-if _scenario == "first-execution" and _book["orders"]:
+if _scenario in ("first-execution", "catch-up", "vanish-cancel", "vanish-expire") and _book["orders"]:
     pending, = _book["orders"]
     _book["orders"].clear()
     _fill(_book["requests"][0], pending["ticket"], pending["ticket"] + 1)
     _book["history"][-1]["time_setup_msc"] = pending["time_setup_msc"]
+    if _scenario != "first-execution":
+        complete_fill = _book["positions"], _book["history"]
+        _book["positions"], _book["history"] = [], []
     _save()
 
 

@@ -372,6 +372,23 @@ enum class OpeningObservationKind : std::uint32_t {
     waiting = 0, execution = 1, cancelled = 2, expired = 3
 };
 
+/// \brief One observed OPEN execution. A witness can veto a conclusion, never grant ownership.
+struct OpeningDealWitness {
+    std::uint64_t ticket = 0;
+    std::uint64_t position = 0;
+    std::uint64_t nanolots = 0;
+    std::int64_t time_msc = 0;
+
+    /// \brief Re-observation must reproduce the whole identity and exact amount.
+    bool operator==(const OpeningDealWitness &other) const {
+        return ticket == other.ticket && position == other.position &&
+               nanolots == other.nanolots && time_msc == other.time_msc;
+    }
+};
+
+/// \brief Bound the v12 extension before allocating memory for untrusted records.
+inline constexpr std::size_t kMaxOpeningWitnesses = 4096;
+
 /// \brief One append-only correlation from complete history, not a result binding.
 struct OpeningObservation {
     OpeningObservationKind kind = OpeningObservationKind::waiting;
@@ -380,16 +397,31 @@ struct OpeningObservation {
     std::uint64_t nanolots = 0;
     std::int64_t setup_msc = 0;
     std::int64_t time_msc = 0; ///< Anchor deal time or no-fill order completion.
+    std::vector<OpeningDealWitness> witnesses{}; ///< V12, sorted by ticket. Not settled volume.
+    bool observing = false; ///< A prior reader may have stopped before it could record a deal.
 
     /// \brief No amount, ticket or timestamp may be substituted after publication.
     bool operator==(const OpeningObservation &other) const {
         return kind == other.kind && deal == other.deal && position == other.position &&
-               nanolots == other.nanolots && setup_msc == other.setup_msc && time_msc == other.time_msc;
+               nanolots == other.nanolots && setup_msc == other.setup_msc &&
+               time_msc == other.time_msc && witnesses == other.witnesses && observing == other.observing;
     }
 
     /// \brief Positive terminal history, never inferred from disappearance.
     bool terminal_empty() const {
         return kind == OpeningObservationKind::cancelled || kind == OpeningObservationKind::expired;
+    }
+
+    /// \brief A later complete image must include all prior deals, not just the same sum.
+    bool retains(const OpeningObservation &prior) const {
+        auto it = witnesses.begin();
+        for (const auto &seen : prior.witnesses) {
+            while (it != witnesses.end() && it->ticket < seen.ticket)
+                ++it;
+            if (it == witnesses.end() || !(*it == seen))
+                return false;
+        }
+        return true;
     }
 };
 
@@ -457,8 +489,40 @@ struct OperationRecord {
             p[0].history_window->to_msc != p[1].history_window->to_msc)
             return false;
         const auto &proof = *order_first;
+        if (proof.observing && (proof.kind != OpeningObservationKind::waiting ||
+            operation_state != OperationState::reconciling ||
+            journal_state != JournalState::reconciling || revision <= result_source_revision))
+            return false;
+        if (!proof.witnesses.empty()) {
+            if (proof.terminal_empty() || proof.witnesses.size() > kMaxOpeningWitnesses ||
+                revision <= result_source_revision || journal_state != JournalState::reconciling)
+                return false;
+            std::uint64_t prior = 0;
+            auto remaining = settled_volume ? settled_volume : reconciliation_descriptor->requested_volume;
+            bool anchored = false;
+            for (const auto &seen : proof.witnesses) {
+                if (seen.ticket <= prior || seen.ticket == reconciliation_bindings[0].broker_ticket ||
+                    !seen.position || seen.position != proof.witnesses.front().position ||
+                    !seen.nanolots || seen.nanolots > remaining || seen.time_msc <= 0 ||
+                    seen.time_msc < p[0].history_window->from_msc)
+                    return false;
+                prior = seen.ticket;
+                remaining -= seen.nanolots;
+                if (proof.kind == OpeningObservationKind::execution) {
+                    if (seen.position != proof.position || seen.time_msc < proof.time_msc ||
+                        (seen.time_msc == proof.time_msc && seen.ticket < proof.deal))
+                        return false;
+                    if (seen.ticket == proof.deal)
+                        anchored = seen.nanolots == proof.nanolots && seen.time_msc == proof.time_msc;
+                }
+            }
+            if (proof.kind == OpeningObservationKind::execution && !anchored)
+                return false;
+        }
         if (proof.kind == OpeningObservationKind::waiting)
-            return proof == OpeningObservation{} && !settled_volume &&
+            return !proof.deal && !proof.position && !proof.nanolots &&
+                   !proof.setup_msc && !proof.time_msc && !settled_volume &&
+                   (proof.witnesses.empty() || operation_state == OperationState::reconciling) &&
                    (operation_state == OperationState::submitting ||
                     operation_state == OperationState::accepted ||
                     operation_state == OperationState::reconciling);

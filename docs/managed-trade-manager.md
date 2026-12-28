@@ -112,9 +112,13 @@ conflicting inventory proves zero exposure only if no matching execution
 was previously observed and no earlier read was interrupted. V1 reports
 CANCELLED / FLAT for either proved outcome.
 
-The order and position reads can lag the deal history. An attributable
-entry deal is remembered across polls and restarts, **not** counted as a
-fill. A later complete image must reproduce every such ticket, position,
+The order and position reads can lag the deal history. Account history
+also includes other trades. Recovery identifies the waiting OPEN before
+rechecking previous cancellations and closed positions, regardless of
+TradeId order. An attributable entry deal in any such accepted sample
+is remembered across polls and restarts, **not** counted as a fill.
+Even an overlapping interval can veto zero; only the waiting OPEN's own
+complete observation can prove an outcome. That image must reproduce every ticket, position,
 time and exact quantity. Neither a different ticket for the same amount
 nor a later empty history resolves the discrepancy. A crash or write
 failure during observation can leave the manager unable to prove zero

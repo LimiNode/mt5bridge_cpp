@@ -21,10 +21,13 @@ ManagedOrderEvidence managed_order_evidence(const OperationRecord &record,
 bool isolated_open_evidence(const OperationRecord &record, const ObservationBatch &batch,
                             std::uint64_t position_id, std::uint64_t executed);
 
-/// \brief Retain new deal witnesses or prove a fill or explicit zero from one complete sample.
+/// \brief Historical replay of another trade may only add witnesses, never resolve this order.
+enum class OpeningRead { resolve, replay_zero, witnesses_only };
+
+/// \brief Retain attributable deals from the observed interval; only full coverage can prove an outcome.
 std::optional<OpeningObservation> observe_opening_order(
     const OperationRecord &record, const ObservationBatch &batch,
-    std::int64_t observed_through, bool historical = false);
+    std::int64_t observed_through, OpeningRead purpose = OpeningRead::resolve);
 
 /// \brief Fenced publication and reload in one manager-owned durable namespace.
 class ManagedOwnership final {

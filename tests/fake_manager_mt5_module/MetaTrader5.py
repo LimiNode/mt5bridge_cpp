@@ -42,8 +42,13 @@ def shutdown():
 
 def configure(name):
     """Change one observed fact after journal preparation."""
-    global _scenario
+    global _scenario, _book
     _scenario = name
+    if name in ("vanish-cancel", "vanish-expire"):
+        _first_execution()
+    elif name == "restore-fill":
+        _book = json.loads((_root / "complete.json").read_text(encoding="utf-8"))
+        _save()
 
 
 def account_info():
@@ -140,7 +145,11 @@ def orders_total():
 def _history(rows, field, start, end):
     """MT5 receives UTC datetime bounds; the bridge applies the finer millisecond cut."""
     first, last = round(start.timestamp() * 1000), round(end.timestamp() * 1000)
-    return [row for row in rows if first <= row[field] <= last]
+    result = [row for row in rows if first <= row[field] <= last]
+    if _scenario in ("vanish-cancel", "vanish-expire"):
+        with (_root / "polls.jsonl").open("a", encoding="ascii") as log:
+            print(json.dumps([field, first, last, [r["ticket"] for r in result]]), file=log)
+    return result
 
 
 def history_orders_get(start, end):
@@ -160,11 +169,12 @@ def history_deals_get(start, end):
         # A sees the deal first. The next read in this process sees the rest.
         _book["positions"], _book["history"] = complete_fill
         _save()
-    if _scenario in ("vanish-cancel", "vanish-expire") and rows:
-        # A ends with one deal. Publish the contradictory image B for the next poll.
-        _book["deals"].clear()
+    if _scenario in ("vanish-cancel", "vanish-expire") and any(
+            row["order"] == pending["ticket"] for row in rows):
+        # A ends with the new deal. Preserve all earlier trades in image B.
+        deal = _book["deals"].pop()
         _book["history"].append(dict(pending, state=2 if _scenario == "vanish-cancel" else 6,
-                                      time_done_msc=rows[0]["time_msc"]))
+                                      time_done_msc=deal["time_msc"]))
         _save()
     if _scenario == "entry-missing":
         return [{key: value for key, value in row.items() if key != "entry"}
@@ -238,15 +248,23 @@ def _late_fill(amount):
     _save()
 
 
-if _scenario in ("first-execution", "catch-up", "vanish-cancel", "vanish-expire") and _book["orders"]:
+def _first_execution():
+    """Deliver the last submitted OPEN's fill, keeping all previous order/deal history."""
+    global pending, complete_fill
     pending, = _book["orders"]
     _book["orders"].clear()
-    _fill(_book["requests"][0], pending["ticket"], pending["ticket"] + 1)
+    _fill(_book["requests"][-1], pending["ticket"], pending["ticket"] + 1)
     _book["history"][-1]["time_setup_msc"] = pending["time_setup_msc"]
+    if _scenario in ("vanish-cancel", "vanish-expire"):
+        (_root / "complete.json").write_text(json.dumps(_book), encoding="utf-8")
     if _scenario != "first-execution":
         complete_fill = _book["positions"], _book["history"]
-        _book["positions"], _book["history"] = [], []
+        _book["positions"], _book["history"] = [], _book["history"][:-1]
     _save()
+
+
+if _scenario in ("first-execution", "catch-up", "vanish-cancel", "vanish-expire") and _book["orders"]:
+    _first_execution()
 
 
 if _scenario == "late-return" and _book["orders"]:
@@ -344,7 +362,7 @@ def order_send(request):
         if _scenario in ("placed", "placed-reused"):
             row = _book["history"].pop()
             _book["positions"].clear()
-            _book["deals"].clear()
+            _book["deals"].pop()
             if _scenario == "placed-reused":
                 # The only matching history belongs to an earlier cancelled order.
                 order = _book["history"][0]["ticket"]

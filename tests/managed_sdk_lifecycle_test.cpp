@@ -57,8 +57,8 @@ void expect_error(Mt5ManagerCall code, Action action, const char *reason = "") {
 }
 
 /// \brief A complete OPEN under the same policy as the public example.
-std::uint64_t open_one(TradeManager &manager) {
-    return manager.open(7, "EURUSD", TradeSide::buy, 30000000,
+std::uint64_t open_one(TradeManager &manager, unsigned trade = 7) {
+    return manager.open(trade, "EURUSD", TradeSide::buy, 30000000,
                         {ExecutionMode::market, FillingPolicy::ioc, {}});
 }
 
@@ -143,16 +143,17 @@ void closed_market(TradeManager &manager, bool rejected, bool restart) {
 }
 
 /// \brief The order remains a receipt identity; only history can supply a deal.
-void order_first(TradeManager &manager, bool filled) {
+void order_first(TradeManager &manager, bool filled, unsigned trade = 7) {
+    const unsigned order = trade == 7 ? 7010 : 7020;
     const auto check = [&] {
         const auto s = manager.snapshot();
-        require(s.trade_id == 7 && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
-                s.barrier_reached && s.order_ticket == 7010 && s.retcode == 10008,
+        require(s.trade_id == trade && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
+                s.barrier_reached && s.order_ticket == order && s.retcode == 10008,
                 "lost original order-only receipt");
         if (filled) {
             require(s.status == MT5_MANAGER_FILLED && s.certainty == MT5_MANAGER_CONFIRMED &&
                     !s.needs_reconciliation && s.trade_state == MT5_MANAGER_HOLDING &&
-                    s.deal_ticket == 7011 && s.position_identifier == 7010 && s.position_ticket &&
+                    s.deal_ticket == order + 1 && s.position_identifier == order && s.position_ticket &&
                     s.open_nanolots == 30000000 && s.executed_nanolots == 30000000 &&
                     !s.pending_nanolots, "observed execution did not settle");
         } else {
@@ -167,28 +168,32 @@ void order_first(TradeManager &manager, bool filled) {
         until([&] { return manager.snapshot().status == MT5_MANAGER_FILLED; });
         check();
     }
-    await(manager, open_one(manager));
+    await(manager, open_one(manager, trade));
     check();
 }
 
 /// \brief Startup observes the deal; refresh sees terminal history without that deal.
-void vanished_deal(TradeManager &manager) {
-    await(manager, manager.refresh());
+void vanished_deal(TradeManager &manager, unsigned retained) {
     const auto pending = [&] {
         const auto s = manager.snapshot();
-        std::cout << "trade " << s.status << ' ' << s.trade_state << ' ' << s.certainty
-                  << " observe=" << s.needs_reconciliation << " pending=" << s.pending_nanolots << '\n';
+        std::cout << "trade " << s.trade_id << " state=" << s.status << '/' << s.trade_state
+                  << '/' << s.certainty << " observe=" << s.needs_reconciliation
+                  << " pending=" << s.pending_nanolots << " executed=" << s.executed_nanolots
+                  << " open=" << s.open_nanolots << " command=" << s.command_trade_id << ':'
+                  << s.command_operation_id << '/' << s.command_status << '\n';
         require(s.status == MT5_MANAGER_RECONCILING && s.trade_state == MT5_MANAGER_OPENING &&
                 s.certainty == MT5_MANAGER_UNCERTAIN && s.needs_reconciliation &&
-                s.trade_id == 7 && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
-                s.barrier_reached && s.order_ticket == 7010 && s.retcode == 10008 &&
+                s.trade_id == retained && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
+                s.barrier_reached && s.order_ticket == (retained == 7 ? 7010u : 7020u) && s.retcode == 10008 &&
                 s.requested_nanolots == 30000000 && s.pending_nanolots == 30000000 &&
                 !s.executed_nanolots && !s.open_nanolots && !s.position_ticket &&
                 !s.position_identifier && !s.deal_ticket, "disappearing execution lost");
         return s;
     };
     pending();
-    await(manager, open_one(manager));
+    await(manager, manager.refresh());
+    pending();
+    await(manager, open_one(manager, retained));
     require(pending().command_status == MT5_MANAGER_RECONCILING, "duplicate was resolved");
     const auto blocked = [&](std::uint64_t id, unsigned action, unsigned trade, unsigned operation) {
         await(manager, id);
@@ -198,9 +203,10 @@ void vanished_deal(TradeManager &manager) {
                 s.command_action == action, "blocked command replaced the retained OPEN");
     };
     const DealPolicy policy{ExecutionMode::market, FillingPolicy::ioc, {}};
-    blocked(manager.close(7, 2, 10000000, policy), MT5_MANAGER_CLOSE, 7, 2);
-    blocked(manager.cancel(7, 2), MT5_MANAGER_CANCEL, 7, 2);
-    blocked(manager.open(8, "EURUSD", TradeSide::buy, 10000000, policy), MT5_MANAGER_OPEN, 8, 1);
+    blocked(manager.close(retained, 2, 10000000, policy), MT5_MANAGER_CLOSE, retained, 2);
+    blocked(manager.cancel(retained, 2), MT5_MANAGER_CANCEL, retained, 2);
+    blocked(manager.open(retained + 1, "EURUSD", TradeSide::buy, 10000000, policy),
+            MT5_MANAGER_OPEN, retained + 1, 1);
 }
 
 /// \brief The local command outcome must not borrow a different operation's broker status.
@@ -388,12 +394,12 @@ int wmain(int argc, wchar_t **argv) try {
         auto manager = client.start_trade_manager(options);
         closed_market(manager, action == L"rejected" || action == L"restart-rejected",
                       action.find(L"restart-") == 0);
-    } else if (action == L"placed" || action == L"first-execution") {
+    } else if (action == L"placed" || action == L"placed-next" || action == L"first-execution") {
         auto manager = client.start_trade_manager(options);
-        order_first(manager, action == L"first-execution");
-    } else if (action == L"vanished") {
+        order_first(manager, action == L"first-execution", action == L"placed-next" ? 8 : 7);
+    } else if (action == L"vanished" || action == L"vanished-next") {
         auto manager = client.start_trade_manager(options);
-        vanished_deal(manager);
+        vanished_deal(manager, action == L"vanished-next" ? 8 : 7);
     } else if (action == L"events") {
         events(client, options);
     } else if (action == L"stop-race") {

@@ -39,7 +39,7 @@ def child(root, action="open", scenario="ok", revision=0, mutation="", crash=Fal
     if crash:
         return None
     rows = result.stdout.splitlines()
-    check(len(rows) == 2, rows, result.stderr)
+    check(len(rows) == (1 if action in ("recover-only", "refresh-only") else 2), rows, result.stderr)
     return [row.split() for row in rows]
 
 
@@ -302,6 +302,172 @@ def interrupted_observation():
                 check(result[0] == ("blocked" if cmd.startswith("next:") else "reconciling"), result)
                 check(pending_image(path, original) == (True, seen))
             audit(root, 1)
+
+
+def terminal_empty(root, at, state=2):
+    """Move just the outstanding order to history without changing its remainder."""
+    path = Path(root, "broker.json")
+    data = json.loads(path.read_text())
+    order, = data["orders"]
+    data["orders"].clear()
+    data["history"].append(dict(order, state=state, time_done_msc=at))
+    path.write_text(json.dumps(data))
+
+
+def account_pair(root, prior="cancel"):
+    """A real completed chain precedes an accepted, still unexecuted OPEN."""
+    reverse = prior == "reverse"
+    first, second = ("next:", "nano:") if reverse else ("nano:", "next:")
+    if prior == "close":
+        check(child(root, first + "10000000", at=T0)[-1][0] == "filled")
+        check(child(root, "close:2:10000000", at=T0 + 1)[-1][0] == "closed")
+    else:
+        for i, prefix in enumerate([first, "more:"] if prior == "several" else [first]):
+            check(child(root, prefix + "10000000", "placed", at=T0 + 2 * i)[-1][0] == "reconciling")
+            terminal_empty(root, T0 + 2 * i + 1)
+            check(child(root, "recover", at=T0 + 2 * i + 1)[-1][0] == "cancelled")
+    directory = Path(root, "journal")
+    previous = set(directory.glob("op-*.bin"))
+    cmd = second + "30000000"
+    waiting = child(root, cmd, "placed", filling=0, at=T0 + 2000)[-1]
+    check(waiting == ["reconciling", "7" if reverse else "8", "1",
+                      "30000000", "0", "0", "30000000", "10008", "1"], waiting)
+    path, = set(directory.glob("op-*.bin")) - previous
+    return cmd, waiting, path, path.read_bytes()
+
+
+def account_replay():
+    """Read A for an older trade, then the contradictory B for the waiting order."""
+    for scenario in ("vanish-cancel", "vanish-expire"):
+        for armed in (False, True):
+            for restart in (False, True):
+                with tempfile.TemporaryDirectory() as root:
+                    cmd, waiting, path, receipt = account_pair(root)
+                    at = T0 + (4000 if armed else 2 * DAY)
+                    if armed:
+                        action = "refresh-only" if restart else "refresh-armed"
+                        rows = child(root, action, mutation=scenario, at=at)
+                    else:
+                        action = "recover-only" if restart else "recover"
+                        rows = child(root, action, scenario, at=at)
+                    polls = [json.loads(line) for line in Path(root, "polls.jsonl").read_text().splitlines()]
+                    check(len(polls) == (2 if restart else 4) and polls[0][-1] == [7010] and
+                          polls[1] == ["time_msc", T0 - DAY, max(T0 + 2000 + DAY, at), [7021]], polls)
+                    if not restart:
+                        check(polls[2][-1] == [7010, 7020] and polls[3][-1] == [] and
+                              polls[3][1] == T0 + 2000 - DAY, polls)
+                    print("account replay", scenario, armed, restart, polls)
+                    check(all(row == waiting for row in rows), rows)
+                    seen = (False, [(7021, 7020, 30000000, at)])
+                    check(pending_image(path, receipt) == seen)
+                    check(child(root, "recover", at=at + 1)[-1] == waiting)
+                    check(child(root, cmd, at=at + 2, filling=0)[-1] == waiting)
+                    check(child(root, "more:10000000", at=at + 3)[0][0] == "blocked")
+                    check(pending_image(path, receipt) == seen)
+                    check(not list(path.parent.glob("opening_*/*/*.bin")))
+                    audit(root, 2)
+
+
+def account_controls():
+    """Earlier closed positions, several predecessors and nonchronological TradeIds."""
+    at = T0 + 2 * DAY
+    with tempfile.TemporaryDirectory() as root:
+        _, waiting, _, _ = account_pair(root)
+        first, final = child(root, "two-polls", "vanish-cancel", mutation="restore-fill", at=T0 + 4000)
+        check(first == waiting and final[0] == "filled" and final[4:7] == ["30000000", "30000000", "0"],
+              first, final)
+        check(child(root, "recover", at=T0 + 4000)[-1] == final)
+        audit(root, 2)
+
+    for when in (T0 + 4000, at):
+        with tempfile.TemporaryDirectory() as root:
+            _, waiting, path, receipt = account_pair(root)
+            if when < T0 + DAY:
+                check(child(root, "partial-history", at=when)[-1] == waiting)
+            # The first read covers both original windows, yet even an otherwise
+            # perfect image read for the previous trade cannot grant ownership.
+            check(child(root, "recover-only", "first-execution", at=when) == [waiting])
+            check(pending_image(path, receipt) == (False, [(7021, 7020, 30000000, when)]))
+            check(not list(path.parent.glob("opening_*/*/*.bin")))
+            if when < T0 + DAY:
+                child(root, "recover", revision="opening:proof", crash=True, at=when)
+            check(child(root, "recover", at=when)[-1][0] == "filled")
+            audit(root, 2)
+
+    for prior in ("close", "several", "reverse"):
+        with tempfile.TemporaryDirectory() as root:
+            cmd, waiting, path, receipt = account_pair(root, prior)
+            calls = 2 if prior == "reverse" else 3
+            order = 7000 + calls * 10
+            b3 = {p: p.read_bytes() for p in path.parent.glob("opening_*/*/*.bin")}
+            check(bool(b3) == (prior == "close"))
+            check(child(root, "recover", "vanish-expire", at=at)[-1] == waiting)
+            check(pending_image(path, receipt) == (False, [(order + 1, order, 30000000, at)]))
+            check(child(root, "recover", at=at)[-1] == waiting)
+            check(b3 == {p: p.read_bytes() for p in path.parent.glob("opening_*/*/*.bin")})
+            # Only a complete, matching subsequent observation may publish B3.
+            Path(root, "broker.json").write_bytes(Path(root, "complete.json").read_bytes())
+            for action in ("recover", cmd):
+                row = child(root, action, at=at, filling=0)[-1]
+                check(row == ["filled", waiting[1], "1", "30000000", "30000000",
+                              "30000000", "0", "10008", "1"], prior, row)
+            audit(root, calls)
+
+    for state in (2, 6):
+        with tempfile.TemporaryDirectory() as root:
+            account_pair(root)
+            terminal_empty(root, at, state)
+            if state == 6:
+                # The same symbol, side, quantity and time but a different order.
+                book = Path(root, "broker.json")
+                data = json.loads(book.read_text())
+                for side, ticket in enumerate((8000, 8010)):
+                    data["history"].append(dict(data["history"][-1], type=side, state=4,
+                                                ticket=ticket, position_id=8000, volume_current=0.0))
+                    data["deals"].append(dict(ticket=ticket + 1, order=ticket, position_id=8000,
+                        type=side, symbol="EURUSD", magic=0, entry=side, reason=0, volume=0.03,
+                        price=1.2, profit=0.0, commission=0.0, swap=0.0, fee=0.0, time_msc=at, comment=""))
+                book.write_text(json.dumps(data))
+            check(child(root, "recover", at=at)[-1][:2] == ["cancelled", "8"])
+            audit(root, 2)
+            check(child(root, "more:10000000", at=at)[-1][:2] == ["filled", "9"])
+            audit(root, 3)
+
+
+def account_interruptions():
+    """Fail before the initial history query and on each side of the witness CAS."""
+    at = T0 + 2 * DAY
+    for boundary in ("marker", "read-crash", "read-throw", "read-lease", "write-fail", "opening:witness"):
+        with tempfile.TemporaryDirectory() as root:
+            _, waiting, path, receipt = account_pair(root)
+            if boundary == "marker":
+                obstruction = path.with_suffix(".bin.tmp")
+                obstruction.mkdir()
+                check(child(root, "recover", "vanish-cancel", at=at)[-1] == waiting)
+                check(not Path(root, "polls.jsonl").exists() and path.read_bytes() == receipt)
+                obstruction.rmdir()
+                check(child(root, "recover", at=at)[-1] == waiting)
+                check(pending_image(path, receipt) == (False, [(7021, 7020, 30000000, at)]))
+            else:
+                after = boundary == "opening:witness"
+                crash = after or boundary == "read-crash"
+                rows = child(root, "recover", "vanish-cancel", at=at, crash=crash,
+                             revision=boundary if after else 0, mutation="" if after else boundary)
+                if not crash:
+                    check(rows == [waiting, waiting], boundary, rows)
+                if boundary == "write-fail":
+                    for obstruction in path.parent.glob("op-*.bin.tmp"):
+                        obstruction.rmdir()
+                polls = Path(root, "polls.jsonl").read_text().splitlines()
+                check(len(polls) == 2 and json.loads(polls[-1])[-1] == [7021], boundary, polls)
+                seen = [(7021, 7020, 30000000, at)] if after else []
+                check(pending_image(path, receipt) == (True, seen), boundary)
+            check(child(root, "recover", at=at)[-1] == waiting, boundary)
+            check(child(root, "more:10000000", at=at)[0][0] == "blocked")
+            Path(root, "broker.json").write_bytes(Path(root, "complete.json").read_bytes())
+            final = child(root, "recover", at=at)[-1]
+            check(final[0] == "filled" and final[4:7] == ["30000000", "30000000", "0"], boundary, final)
+            audit(root, 2)
 
 
 def order_first():
@@ -1042,6 +1208,11 @@ def execution(mode, deviation):
 
 
 if __name__ == "__main__":
+    if sys.argv[3:] == ["account-replay"]:
+        account_replay()
+        account_controls()
+        account_interruptions()
+        sys.exit(0)
     if sys.argv[3:] == ["order-first"]:
         order_first()
         sys.exit(0)

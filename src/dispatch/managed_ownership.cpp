@@ -215,7 +215,7 @@ bool isolated_open_evidence(const OperationRecord &record, const ObservationBatc
 
 std::optional<OpeningObservation> observe_opening_order(
     const OperationRecord &record, const ObservationBatch &batch,
-    std::int64_t observed_through, bool historical) {
+    std::int64_t observed_through, OpeningRead purpose) {
     if (!record.order_first || !record.valid() || batch.account != record.key.account ||
         !observes(batch.observed_domains, ObservationDomain::history_deals) ||
         !batch.history_deals_window || !batch.history_orders_window ||
@@ -228,9 +228,6 @@ std::optional<OpeningObservation> observe_opening_order(
         intent->logical_volume != record.reconciliation_descriptor->requested_volume)
         return std::nullopt;
     const auto &window = *record.reconciliation_descriptor->predicates.front().history_window;
-    if (batch.history_deals_window->from_msc > window.from_msc ||
-        batch.history_deals_window->to_msc < window.to_msc)
-        return std::nullopt;
     const auto order = record.reconciliation_bindings.front().broker_ticket;
     bool active = false;
     const auto *row = find_order(batch, order, active);
@@ -256,6 +253,7 @@ std::optional<OpeningObservation> observe_opening_order(
             !deal.position_id || deal.entry != 0 || deal.type != intent->side ||
             deal.symbol != intent->symbol || !amount || deal.time_msc <= 0 ||
             deal.time_msc < window.from_msc || deal.time_msc > observed_through ||
+            deal.time_msc < batch.history_deals_window->from_msc ||
             deal.time_msc > batch.history_deals_window->to_msc ||
             (row && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_POSITION_ID) &&
              row->position_id && row->position_id != deal.position_id) ||
@@ -300,7 +298,10 @@ std::optional<OpeningObservation> observe_opening_order(
             return std::nullopt;
         return waiting;
     };
-    if (!consistent || !row || row->time_setup_msc > observed_through ||
+    if (purpose == OpeningRead::witnesses_only ||
+        batch.history_deals_window->from_msc > window.from_msc ||
+        batch.history_deals_window->to_msc < window.to_msc ||
+        !consistent || !row || row->time_setup_msc > observed_through ||
         (active ? row->time_done_msc != 0 : row->time_done_msc > observed_through))
         return pending();
     proof.setup_msc = row->time_setup_msc;
@@ -310,7 +311,7 @@ std::optional<OpeningObservation> observe_opening_order(
             managed_order_evidence(record, batch, 0, 0) != ManagedOrderEvidence::cancelled)
             return std::nullopt;
         ManagedPositionTarget flat{};
-        if (!check_inventory(batch, *intent, flat, 0, historical))
+        if (!check_inventory(batch, *intent, flat, 0, purpose == OpeningRead::replay_zero))
             return std::nullopt;
         proof.kind = row->state == 2 ? OpeningObservationKind::cancelled : OpeningObservationKind::expired;
         proof.time_msc = row->time_done_msc;

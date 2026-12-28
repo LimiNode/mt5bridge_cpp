@@ -471,7 +471,14 @@ worker process.
    The extra version prevents an older reader from silently losing this
    veto. Unextended records and v1–v11 decoding retain their prior formats.
 
-   Before its first poll a reader arms the marker durably. Unchanged polls
+   Recovery finds the waiting receipt before replaying any other TradeId.
+   The reader arms its marker durably before the first account history read,
+   including replay of old cancellations and closed positions. Such reads can
+   only add witnesses (even from overlapping windows); the waiting operation
+   must still resolve against its own complete sample. Historical queries
+   cover both original intervals so the first graph revision containing an
+   execution can meet B3 coverage even after a crash before settlement.
+   The durable descriptors are unchanged. Unchanged polls
    require no further write. The same uninterrupted reader can clear it
    on clean shutdown or resolve the order. A failed initial CAS prevents
    the read. A crash or failed write after the read leaves either the

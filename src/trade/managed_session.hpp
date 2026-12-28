@@ -138,15 +138,19 @@ private:
                             std::optional<dispatch::ManagedPositionTarget> close,
                             std::optional<dispatch::ManagedRemainderTarget> cancel = std::nullopt);
     /// \brief Reconstructs one chronological trade chain without issuing a permit.
-    SessionSnapshot restore_trade(const std::vector<OperationRecord> &records);
+    SessionSnapshot restore_trade(const std::vector<OperationRecord> &records,
+                                  const OperationRecord *pending = nullptr);
     /// \brief Returns a validated earlier outcome without rolling back the active snapshot.
     SessionSnapshot duplicate(const OperationRecord &prior) const;
     /// \brief Observes RETURN deals even when its REMOVE is unresolved or refused.
     bool reconcile_return_parent();
     /// \brief Reconciles only the bound operation, never re-enters recovery.
     SessionSnapshot observe_current();
-    /// \brief Fences a first observation separately from the immutable accepted receipt.
-    bool resolve_order_first(const OperationRecord &record);
+    /// \brief Guard the waiting receipt before any account read that could see its first deal.
+    bool guard_order_first(const OperationRecord &record);
+    /// \brief Persist witnesses before handing an accepted account batch to its original consumer.
+    std::optional<ObservationSample> read_history(ObservationCollectionRequest collection,
+        const OperationRecord *pending, dispatch::OpeningRead purpose = dispatch::OpeningRead::witnesses_only);
     /// \brief Replace only the observation state of the exact version read by this session.
     bool publish_observation(OperationRecord record, OpeningObservation next);
     /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.

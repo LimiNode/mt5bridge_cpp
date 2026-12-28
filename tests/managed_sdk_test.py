@@ -66,13 +66,23 @@ def lifecycle(exe, dll, home):
         if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
             raise AssertionError("order-first recovery repeated a request")
     for scenario in ("vanish-cancel", "vanish-expire"):
-        with tempfile.TemporaryDirectory() as root:
-            child(runner, dll, home, root, "placed", "placed")
-            child(runner, dll, home, root, "vanished", scenario)
-            child(runner, dll, home, root, "vanished")
-            if (Path(root, "calls.txt").read_text().splitlines() != ["1"] or
-                    len(list(Path(root, "journal").glob("op-*.bin"))) != 1):
-                raise AssertionError("contradiction admitted another operation")
+        for previous in (False, True):
+            with tempfile.TemporaryDirectory() as root:
+                child(runner, dll, home, root, "placed", "placed")
+                if previous:
+                    path = Path(root, "broker.json")
+                    book = json.loads(path.read_text())
+                    order = book["orders"].pop()
+                    book["history"].append(dict(order, state=2, time_done_msc=order["time_setup_msc"]))
+                    path.write_text(json.dumps(book))
+                    child(runner, dll, home, root, "placed-next", "placed")
+                action = "vanished-next" if previous else "vanished"
+                child(runner, dll, home, root, action, scenario)
+                child(runner, dll, home, root, action)
+                expected = ["1", "2"] if previous else ["1"]
+                if (Path(root, "calls.txt").read_text().splitlines() != expected or
+                        len(list(Path(root, "journal").glob("op-*.bin"))) != len(expected)):
+                    raise AssertionError("contradiction admitted another operation")
     with tempfile.TemporaryDirectory() as root:
         child(runner, dll, home, root, "worker-error", "worker-error")
         rows = child(exe, dll, home, root, "open")

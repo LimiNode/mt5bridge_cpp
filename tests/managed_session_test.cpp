@@ -73,12 +73,8 @@ void trace(const SessionSnapshot &s) {
               << ' ' << s.retcode << ' ' << s.barrier_reached << std::endl;
 }
 
-/// \brief Changes a source fact without bypassing the ordinary submission path.
-void mutate(WindowsSingleWriterLease &lease, const std::string &mutation) {
-    if (mutation == "lease") {
-        WindowsSingleWriterLeaseTestAccess::revoke(lease);
-        return;
-    }
+/// \brief Changes the fake's next broker image without another send.
+void configure_fake() {
     const auto gil = PyGILState_Ensure();
     const auto rc = PyRun_SimpleString(
         "import os, MetaTrader5 as mt5\nmt5.configure(os.environ['MT5BRIDGE_MUTATION'])");
@@ -86,6 +82,13 @@ void mutate(WindowsSingleWriterLease &lease, const std::string &mutation) {
     if (rc != 0)
         throw std::runtime_error("failed to change broker state");
 }
+
+/// \brief Fields needed to distinguish a complete order from an unresolved one.
+constexpr auto order_fields = MT5BRIDGE_ORDER_KNOWN_TICKET | MT5BRIDGE_ORDER_KNOWN_STATE |
+    MT5BRIDGE_ORDER_KNOWN_VOLUME_INITIAL | MT5BRIDGE_ORDER_KNOWN_VOLUME_CURRENT |
+    MT5BRIDGE_ORDER_KNOWN_TYPE | MT5BRIDGE_ORDER_KNOWN_SYMBOL |
+    MT5BRIDGE_ORDER_KNOWN_TYPE_FILLING | MT5BRIDGE_ORDER_KNOWN_POSITION_ID |
+    MT5BRIDGE_ORDER_KNOWN_TIME_SETUP | MT5BRIDGE_ORDER_KNOWN_TIME_DONE;
 
 /// \brief Only RETURN can complete beyond the original window; IOC stays bounded.
 void terminal_order(const std::filesystem::path &root, const AccountKey &account) {
@@ -102,11 +105,7 @@ void terminal_order(const std::filesystem::path &root, const AccountKey &account
     batch.observed_domains = ObservationDomain::history_orders | ObservationDomain::active_orders;
     batch.history_orders_window = ObservationWindow{window.from_msc, window.to_msc + 86400000};
     auto &order = batch.history_orders.emplace_back();
-    order.known_fields = MT5BRIDGE_ORDER_KNOWN_TICKET | MT5BRIDGE_ORDER_KNOWN_STATE |
-        MT5BRIDGE_ORDER_KNOWN_VOLUME_INITIAL | MT5BRIDGE_ORDER_KNOWN_VOLUME_CURRENT |
-        MT5BRIDGE_ORDER_KNOWN_TYPE | MT5BRIDGE_ORDER_KNOWN_SYMBOL |
-        MT5BRIDGE_ORDER_KNOWN_TYPE_FILLING | MT5BRIDGE_ORDER_KNOWN_POSITION_ID |
-        MT5BRIDGE_ORDER_KNOWN_TIME_SETUP | MT5BRIDGE_ORDER_KNOWN_TIME_DONE;
+    order.known_fields = order_fields;
     order.ticket = order.position_id = 7010;
     std::memcpy(order.symbol, "EURUSD", sizeof("EURUSD"));
     order.type_filling = record.remainder_final ? 1u : 2u;
@@ -133,6 +132,52 @@ void terminal_order(const std::filesystem::path &root, const AccountKey &account
         check(window.to_msc + 1, window.to_msc + 2, Evidence::inconsistent);
         check(setup, window.from_msc - 1, Evidence::inconsistent);
     }
+}
+
+/// \brief An overlapping interval can veto zero, never settle even a complete-looking fill.
+void partial_history(const std::filesystem::path &root, const AccountKey &account) {
+    const auto loaded = WindowsFileJournalStore(root / "journal").load({account, 8, 1});
+    if (!loaded.record || !loaded.record->order_first || !loaded.record->reconciliation_descriptor)
+        throw std::runtime_error("expected the second order-first receipt");
+    const auto &record = *loaded.record;
+    const auto window = record.reconciliation_descriptor->predicates.front().history_window.value();
+    const auto at = window.from_msc + 86400000;
+    ObservationBatch batch;
+    batch.account = account;
+    batch.observed_domains = ObservationDomain::history_orders | ObservationDomain::history_deals |
+        ObservationDomain::active_orders | ObservationDomain::positions;
+    auto &order = batch.history_orders.emplace_back();
+    order.known_fields = order_fields;
+    order.ticket = order.position_id = 7020;
+    order.time_setup_msc = order.time_done_msc = at;
+    order.state = 4;
+    auto &position = batch.positions.emplace_back();
+    position.known_fields = MT5BRIDGE_POSITION_KNOWN_IDENTIFIER | MT5BRIDGE_POSITION_KNOWN_TICKET |
+        MT5BRIDGE_POSITION_KNOWN_SYMBOL | MT5BRIDGE_POSITION_KNOWN_VOLUME | MT5BRIDGE_POSITION_KNOWN_TYPE;
+    position.identifier = position.ticket = 7020;
+    auto &deal = batch.history_deals.emplace_back();
+    deal.known_fields = dispatch::kManagedOpeningRequiredDealFields | MT5BRIDGE_DEAL_KNOWN_SYMBOL;
+    deal.ticket = 7021;
+    deal.order_ticket = deal.position_id = 7020;
+    deal.time_msc = at;
+    deal.volume = position.volume = order.volume_initial = 0.03;
+    for (auto *symbol : {order.symbol, position.symbol, deal.symbol})
+        std::memcpy(symbol, "EURUSD", sizeof("EURUSD"));
+    const auto observe = [&](ObservationWindow span) {
+        batch.history_deals_window = batch.history_orders_window = span;
+        return dispatch::observe_opening_order(record, batch, at);
+    };
+    const auto proof = observe(window);
+    if (!proof || proof->kind != OpeningObservationKind::execution || proof->witnesses.size() != 1)
+        throw std::runtime_error("complete control did not qualify");
+    for (const auto span : {ObservationWindow{window.from_msc, window.to_msc - 1},
+                            ObservationWindow{window.from_msc + 1, window.to_msc}}) {
+        const auto seen = observe(span);
+        if (!seen || seen->kind != OpeningObservationKind::waiting || seen->witnesses != proof->witnesses)
+            throw std::runtime_error("partial history lost the veto or settled an execution");
+    }
+    if (observe({window.from_msc, at - 1}) || observe({at + 1, window.to_msc}))
+        throw std::runtime_error("out-of-window deal supplied a witness");
 }
 
 /// \brief Public CAS cannot install or replace observation authority, even with valid fields.
@@ -163,32 +208,45 @@ void run(const std::filesystem::path &root, const std::string &action, const std
     const AccountKey account{"Manager-Demo", 424242};
     if (action == "terminal-order")
         terminal_order(root, account);
+    if (action == "partial-history")
+        partial_history(root, account);
     if (action == "forge-proof")
         refuse_forged_proof(root, account);
     ManagedSession session(root / "journal", account);
     if (history_time)
         session.history_now_msc = std::stoll(history_time);
     ManagedSession::observe_commits(on_commit, on_opening_write);
-    if (mutation == "read-lease" || mutation == "read-crash" || mutation == "write-fail") {
+    if (mutation == "read-lease" || mutation == "read-crash" ||
+        mutation == "read-throw" || mutation == "write-fail") {
         session.after_order_read = [&](auto &lease) {
             if (mutation == "read-crash")
                 std::_Exit(73);
+            if (mutation == "read-throw")
+                throw std::runtime_error("interrupted account read");
             if (mutation == "read-lease") {
                 WindowsSingleWriterLeaseTestAccess::revoke(lease);
                 return;
             }
             // Block CreateFile for the journal CAS after the read marker is durable.
+            bool blocked = false;
             for (const auto &entry : std::filesystem::directory_iterator(root / "journal")) {
                 if (entry.path().extension() == ".bin" &&
                     entry.path().filename().wstring().rfind(L"op-", 0) == 0) {
                     std::filesystem::create_directory(entry.path().wstring() + L".tmp");
-                    return;
+                    blocked = true;
                 }
             }
-            throw std::runtime_error("missing journal operation");
+            if (!blocked)
+                throw std::runtime_error("missing journal operation");
         };
-    } else if (!mutation.empty())
-        session.after_prepare = [&](auto &lease) { mutate(lease, mutation); };
+    } else if (!mutation.empty()) {
+        session.after_prepare = [&](auto &lease) {
+            if (mutation == "lease")
+                WindowsSingleWriterLeaseTestAccess::revoke(lease);
+            else
+                configure_fake();
+        };
+    }
     if (action == "before")
         std::_Exit(73);
     if (action == "open") {
@@ -201,18 +259,28 @@ void run(const std::filesystem::path &root, const std::string &action, const std
         trace(session.close(7, std::stoull(action.substr(6, split - 6)),
                             std::stoull(action.substr(split + 1)), filling, mode, deviation));
     } else if (action.rfind("nano:", 0) == 0 || action.rfind("sell:", 0) == 0 ||
-               action.rfind("next:", 0) == 0) {
+               action.rfind("next:", 0) == 0 || action.rfind("more:", 0) == 0) {
         const auto sell = action.rfind("sell:", 0) == 0;
-        const auto next = action.rfind("next:", 0) == 0;
-        trace(session.open(next ? 8 : 7, {account, "EURUSD", sell ? dispatch::ManagedOpenSide::sell :
-                                                    dispatch::ManagedOpenSide::buy,
+        const auto trade = action.rfind("next:", 0) == 0 ? 8 : action.rfind("more:", 0) == 0 ? 9 : 7;
+        const auto side = sell ? dispatch::ManagedOpenSide::sell : dispatch::ManagedOpenSide::buy;
+        trace(session.open(trade, {account, "EURUSD", side,
                               std::stoull(action.substr(5)), filling,
                               dispatch::ManagedQuantityDomain::nanolots, mode, deviation}));
     } else if (action == "two-polls") {
         session.recover();
         trace(session.observe());
+        if (mutation == "restore-fill")
+            configure_fake();
     } else {
+        if (action == "refresh-armed" || action == "refresh-only") {
+            session.recover();
+            if (session.observe().status != SessionStatus::reconciling)
+                throw std::runtime_error("expected a pending first observation");
+            configure_fake();
+        }
         trace(session.recover());
+        if (action == "recover-only" || action == "refresh-only")
+            return;
     }
     trace(session.observe());
 }

@@ -1,8 +1,10 @@
 """Crash/restart qualification using ordinary commands in separate Windows processes."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -10,7 +12,7 @@ import tempfile
 
 
 EXE, HOME_PATH = sys.argv[1:3]
-FAKE_MODULE = Path(__file__).parent / "fake_manager_mt5_module"
+FAKE_MODULE = Path(__file__).resolve().parent / "fake_manager_mt5_module"
 T0 = 1_700_000_000_000
 DAY = 86_400_000
 
@@ -18,6 +20,22 @@ DAY = 86_400_000
 def check(ok, *info):
     if not ok:
         raise AssertionError(info)
+
+
+@contextmanager
+def execution_case():
+    """Keep the original journal, broker files and per-child traces on the first failure."""
+    with tempfile.TemporaryDirectory() as root:
+        trace = Path(root, "dispatch.log")
+        trace.touch()
+        try:
+            yield root
+        except Exception:
+            saved = Path(tempfile.mkdtemp(prefix="execution-failure-", dir=Path.cwd()))
+            print("failed execution preserved:", saved, file=sys.stderr, flush=True)
+            shutil.copytree(root, saved, dirs_exist_ok=True)
+            print(trace.read_text(encoding="utf-8"), file=sys.stderr, flush=True)
+            raise
 
 
 def child(root, action="open", scenario="ok", revision=0, mutation="", crash=False,
@@ -31,8 +49,22 @@ def child(root, action="open", scenario="ok", revision=0, mutation="", crash=Fal
     command = [EXE, root, action, str(revision), mutation, str(mode), str(filling), str(deviation)]
     if at is not None:
         command.append(str(at))
-    result = subprocess.run(command, env=env,
-                            timeout=12, capture_output=True, text=True, errors="replace")
+    trace = Path(root, "dispatch.log")
+    if trace.exists():
+        env["MT5BRIDGE_TRACE_EXECUTION"] = "1"
+        with trace.open("a", encoding="utf-8") as log:
+            print(action, scenario, revision, mutation, mode, filling, deviation, at, file=log)
+    try:
+        result = subprocess.run(command, env=env,
+                                timeout=12, capture_output=True, text=True, errors="replace")
+    except subprocess.TimeoutExpired as error:
+        if trace.exists():
+            with trace.open("a", encoding="utf-8") as log:
+                print("timeout", error.stdout, error.stderr, file=log)
+        raise
+    if trace.exists():
+        with trace.open("a", encoding="utf-8") as log:
+            print("exit", result.returncode, "\nstdout:", result.stdout, "stderr:", result.stderr, file=log)
     check(result.returncode == (73 if crash else 0), action, scenario, revision,
           result.returncode, result.stdout, result.stderr)
     print(action, scenario, revision, mutation, result.stdout.strip(), flush=True)
@@ -793,21 +825,47 @@ def round_trip():
 def delayed_probes():
     """A slow account check must not outlive the sealed capabilities or confirmed quote."""
     for scenario in ("slow-admission", "slow-transport", "aging-quote"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             command = "nano:30000000"
             row = child(root, command, scenario, mode=3, filling=2)[0]
             check(Path(root, "delayed").exists(), "did not reach the delayed probe", scenario, row)
             before = scenario == "slow-admission"
             expected = "blocked" if before else "reconciling"
             check(row[0] == expected and row[-2:] == ["0", "0" if before else "1"], scenario, row)
+            trace = Path(root, "dispatch.log").read_text(encoding="utf-8")
+            check(("admission=deadline" if before else "transport=deadline") in trace and
+                  "fake order_send entered" not in trace and "result=1" not in trace, trace)
             for action in ("recover", command):
                 check(child(root, action, mode=3, filling=2)[-1][0] == expected)
             audit(root, 0)
 
 
+def transport_boundaries():
+    """Distinguish no call, a failed first fake write and an untrustworthy persisted request."""
+    for reason in ("account_mismatch", "python_exception", "invalid_result"):
+        with execution_case() as root:
+            if reason == "python_exception":
+                Path(root, "broker.tmp").mkdir()
+            opts = dict(mode=0, filling=2, deviation=0)
+            command = "nano:30000000"
+            scenario = "transport-account" if reason == "account_mismatch" else "rejection-with-fill"
+            row = child(root, command, scenario, **opts)[0]
+            check(row[0] == "reconciling" and row[-2:] == ["0", "1"], row)
+            for action in ("recover", command):
+                check(child(root, action, **opts)[-1] == row)
+            trace = Path(root, "dispatch.log").read_text(encoding="utf-8")
+            entered = reason != "account_mismatch"
+            saved = reason == "invalid_result"
+            check(trace.count("fake order_send entered") == int(entered) and
+                  trace.count("fake request saved") == int(saved) and
+                  ("account_matches=3/3" if entered else "account_matches=2/3") in trace and
+                  "transport=" + reason in trace and "result=1" not in trace, trace)
+            audit(root, int(saved))
+
+
 def minimum_remainder():
     """Do not strand less than the broker's minimum by a voluntary partial reduction."""
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         check(child(root, "nano:30000000", "minimum")[-1][0] == "filled")
         reduced = child(root, "close:2:20000000", "minimum")[0]
         check(reduced[0] == "invalid" and reduced[5] == "30000000", reduced)
@@ -819,7 +877,7 @@ def minimum_remainder():
 def directional_permissions():
     """A proved exit is not an opposite OPEN. REMOVE has no direction of its own."""
     for mode, opening, wrong in ((1, "nano", "sell"), (2, "sell", "nano")):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             for denied, side in ((mode, wrong), (3, opening), (0, opening)):
                 check(child(root, side + ":30000000", trade_mode=denied)[0][0] == "invalid")
             audit(root, 0)
@@ -830,7 +888,7 @@ def directional_permissions():
             check(child(root, "recover", trade_mode=3)[-1][0] == "closed")
             audit(root, 3)
         opts = dict(mode=3, filling=2, trade_mode=mode)
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             check(child(root, opening + ":30000000", **opts)[-1][0] == "filled")
             partial = child(root, "close:2:30000000", "return-partial", **opts)[-1]
             check(partial[0] == "partial" and partial[5] == "20000000", partial)
@@ -839,10 +897,10 @@ def directional_permissions():
             check(child(root, "close:4:20000000", **opts)[-1][0] == "closed")
             check(child(root, "recover", **opts)[-1][0] == "closed")
             audit(root, 4)
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         check(child(root, "nano:30000000", mutation="close-only")[0][0] == "blocked")
         audit(root, 0)
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         child(root, "nano:30000000")
         check(child(root, "close:2:30000000", mutation="disabled")[0][0] == "blocked")
         audit(root, 1)
@@ -943,7 +1001,7 @@ def returned(mode, deviation):
     """Partial and full late execution on both sides of the isolated trade."""
     for closing in (False, True):
         opts = dict(mode=mode, deviation=deviation, filling=2, at=T0)
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             if closing:
                 check(child(root, "nano:30000000", **opts)[-1][0] == "filled")
             action = "close:2:30000000" if closing else "nano:30000000"
@@ -1172,7 +1230,7 @@ def execution(mode, deviation):
     """Audit the mapping at the broker and replay the same immutable identities."""
     for filling in (0, 1, 2):
         opts = dict(mode=mode, deviation=deviation, filling=filling)
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             row = child(root, "nano:30000000", **opts)[-1]
             check(row[:6] == ["filled", "7", "1", "30000000", "30000000", "30000000"], row)
             check(child(root, "nano:20000000", **opts)[0][0] == "conflict")
@@ -1188,19 +1246,19 @@ def execution(mode, deviation):
             check(closed == dict(expected, type=1, price=1.19, position=7110), closed)
     for mutation in ("wrong-symbol", "future", "stale", "crossed", "price", "nan",
                      "missing-tick", "market"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             row = child(root, "sell:30000000", mutation=mutation, **opts)[0]
             check(row[0] == "blocked" and row[-1] == "0", mutation, row)
             audit(root, 0)
     for scenario, code in (("requote", "10004"), ("reject", "10006"), ("none", "0")):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             row = child(root, "nano:30000000", scenario, **opts)[0]
             check(row[0] == ("reconciling" if code == "0" else "rejected") and row[-2] == code, row)
             replay = child(root, "nano:30000000", **opts)[0]
             check(replay[0] == row[0] and replay[-2] == code, row, replay)
             audit(root, 1)
     for malformed in ("wrong-echo", "bool-ticket", "rejection-with-fill"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             row = child(root, "nano:30000000", malformed, **opts)[0]
             check(row[0] == "reconciling" and row[-2] == "0", malformed, row)
             check(child(root, "recover", **opts)[-1][0] == "reconciling")
@@ -1221,6 +1279,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[3:] == ["execution"]:
         delayed_probes()
+        transport_boundaries()
         minimum_remainder()
         directional_permissions()
         execution(1, 7)

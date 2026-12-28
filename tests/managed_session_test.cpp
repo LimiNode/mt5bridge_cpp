@@ -33,9 +33,13 @@ void on_opening_write(const char *stage) {
 
 /// \brief Stops after the real journal CAS, before returning to the state machine.
 void on_commit(const OperationRecord &record) {
-    std::cerr << "commit " << record.key.operation_id << ':' << record.revision
+    std::cerr << "commit trade=" << record.key.trade_id << " op=" << record.key.operation_id
+              << " revision=" << record.revision
               << " journal=" << static_cast<int>(record.journal_state)
               << " operation=" << static_cast<int>(record.operation_state)
+              << " barrier=" << journal_at_least_dispatching(record.journal_state)
+              << " result=" << !record.result_payload.empty()
+              << " source_revision=" << record.result_source_revision
               << " settled=" << record.settled_volume << '\n';
     if (crash_revision == record.revision ||
         (record.order_first && !record.settled_volume &&
@@ -303,6 +307,8 @@ int main(int argc, char **argv) try {
     std::optional<std::uint32_t> deviation;
     if (std::string(argv[7]) != "-")
         deviation = std::stoul(argv[7]);
+    std::cerr << "action=" << argv[2] << " mode=" << argv[5] << " filling=" << argv[6]
+              << " deviation=" << argv[7] << '\n';
     run(std::filesystem::u8path(argv[1]), argv[2], argv[4],
         static_cast<dispatch::ManagedExecution>(std::stoul(argv[5])),
         static_cast<dispatch::ManagedOpenFilling>(std::stoi(argv[6])), deviation,

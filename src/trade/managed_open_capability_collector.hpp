@@ -117,6 +117,16 @@ public:
                age <= lifetime && data_.quote_current();
     }
 
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+    /// \brief Sample ages next to the real gate without any I/O in the send path.
+    std::pair<std::int64_t, std::int64_t> diagnostic_ages_ms() const {
+        using namespace std::chrono;
+        const auto local = duration_cast<milliseconds>(steady_clock::now() - captured_).count();
+        const auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        return {local, data_.quote ? now - static_cast<std::int64_t>(data_.quote->time_msc) : -1};
+    }
+#endif
+
     /// \brief Returns immutable collected values; copying them does not copy authority.
     const ManagedOpenCapabilityData &data() const { return data_; }
     /// \brief Returns the account fencing epoch retained during collection.

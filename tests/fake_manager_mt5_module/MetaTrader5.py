@@ -53,6 +53,8 @@ def configure(name):
 
 def account_info():
     global _probes
+    if _scenario == "transport-account" and _ticks == 2:
+        _probes += 1
     delayed = {"slow-admission": (2, 1.2), "slow-transport": (5, 2.2), "aging-quote": (5, 0.75),
                "blocked-remove": (2, 1.2)}
     if _scenario in delayed and _ticks == (4 if _scenario == "blocked-remove" else 2):
@@ -61,7 +63,8 @@ def account_info():
         if _probes == probe:
             (_root / "delayed").touch()
             time.sleep(delay)
-    return dict(server="Manager-Demo", login=111 if _scenario == "account" else 424242,
+    changed = _scenario == "account" or (_scenario == "transport-account" and _probes == 5)
+    return dict(server="Manager-Demo", login=111 if changed else 424242,
                 currency="USD", balance=1000.0, equity=1000.0,
                 margin_mode=0 if _scenario == "netting" else 2,
                 trade_mode=2 if _scenario == "real" else 1 if _scenario == "contest" else 0,
@@ -273,8 +276,12 @@ if _scenario == "late-return" and _book["orders"]:
 
 def order_send(request):
     """Count even malformed requests and failures; no retry is invisible to the audit."""
+    if os.environ.get("MT5BRIDGE_TRACE_EXECUTION"):
+        os.write(2, b"fake order_send entered\n")
     _book["requests"].append(dict(request))
     _save()
+    if os.environ.get("MT5BRIDGE_TRACE_EXECUTION"):
+        os.write(2, b"fake request saved\n")
     with (_root / "calls.txt").open("a", encoding="ascii") as stream:
         stream.write(f"{len(_book['requests'])}\n")
         stream.flush()

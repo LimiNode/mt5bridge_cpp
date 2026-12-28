@@ -4,6 +4,7 @@
 #include "managed_session.hpp"
 #if defined(MT5BRIDGE_INTERNAL_TESTING)
 #include "file_journal_store_test_support.hpp"
+#include "managed_execution_trace.hpp"
 #endif
 
 #include <algorithm>
@@ -695,9 +696,23 @@ SessionSnapshot ManagedSession::submit(const OperationRecord &prepared) {
         admission.current_account = account_;
         admission.environment_proof = consistency.proof;
         dispatch::PrivateTradeManagerResult result;
-        if (!runtime_.with_dispatch(*rebased.record, *fresh.snapshot, lease_, [&] {
-                result = manager_->execute_pending(admission, &*rebased.record);
-            }) || !result.owner)
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+        execution_trace = {};
+#endif
+        const bool dispatched = runtime_.with_dispatch(*rebased.record, *fresh.snapshot, lease_, [&] {
+            result = manager_->execute_pending(admission, &*rebased.record);
+        });
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+        if (WindowsSingleWriterLeaseTestAccess::after_commit) {
+            execution_trace.report();
+            std::fprintf(stderr, "manager=%d owner=%d admission_error=%d backend=%d\n",
+                         static_cast<int>(result.status), result.owner ? static_cast<int>(result.owner->status) : -1,
+                         result.owner && result.owner->status == Step::admission_rejected
+                             ? static_cast<int>(result.owner->admission_status) : -1,
+                         result.owner ? static_cast<int>(result.owner->execution_status) : -1);
+        }
+#endif
+        if (!dispatched || !result.owner)
             return snapshot(Status::blocked);
         snapshot_.retcode = result.owner->retcode;
         const auto &record = result.owner->record;

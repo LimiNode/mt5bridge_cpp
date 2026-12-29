@@ -471,6 +471,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                 src/trade/python_dispatch_transport.cpp)
     target_include_directories(mt5_bridge PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
+                               ${PROJECT_SOURCE_DIR}/src
                                ${PROJECT_SOURCE_DIR}/src/bridge
                                ${PROJECT_SOURCE_DIR}/src/dispatch
                                ${PROJECT_SOURCE_DIR}/src/runtime
@@ -658,7 +659,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
             NAME mt5bridge_fake_runtime
             COMMAND ${CMAKE_COMMAND} -E env
                     "MT5BRIDGE_DLL=$<TARGET_FILE:mt5_bridge>"
-                    "${Python3_EXECUTABLE}" -m unittest tests.test_fake_mt5_runtime -v
+                    "${Python3_EXECUTABLE}" -m unittest tests.test_fake_mt5_runtime tests.test_realtime_overlap -v
         )
         set_tests_properties(mt5bridge_fake_runtime PROPERTIES
             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"

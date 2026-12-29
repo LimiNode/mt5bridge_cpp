@@ -155,19 +155,26 @@ overlap cannot trap the poller rereading the same first page forever.
 Each epoch has a hard one-million-tick safety budget and publishes catch-up in
 `max_batch`-sized ring batches. The validated product
 `max_batch * ring_capacity` is bounded to one million retained ticks, so the
-ring capacity is bounded by both batch count and payload size. If the budget or pagination proof is exhausted, the
-source remains `RECONNECTING` instead of claiming `READY`.
+ring capacity is bounded by both batch count and payload size. Members sharing
+a source retain their own backlog limits. A transient or incomplete traversal
+remains `RECONNECTING`. Hitting the safety limit in either read or the publication
+ledger reports a source GAP and `FAILED`: recover the range and resubscribe,
+rather than advancing through an unproved prefix.
 Each physical realtime page is one bounded `market_data` admission. The bridge
 copies that page into native tick records and releases the interpreter and lane
 before doing C++ boundary/multiplicity work or acquiring the next page, so a
 long catch-up epoch cannot monopolize the runtime lane. The forward and tail
 passes share one `now_msc` snapshot captured at epoch start.
-Reconciliation compares complete tick payload multiplicities and reports
-rewrites or disappeared records in diagnostics. A non-empty page accompanied
-by an MT5 timeout/IPC status is retained for reconciliation but is not published
-to consumers; the next forward pass restarts from the last committed cursor and
-delivers each tick once after a clean confirmation. Local epoch-budget
-exhaustion may continue from the observation.
+A successful epoch publishes the **maximum**, not the sum, of the two counts
+for each complete payload, minus occurrences already published. The forward
+count includes the inclusive boundary already consumed by pagination. A tick
+seen only in the tail is delivered immediately but cannot move the forward
+cursor. Credits survive deletion/reinsertion and are pruned only behind both
+the forward cursor and the widest possible tail (60 s, at most one million
+distinct payloads per source). A change behind the frontier or a disappearance
+raises a source GAP with inclusive repair bounds. New equal-time occurrences
+extend the frontier. A 4403/IPC page or unfinished traversal publishes nothing
+and changes neither credit nor cursor: replay starts at the last clean boundary.
 Each poll captures a `now_msc` snapshot before entering MT5 IPC. Because
 `copy_ticks_from()` has no upper time bound, a response may contain rows that
 arrived after that snapshot. Such rows are ignored for the current epoch and

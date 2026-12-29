@@ -40,4 +40,6 @@ three methods need the same conversion or validation, extract one helper; do
 not clone a complete request pipeline. Realtime source/subscription registries
 and their poller are intentionally process-global because the DLL owns one
 interpreter; keep them behind `g_mutex` and do not add a second runtime state
-store.
+store. The physical poller alone mutates publication credits in `src/market`.
+Never infer publication from an unconfirmed read or advance the committed
+forward cursor from a tail reread.

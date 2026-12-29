@@ -34,7 +34,7 @@ Mt5PositionSnapshot position(std::uint64_t ticket, std::uint64_t identifier,
                          MT5BRIDGE_POSITION_KNOWN_TYPE |
                          MT5BRIDGE_POSITION_KNOWN_VOLUME |
                          MT5BRIDGE_POSITION_KNOWN_SYMBOL;
-    std::strcpy(value.symbol, "EURUSD");
+    std::memcpy(value.symbol, "EURUSD", sizeof("EURUSD"));
     return value;
 }
 
@@ -58,7 +58,7 @@ Mt5DealSnapshot deal(std::uint64_t ticket, std::uint64_t order_ticket,
                          MT5BRIDGE_DEAL_KNOWN_VOLUME |
                          MT5BRIDGE_DEAL_KNOWN_TIME |
                          MT5BRIDGE_DEAL_KNOWN_SYMBOL;
-    std::strcpy(value.symbol, "EURUSD");
+    std::memcpy(value.symbol, "EURUSD", sizeof("EURUSD"));
     return value;
 }
 

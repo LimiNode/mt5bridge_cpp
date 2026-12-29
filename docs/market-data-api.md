@@ -256,6 +256,30 @@ diagnostics. See the [standalone CMake consumer](../tests/installed_market/CMake
   error. Check `known_fields` on capabilities. Direction, execution, inventory
   and price quality do not establish trading authority or session state.
 
+## Terminal bar events (C++17)
+
+```cpp
+mt5bridge::market::TerminalBars m5({"EURUSD", 5, {}});
+auto batch = m5.poll(client, aligned_start_ms, end_ms);
+auto checkpoint = m5.checkpoint(); // commit with the handled events
+```
+
+Use one series per symbol and terminal timeframe (1 or 5). Poll explicitly
+on a bounded cadence; include the prior tail and any earlier rows to recheck.
+The request uses **milliseconds** and starts on a frame boundary. Event keys
+use symbol, timeframe and `value.time` in **seconds**. A stable terminal row
+opens a bar. Changes to an open row, including volume-only changes, update it;
+a confirmed successor closes it once. Later changes to closed rows are
+corrections, not second closes. A wall clock never closes the tail.
+
+Persist checkpoint fields with consumer state, not the C++ object bytes.
+Restore via `TerminalBars(checkpoint)`. Window and correction retention
+are bounded at 4,096 rows. Unproven endpoints, stale windows, non-overlap
+and interior holes leave state unchanged. Retry a bounded overlapping range;
+after independently confirming a session break, `start_session` explicitly
+discards the previous tail without fabricating bars or a close. There is
+no inferred calendar, D1/W1/MN1 guarantee or tick-derived candle source.
+
 ## Is this a current quote?
 
 `READY` means a clean history traversal, **not** market readiness. Check the

@@ -71,3 +71,23 @@ def copy_ticks_from(symbol, when, count, flags):
     ticks["flags"] = 6
     _heads[symbol] = {k: ticks[-1][k].item() for k in _dtype.names}
     return ticks[ticks["time_msc"] >= lower][:count].copy()
+
+
+def copy_rates_range(symbol, timeframe, start, end):
+    """Stable images on repeated calls; caller selects only the next fixture state."""
+    dtype = np.dtype([("time", "<i8"), ("open", "<f8"), ("high", "<f8"),
+                      ("low", "<f8"), ("close", "<f8"), ("tick_volume", "<i8"),
+                      ("spread", "<i4"), ("real_volume", "<i8")])
+    mode = Path(os.environ["MT5BRIDGE_FAKE_SESSION"], "bars").read_text()
+    times = np.arange(int(start.timestamp()), int(end.timestamp()) + 1, timeframe * 60)
+    if mode == "short":
+        times = times[:-1]
+    if mode == "hole":
+        times = times[[0, -1]]
+    rows = np.zeros(len(times), dtype=dtype)
+    rows["time"] = times
+    rows["open"] = rows["high"] = rows["low"] = rows["close"] = 1.1
+    rows["tick_volume"] = 10 if mode == "initial" else 11
+    if mode == "revision":
+        rows[0]["real_volume"] = 77
+    return rows

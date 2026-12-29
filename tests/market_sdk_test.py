@@ -26,6 +26,9 @@ def installed(build, config, home, generator, platform=""):
         env = dict(os.environ, PYTHONHOME=str(home),
                    PYTHONPATH=str(tests / "fake_market_mt5_module"), PYTHONDONTWRITEBYTECODE="1",
                    MT5BRIDGE_FAKE_SESSION=temp)
+        bars, = out.rglob("terminal_bars_test.exe")
+        for phase in ("first", "restart"):
+            subprocess.run([bars, dll, root, phase], cwd=temp, env=env, check=True, timeout=30)
         for name in ("market_feed_test", "multisymbol_watch", "pair_signal"):
             exe, = out.rglob(name + ".exe")
             args = [exe, dll] if name == "market_feed_test" else [exe, dll, root]

@@ -12,5 +12,15 @@ function(market_consumer name source)
 endfunction()
 market_consumer(market_feed_test ../market_feed_test.cpp)
 market_consumer(terminal_bars_test ../terminal_bars_test.cpp)
+market_consumer(tick_continuity_test ../tick_continuity_test.cpp)
+market_consumer(recover_ticks ../../examples/recover_ticks.cpp)
 market_consumer(multisymbol_watch ../../examples/multisymbol_watch.cpp)
 market_consumer(pair_signal ../../examples/pair_signal.cpp)
+
+# Explicit opt-in; the installed SDK has no OptionX dependency.
+if(OPTIONX_INCLUDE AND TIME_SHIELD_INCLUDE)
+    market_consumer(optionx_market_consumer ../optionx_market_consumer.cpp)
+    target_compile_definitions(optionx_market_consumer PRIVATE NOMINMAX)
+    target_include_directories(optionx_market_consumer SYSTEM PRIVATE
+        "${OPTIONX_INCLUDE}" "${TIME_SHIELD_INCLUDE}")
+endif()

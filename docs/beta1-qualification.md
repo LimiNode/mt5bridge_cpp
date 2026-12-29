@@ -76,3 +76,28 @@ authority. Realtime bot readiness on this terminal is **not established**.
 zero orders, one non-trading deal and no BUY/SELL executions. Consequently
 ticket/position setup, completion and execution clocks remain **untested**.
 No new deal, journal, selection, login or account change was requested.
+
+## C — external and local repair, separate runs
+
+Before enabling local repair, the optional [external adapter](../tests/optionx_market_consumer.cpp)
+used the installed SDK, production DLL and synthetic OPT prices. The real
+OptionX MarketDataRouter at `84b8b2de31de540b6dc7b6d926505882c743ab13`
+requested two ranges (prefill, then repair). Seven raw rows; pass rows 4
+and 6 (zero-based), deliberately suppress 5. The six resulting rows matched
+1–6 in time and bid, row 5 marked historical. This checks integration, not
+that the external router preserves identical occurrences.
+
+To repeat, configure `tests/installed_market` with CMAKE_PREFIX_PATH pointing
+at the installed SDK plus OPTIONX_INCLUDE and TIME_SHIELD_INCLUDE pointing to
+that checkout's headers and its pinned dependency. Build optionx_market_consumer
+in Release, pass absolute DLL path and an empty temporary directory as arguments.
+Use the isolated market fixture environment in `tests/market_sdk_test.py`,
+including MT5BRIDGE_FAKE_SESSION pointing to the same temporary directory.
+Neither external library is required by the package or CI.
+
+Separately the installed SDK suite checks overlapping reads, new live rows
+during an outstanding ticket, same-ms multiplicity on both edges, stale
+generation and reconnect, gap/pause and budgets. Two recover_ticks processes
+on a fixed 40 ms grid verified seven rows then ten more, no replay or skip;
+row counts vary with startup latency. These are fake histories, not claims
+about completeness on a real terminal.

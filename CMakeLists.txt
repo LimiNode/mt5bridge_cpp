@@ -572,6 +572,11 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
                          "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" cancel)
         set_tests_properties(mt5bridge_managed_cancellation PROPERTIES TIMEOUT 150)
+        add_test(NAME mt5bridge_market_sdk
+                 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/market_sdk_test.py"
+                         "${CMAKE_BINARY_DIR}" "$<CONFIG>" "${MT5BRIDGE_PYTHON_HOME}"
+                         "${CMAKE_GENERATOR}" "${CMAKE_GENERATOR_PLATFORM}")
+        set_tests_properties(mt5bridge_market_sdk PROPERTIES TIMEOUT 180)
         add_test(NAME mt5bridge_managed_sdk
                  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_sdk_test.py"
                          --install "${CMAKE_BINARY_DIR}" "$<CONFIG>" "${MT5BRIDGE_PYTHON_HOME}"

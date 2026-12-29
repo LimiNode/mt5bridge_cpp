@@ -478,14 +478,36 @@ worker process.
    must still resolve against its own complete sample. Historical queries
    cover both original intervals so the first graph revision containing an
    execution can meet B3 coverage even after a crash before settlement.
-   The durable descriptors are unchanged. Unchanged polls
-   require no further write. The same uninterrupted reader can clear it
+   The durable descriptors are unchanged. Unchanged polls do not
+   rewrite the waiting receipt. The same uninterrupted reader can clear it
    on clean shutdown or resolve the order. A failed initial CAS prevents
    the read. A crash or failed write after the read leaves either the
    marker or the new observation on disk. A successor cannot infer which
    deals were read but not saved: it must refuse zero and require complete
    positive evidence reproducing every durable witness. A previously
    unwitnessed v11 record cannot reconstruct lost observations retroactively.
+   An attributable entry in the queried interval vetoes zero even when its
+   timestamp is ahead of the observer. Time, order consistency, coverage and
+   ownership checks still apply to positive settlement.
+
+   V13 uses the same suffix **only** for a terminal zero with either a read
+   marker or execution witnesses. V12 forbids that combination. The version
+   separates the two contracts and makes older readers fail closed. A clean
+   cancellation/expiry is still v11. Neither the terminal state nor its setup
+   and completion times can change. A witnessed dispute cannot be cleared.
+
+   Before replay, index terminal zeros by order under the account lease.
+   The session wraps the runtime provider so this check also covers both
+   pre-dispatch samples, CLOSE/REMOVE and nested reconciliation. Arm one
+   terminal record (lowest order ticket) by revision CAS before reading.
+   This is a fence for the account, not evidence against that order.
+   Screen the bracketed native batch before graph admission. On a match
+   persist witnesses on the actual receipt before releasing any separate
+   fence. Otherwise only this reader may release its exact armed revision;
+   idle waiting polls with empty deal history share a fence. A crash or
+   publication failure leaves at least the fence or a specific dispute.
+   Both block intent and dispatch. Recovery prefers a specific witness,
+   never infers ownership and never reopens a terminal operation.
    Public journal CAS cannot install, replace or erase this evidence. See the
    [V1 guide](managed-trade-manager.md#open-accepted-before-its-first-deal).
    `DEAL_ENTRY_INOUT` remains fail-closed in managed settlement, but its

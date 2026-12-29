@@ -252,20 +252,24 @@ std::optional<OpeningObservation> observe_opening_order(
         if ((deal.known_fields & fields) != fields || !deal.ticket || deal.ticket == order ||
             !deal.position_id || deal.entry != 0 || deal.type != intent->side ||
             deal.symbol != intent->symbol || !amount || deal.time_msc <= 0 ||
-            deal.time_msc < window.from_msc || deal.time_msc > observed_through ||
+            deal.time_msc < window.from_msc ||
             deal.time_msc < batch.history_deals_window->from_msc ||
-            deal.time_msc > batch.history_deals_window->to_msc ||
-            (row && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_POSITION_ID) &&
-             row->position_id && row->position_id != deal.position_id) ||
-            (row && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_TIME_SETUP) &&
-             deal.time_msc < row->time_setup_msc) ||
-            (row && !active && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_TIME_DONE) &&
-             row->time_done_msc && deal.time_msc > row->time_done_msc)) {
+            deal.time_msc > batch.history_deals_window->to_msc) {
             consistent = false;
             continue;
         }
         const OpeningDealWitness item{deal.ticket, deal.position_id,
                                       amount->managed_logical_units(), deal.time_msc};
+        // A broker clock ahead of ours cannot prove a fill yet. It does not
+        // make an attributable execution safe to forget on the next poll.
+        if (deal.time_msc > observed_through ||
+            (row && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_POSITION_ID) &&
+             row->position_id && row->position_id != deal.position_id) ||
+            (row && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_TIME_SETUP) &&
+             deal.time_msc < row->time_setup_msc) ||
+            (row && !active && (row->known_fields & MT5BRIDGE_ORDER_KNOWN_TIME_DONE) &&
+             row->time_done_msc && deal.time_msc > row->time_done_msc))
+            consistent = false;
         auto &seen = waiting.witnesses;
         const auto it = std::lower_bound(seen.begin(), seen.end(), item.ticket,
             [](const auto &witness, auto ticket) { return witness.ticket < ticket; });
@@ -294,11 +298,15 @@ std::optional<OpeningObservation> observe_opening_order(
         }
     }
     const auto pending = [&]() -> std::optional<OpeningObservation> {
-        if (waiting.kind != OpeningObservationKind::waiting || waiting == *record.order_first)
+        if (waiting == *record.order_first)
             return std::nullopt;
+        if (waiting.terminal_empty())
+            waiting.observing = false;
         return waiting;
     };
-    if (purpose == OpeningRead::witnesses_only ||
+    if (waiting.kind == OpeningObservationKind::execution)
+        return std::nullopt;
+    if (purpose == OpeningRead::witnesses_only || waiting.disputed_zero() ||
         batch.history_deals_window->from_msc > window.from_msc ||
         batch.history_deals_window->to_msc < window.to_msc ||
         !consistent || !row || row->time_setup_msc > observed_through ||

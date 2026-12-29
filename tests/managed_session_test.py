@@ -173,8 +173,8 @@ def quantities():
             audit(root, 1)
 
 
-def pending_image(path, original):
-    """Only the lifecycle, CAS revision and v12 witness suffix may advance past v11."""
+def pending_image(path, original, terminal=False):
+    """Only the allowed lifecycle, CAS revision and observation suffix may advance."""
     data = path.read_bytes()
     offset = 28
     for _ in range(3):  # server, immutable request and original receipt
@@ -187,14 +187,15 @@ def pending_image(path, original):
     if data == original:
         return False, []
     op, journal, revision = struct.unpack_from("<IIQ", data, offset)
-    check((op, journal) == (4, 5) and revision > struct.unpack_from("<Q", original, offset + 8)[0])
+    expected = struct.unpack_from("<II", original, offset) if terminal else (4, 5)
+    check((op, journal) == expected and revision > struct.unpack_from("<Q", original, offset + 8)[0])
     version, = struct.unpack_from("<I", data, 8)
     if version == 11:
         check(len(data) == len(original))
         return False, []
     reading, count = struct.unpack_from("<II", data, len(original))
     witnesses = list(struct.iter_unpack("<QQQq", data[len(original) + 8:]))
-    check(version == 12 and reading in (0, 1) and len(witnesses) == count)
+    check(version == (13 if terminal else 12) and reading in (0, 1) and len(witnesses) == count)
     return bool(reading), witnesses
 
 
@@ -281,6 +282,37 @@ def cumulative_observations():
             audit(root, 1)
 
 
+def future_deals():
+    """Clock skew vetoes zero; only the same executions at catch-up can settle."""
+    for ahead, state in ((1, 2), (7200000, 6)):
+        with execution_case() as root:
+            action = "nano:30000000"
+            child(root, action, "placed-split", revision=10, crash=True, at=T0)
+            path, = Path(root, "journal").glob("op-*.bin")
+            receipt = path.read_bytes()
+            book = Path(root, "broker.json")
+            complete = json.loads(book.read_text())
+            second, first = complete["deals"]
+            order, = complete["history"]
+            at = T0 + ahead
+            second["time_msc"] = order["time_done_msc"] = at
+            expected = [(7011, 7010, 10000000, T0), (7012, 7010, 20000000, at)]
+            zero = dict(order, state=state, position_id=0, volume_current=0.03)
+            for now, image in ((T0, complete),
+                               (at, dict(complete, history=[zero], positions=[], deals=[])),
+                               (at, dict(complete, deals=[first, dict(second, ticket=7013)]))):
+                book.write_text(json.dumps(image))
+                row = child(root, "recover", at=now)[-1]
+                check(row[0] == "reconciling" and row[4:7] == ["0", "0", "30000000"], row)
+                check(pending_image(path, receipt) == (False, expected))
+                check(not list(path.parent.glob("opening_*/*/*.bin")))
+            book.write_text(json.dumps(complete))
+            for cmd in ("recover", action):
+                row = child(root, cmd, at=at)[-1]
+                check(row[0] == "filled" and row[4:7] == ["30000000", "30000000", "0"], row)
+            audit(root, 1)
+
+
 def unrelated_deals():
     """Foreign or unqualified rows are not observations of this operation."""
     with tempfile.TemporaryDirectory() as root:
@@ -294,7 +326,7 @@ def unrelated_deals():
         foreign = dict(deal, order=888, position_id=888)
         for fields in (dict(type=1), dict(symbol="GBPUSD"), dict(entry=2),
                        dict(position_id=0), dict(volume=0.015), dict(volume=0.04),
-                       dict(time_msc=T0 - DAY - 1), dict(time_msc=T0 + 1), foreign):
+                       dict(time_msc=T0 - DAY - 1), dict(time_msc=T0 + DAY + 1), foreign):
             image = dict(data, positions=[], history=[], deals=[dict(deal, **fields)])
             book.write_text(json.dumps(image))
             check(child(root, "recover", at=T0)[-1][0] == "reconciling", fields)
@@ -502,6 +534,100 @@ def account_interruptions():
             audit(root, 2)
 
 
+def late_entry(root, index, at, order=7010):
+    """Only this history read carries the old execution; all later responses omit it."""
+    deal = dict(ticket=order + 1, order=order, position_id=order, type=0, symbol="EURUSD",
+                magic=0, entry=0, reason=0, volume=0.03, price=1.2, profit=0.0,
+                commission=0.0, swap=0.0, fee=0.0, time_msc=at, comment="")
+    Path(root, "late.json").write_text(json.dumps(dict(deal=deal, read=index)))
+
+
+def disputed_zero():
+    """A late deal for a terminal receipt can only make the account unresolved."""
+    at = T0 + 5000
+    with execution_case() as root:
+        _, waiting, _, _ = account_pair(root)
+        trace = Path(root, "dispatch.log")
+        previous = len(trace.read_text())
+        check(child(root, "idle-polls", "retry-marker", at=at) == [waiting] * 2)
+        log = trace.read_text()[previous:]
+        check(len(Path(root, "reads.jsonl").read_text().splitlines()) == 7)
+        # Two writes for historical replay; one pair for all six direct polls.
+        check(log.count("commit trade=7 ") == 4, log)
+        first, stale = child(root, "stale-guard", at=at + 1)
+        check(first == waiting and stale[:2] == ["conflict", "7"], first, stale)
+        check(child(root, "recover", at=at + 2)[-1] == stale)
+        audit(root, 2)
+
+    expected = ["conflict", "7", "1", "30000000", "0", "0", "0", "10008", "1"]
+    witness = [(7011, 7010, 30000000, at)]
+    for boundary in ("clean", "opening:guard", "read-crash", "read-lease", "read-throw",
+                     "write-fail", "opening:dispute", "first-check", "second-check", "inner"):
+        with execution_case() as root:
+            action = "nano:30000000"
+            child(root, action, "placed", at=T0)
+            terminal_empty(root, at, 6 if boundary == "clean" else 2)
+            check(child(root, "recover", at=at)[-1][0] == "cancelled")
+            path, = Path(root, "journal").glob("op-*.bin")
+            original = path.read_bytes()
+            # Two historical reads, two pre-dispatch samples, then the nested reconciliation worker.
+            index = {"first-check": 3, "second-check": 4, "inner": 5}.get(boundary, 1)
+            late_entry(root, index, at)
+            stop = boundary.startswith("opening:")
+            crash = stop or boundary == "read-crash"
+            mutation = boundary if boundary.startswith("read-") or boundary == "write-fail" else ""
+            rows = child(root, "next:10000000" if index > 1 else "recover", "late-zero",
+                         boundary if stop else 0, mutation, crash, at=at + 2)
+            if not crash:
+                check(rows[-1] == expected, boundary, rows)
+            if boundary == "write-fail":
+                path.with_suffix(".bin.tmp").rmdir()
+            log = Path(root, "reads.jsonl")
+            reads = [json.loads(row) for row in log.read_text().splitlines()] if log.exists() else []
+            if boundary == "opening:guard":
+                check(not reads)
+            else:
+                check(len(reads) == index and 7011 in reads[-1], boundary, reads)
+            confirmed = boundary in ("clean", "opening:dispute") or index > 1
+            check(pending_image(path, original, True) == ((False, witness) if confirmed else (True, [])))
+            protected = path.read_bytes()
+            for cmd in ("recover", "forge-proof", action, "more:10000000", "close:2:10000000", "cancel:2"):
+                check(child(root, cmd, at=at + 3) == [expected] * 2, boundary, cmd)
+                check(path.read_bytes() == protected)
+            check(not list(path.parent.glob("opening_*/*/*.bin")))
+            calls = 2 if boundary == "inner" else 1
+            check(Path(root, "dispatch.log").read_text().count("fake order_send entered") == calls)
+            audit(root, calls)
+
+    for action, index in (("close:2:10000000", 3), ("cancel:2", 2)):
+        with execution_case() as root:
+            # Reverse TradeId order. H is 8; CLOSE / REMOVE belong to 7.
+            child(root, "next:30000000", "placed", at=T0)
+            terminal_empty(root, at)
+            check(child(root, "recover", at=at)[-1][:2] == ["cancelled", "8"])
+            cancel = action == "cancel:2"
+            policy = dict(mode=3, filling=2) if cancel else {}
+            entry = "placed-partial" if cancel else "placed-done"
+            row = child(root, "nano:30000000", entry, at=at + 1, **policy)[-1]
+            check(row[0] == ("partial" if cancel else "filled"), row)
+            late_entry(root, index, at)
+            result = child(root, action, "late-zero", at=at + 2, **policy)[0]
+            check(result == ["conflict", "8"] + expected[2:], result)
+            check(child(root, "recover", at=at + 3)[-1] == result)
+            check(len(Path(root, "reads.jsonl").read_text().splitlines()) == index)
+            check(Path(root, "dispatch.log").read_text().count("fake order_send entered") == 2)
+            audit(root, 2)
+
+    with execution_case() as root:
+        account_pair(root)
+        terminal_empty(root, at)
+        check(child(root, "recover", at=at)[-1][:2] == ["cancelled", "8"])
+        late_entry(root, 1, at, 7020)
+        child(root, "recover", "late-zero", revision="opening:dispute", crash=True, at=at + 1)
+        check(child(root, "recover", at=at + 2)[-1] == ["conflict", "8"] + expected[2:])
+        audit(root, 2)
+
+
 def order_first():
     """The broker's order is immutable; only fresh complete history can add a deal."""
     action = "nano:30000000"
@@ -509,6 +635,7 @@ def order_first():
     disappearing_deal()
     cumulative_observations()
     unrelated_deals()
+    future_deals()
     interrupted_observation()
     with tempfile.TemporaryDirectory() as root:
         row = child(root, action, "placed", at=T0)[-1]
@@ -716,6 +843,24 @@ def journal_formats():
             path.write_bytes(frame(version, valid))
             check(child(root, action, at=T0 + DAY)[-1][0] == "filled")
             audit(root, 1)
+
+    with tempfile.TemporaryDirectory() as root:
+        child(root, "nano:30000000", "placed", at=T0)
+        terminal_empty(root, T0 + 1)
+        check(child(root, "recover", at=T0 + 1)[-1][0] == "cancelled")
+        path, data = image(root, 11)
+        marker = struct.pack("<II", 1, 0)
+        seen = struct.pack("<IIQQQq", 0, 1, 7011, 7010, 30000000, T0 + 1)
+        for version, suffix in ((12, marker), (12, seen), (14, seen), (13, b""),
+                                (13, struct.pack("<II", 0, 0)), (13, seen[:-1]),
+                                (13, struct.pack("<I", 1) + seen[4:]),
+                                (13, struct.pack("<IIQQQq", 0, 1, 7011, 7010, 15000000, T0))):
+            path.write_bytes(frame(version, data + suffix))
+            check(child(root, "recover", at=T0 + 2)[-1][0] == "failed", version, suffix)
+        for suffix in (marker, seen):
+            path.write_bytes(frame(13, data + suffix))
+            check(child(root, "forge-proof", at=T0 + 2)[-1][0] == "conflict")
+        audit(root, 1)
 
     for version in (8, 9, 10):
         with tempfile.TemporaryDirectory() as root:
@@ -1266,6 +1411,9 @@ def execution(mode, deviation):
 
 
 if __name__ == "__main__":
+    if sys.argv[3:] == ["disputed-zero"]:
+        disputed_zero()
+        sys.exit(0)
     if sys.argv[3:] == ["account-replay"]:
         account_replay()
         account_controls()

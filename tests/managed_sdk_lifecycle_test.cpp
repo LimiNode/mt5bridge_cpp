@@ -209,6 +209,52 @@ void vanished_deal(TradeManager &manager, unsigned retained) {
             MT5_MANAGER_OPEN, retained + 1, 1);
 }
 
+/// \brief Remove a pre-read obstruction after startup. Do not send even a refresh.
+void retry_marker(TradeManager &manager, const std::filesystem::path &root) {
+    const auto waiting = manager.snapshot();
+    require(waiting.status == MT5_MANAGER_RECONCILING && waiting.trade_id == 8 &&
+            waiting.pending_nanolots == 30000000 && waiting.needs_reconciliation &&
+            !std::filesystem::exists(root / "reads.jsonl"), "read past a failed marker");
+    std::string name;
+    std::ifstream(root / "obstruction") >> name;
+    require(name.rfind("op-", 0) == 0 && std::filesystem::path(name).filename() == name &&
+            std::filesystem::path(name).extension() == ".tmp" &&
+            std::filesystem::is_directory(root / "journal" / name) &&
+            std::filesystem::remove(root / "journal" / name), "missing test obstruction");
+    until([&] { return manager.snapshot().status != MT5_MANAGER_RECONCILING; });
+    const auto done = manager.snapshot();
+    require(!done.command_id && done.revision > waiting.revision && done.trade_id == 8 &&
+            done.status == MT5_MANAGER_CANCELLED && done.certainty == MT5_MANAGER_CONFIRMED &&
+            done.order_ticket == 7020 && done.retcode == 10008 && done.barrier_reached &&
+            !done.executed_nanolots && !done.open_nanolots && !done.pending_nanolots &&
+            !done.needs_reconciliation, "worker did not resume observation");
+}
+
+/// \brief A later contradictory deal must supersede a retained FLAT projection.
+void disputed_zero(TradeManager &manager) {
+    const auto check = [&] {
+        const auto s = manager.snapshot();
+        require(s.status == MT5_MANAGER_CONFLICT && s.trade_state == MT5_MANAGER_UNRESOLVED &&
+                s.certainty == MT5_MANAGER_UNCERTAIN && s.needs_reconciliation &&
+                s.trade_id == 8 && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
+                s.order_ticket == 7020 && s.retcode == 10008 && s.barrier_reached &&
+                s.requested_nanolots == 30000000 && !s.pending_nanolots && !s.open_nanolots &&
+                !s.executed_nanolots && !s.position_ticket && !s.position_identifier && !s.deal_ticket,
+                "late execution lost or promoted to ownership");
+    };
+    check();
+    await(manager, manager.refresh());
+    check();
+    await(manager, open_one(manager, 8));
+    check();
+    await(manager, manager.close(8, 2, 10000000, {ExecutionMode::market, FillingPolicy::ioc, {}}));
+    check();
+    await(manager, manager.cancel(8, 2));
+    check();
+    await(manager, open_one(manager, 9));
+    check();
+}
+
 /// \brief The local command outcome must not borrow a different operation's broker status.
 void command_outcomes(TradeManager &manager, const std::wstring &action) {
     const DealPolicy entry{ExecutionMode::exchange, FillingPolicy::return_order, {}};
@@ -400,6 +446,12 @@ int wmain(int argc, wchar_t **argv) try {
     } else if (action == L"vanished" || action == L"vanished-next") {
         auto manager = client.start_trade_manager(options);
         vanished_deal(manager, action == L"vanished-next" ? 8 : 7);
+    } else if (action == L"retry-marker" || action == L"late-zero") {
+        auto manager = client.start_trade_manager(options);
+        if (action == L"retry-marker")
+            retry_marker(manager, root);
+        else
+            disputed_zero(manager);
     } else if (action == L"events") {
         events(client, options);
     } else if (action == L"stop-race") {

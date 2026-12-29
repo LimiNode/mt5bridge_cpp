@@ -49,6 +49,8 @@ constexpr std::uint32_t kRemoveVersion = 10;
 constexpr std::uint32_t kOrderFirstVersion = 11;
 /// \brief V11 plus a read-in-progress marker and bounded immutable OPEN deal witnesses.
 constexpr std::uint32_t kOpeningWitnessVersion = 12;
+/// \brief Same suffix on a terminal zero: never let a v12 reader treat it as clean.
+constexpr std::uint32_t kDisputedZeroVersion = 13;
 constexpr std::array<char, 8> kEpochMagic{{'M', 'T', '5', 'E', 'P', 'C', '0', '1'}};
 constexpr std::uint32_t kEpochFormatVersion = 1;
 constexpr std::uint32_t kMaxReconciliationPredicates = 1U << 20;
@@ -137,7 +139,14 @@ bool typed_state_cas_compatible(const OperationRecord &previous,
         return true;
     if (next.order_first && previous.order_first &&
         !(*previous.order_first == *next.order_first)) {
-        if (previous.order_first->kind != OpeningObservationKind::waiting ||
+        if (previous.order_first->terminal_empty()) {
+            const auto &prior = *previous.order_first;
+            const auto &proof = *next.order_first;
+            if (prior.kind != proof.kind || prior.setup_msc != proof.setup_msc ||
+                prior.time_msc != proof.time_msc || !prior.witnesses.empty())
+                return false;
+        } else if (previous.order_first->kind != OpeningObservationKind::waiting ||
+            next.order_first->disputed_zero() ||
             !next.order_first->retains(*previous.order_first) ||
             previous.operation_state != OperationState::reconciling ||
             previous.journal_state != JournalState::reconciling ||
@@ -453,7 +462,8 @@ std::optional<std::vector<std::uint8_t>> serialize_record(const OperationRecord 
     result.insert(result.end(), kMagic.begin(), kMagic.end());
     const bool witnessed = record.order_first &&
         (record.order_first->observing || !record.order_first->witnesses.empty());
-    append_u32(result, witnessed ? kOpeningWitnessVersion :
+    append_u32(result, record.order_first && record.order_first->disputed_zero() ? kDisputedZeroVersion :
+                      witnessed ? kOpeningWitnessVersion :
                       record.order_first ? kOrderFirstVersion :
                       record.request_encoding == RequestPayloadEncoding::opaque
                           ? kRequestEncodingFormatVersion :
@@ -478,7 +488,7 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     std::uint64_t expected_checksum = 0;
     if (!read_u32(bytes, offset, version) || !read_u64(bytes, offset, body_size) ||
         !read_u64(bytes, offset, expected_checksum) ||
-        (version != kOpeningWitnessVersion && version != kOrderFirstVersion &&
+        (version != kDisputedZeroVersion && version != kOpeningWitnessVersion && version != kOrderFirstVersion &&
          version != kRemoveVersion && version != kExitDealVersion &&
          version != kTerminalRemainderVersion &&
          version != kRequestEncodingFormatVersion &&
@@ -572,7 +582,7 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
             record.exit_deals.push_back(deal);
         }
     }
-    if (version == kOrderFirstVersion || version == kOpeningWitnessVersion) {
+    if (version >= kOrderFirstVersion) {
         auto &proof = record.order_first.emplace();
         std::uint32_t kind = 0;
         std::uint64_t setup = 0;
@@ -587,7 +597,9 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
         proof.kind = static_cast<OpeningObservationKind>(kind);
         proof.setup_msc = static_cast<std::int64_t>(setup);
         proof.time_msc = static_cast<std::int64_t>(time);
-        if (version == kOpeningWitnessVersion) {
+        if (version >= kOpeningWitnessVersion) {
+            if (proof.terminal_empty() != (version == kDisputedZeroVersion))
+                return std::nullopt;
             std::uint32_t reading = 0, count = 0;
             if (!read_u32(body, body_offset, reading) || reading > 1 ||
                 !read_u32(body, body_offset, count) || (!reading && !count) || count > kMaxOpeningWitnesses ||

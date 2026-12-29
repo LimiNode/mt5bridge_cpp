@@ -299,6 +299,9 @@ For a validated OPEN receipt with an order but no deal, V1 reports OPENING
 and observes that order across restarts. The order ticket is not a fill.
 If a matching execution disappears from a later poll, the manager keeps
 reconciling; an empty history cannot erase a previously observed deal.
+An attributable future-dated deal also vetoes zero, without proving a fill.
+A deal contradicting a previously proved zero leaves a durable CONFLICT;
+keep the journal and investigate with the broker before further trading.
 Until history proves execution or terminal cancellation/expiry, a new OPEN,
 CLOSE and cancellation of the unfilled order are unavailable.
 

@@ -9,6 +9,7 @@
 #include <mt5bridge/trade/manager.h>
 
 #include <functional>
+#include <map>
 #include <memory>
 
 #if defined(MT5BRIDGE_INTERNAL_TESTING)
@@ -85,7 +86,7 @@ struct SessionSnapshot {
 
 /// \brief Single-owner synchronous core. Only a fresh explicit command can dispatch.
 /// \note Recovery and observation can never call the transport.
-class ManagedSession final {
+class ManagedSession final : private ObservationProvider {
 public:
     /// \brief Acquires the account lease in the stable shared journal directory.
     MT5BRIDGE_SESSION_API ManagedSession(std::filesystem::path directory, AccountKey account);
@@ -131,6 +132,13 @@ private:
     /// \brief Current UTC timestamp for history collection.
     std::int64_t history_now() const;
 
+    /// \brief Veto late executions at the provider boundary, including nested reconciliation reads.
+    ObservationBatch collect(const ObservationCollectionRequest &request) override;
+    /// \brief Close this reader's clean interval by exact revision CAS, never an inherited one.
+    bool release_zero_guard();
+    /// \brief Retain the disputed receipt even when another TradeId requested the read.
+    void dispute_zero(const OperationRecord &record);
+
     /// \brief Creates the existing native manager for this operation's history scope.
     bool bind(const managed_trade::ManagedTradeState &state, ObservationWindow window);
     /// \brief Shared factory and unique publication path for OPEN and CLOSE commands.
@@ -169,6 +177,9 @@ private:
     runtime::OneShotDispatchBackend backend_;
     std::unique_ptr<dispatch::PrivateTradeManager> manager_;
     std::vector<OperationRecord> chain_;
+    std::map<std::uint64_t, OperationKey> zeros_; ///< Clean terminal OPEN receipts by broker order.
+    std::optional<OperationRecord> zero_guard_; ///< Exact armed revision owned by this uninterrupted reader.
+    std::optional<SessionSnapshot> dispute_; ///< An incomplete read or a durable contradiction.
     std::optional<OperationKey> observing_; ///< Only this uninterrupted reader can prove zero.
     bool incomplete_read_ = false; ///< Never clear a read marker after a failed publication.
     SessionSnapshot snapshot_;

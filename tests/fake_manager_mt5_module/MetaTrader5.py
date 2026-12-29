@@ -14,6 +14,7 @@ _scenario = os.environ.get("MT5BRIDGE_FAKE_SCENARIO", "ok")
 _mode = int(os.environ.get("MT5BRIDGE_FAKE_MODE", 2))
 _ticks = 0
 _probes = 0
+_deal_reads = 0
 FAKE_SESSION_ONLY = True
 _book = (json.loads(_file.read_text(encoding="utf-8")) if _file.exists() else
          dict(requests=[], positions=[], orders=[], history=[], deals=[]))
@@ -167,7 +168,17 @@ def history_orders_get(start, end):
 
 
 def history_deals_get(start, end):
+    global _deal_reads
+    _deal_reads += 1
     rows = _history(_book["deals"], "time_msc", start, end)
+    if _scenario == "late-zero":
+        # Inject a single historical execution at the chosen account read.
+        event = json.loads((_root / "late.json").read_text())
+        if _deal_reads == event["read"]:
+            rows.extend(_history([event["deal"]], "time_msc", start, end))
+    if _scenario in ("late-zero", "retry-marker"):
+        with (_root / "reads.jsonl").open("a", encoding="ascii") as log:
+            print(json.dumps([row["ticket"] for row in rows]), file=log)
     if _scenario == "catch-up" and rows and not _book["history"]:
         # A sees the deal first. The next read in this process sees the rest.
         _book["positions"], _book["history"] = complete_fill

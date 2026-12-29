@@ -127,6 +127,25 @@ positive execution proof; do not retry in another directory. Until the
 discrepancy is resolved V1 remains RECONCILING / OPENING / UNCERTAIN,
 with the full amount pending and no authority to exit or replace the OPEN.
 
+A matching deal **inside the requested interval** but ahead of the observation
+clock also vetoes zero. It does not grant ownership. A fresh, complete sample
+after clock catch-up must still prove the same executions. Do not shift broker
+timestamps or increase freshness limits. A failed pre-read marker write for
+a waiting OPEN is retried by the worker through full historical replay; it
+does not require a new command and cannot repeat submission.
+
+An execution contradicting a **previously proved** cancellation or expiry
+blocks the account, even if discovered while checking another trade. V1 retains
+the historical receipt and reports CONFLICT / UNRESOLVED / UNCERTAIN with
+needs_reconciliation=1. Zero displayed volume in this state is **not** a
+statement that the account is flat. An interrupted historical read can leave
+the same blocker even without a saved deal. Stop trading, preserve the entire
+shared journal, and reconcile orders, deals and positions with the broker
+using the original account and order tickets. An interrupted account-wide
+read identifies the guard receipt, not necessarily the affected trade.
+Neither refresh nor restart can clear this conflict. There is no automatic
+repair or manual override in V1; do not delete, edit or rotate the journal.
+
 A successful submission returns a session-local command ID, not a durable
 acknowledgement. At most one command is in progress. BUSY accepts nothing.
 While a synchronous transport call is in flight, DISPATCHING reports the

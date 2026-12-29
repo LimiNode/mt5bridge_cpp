@@ -44,6 +44,10 @@ void on_commit(const OperationRecord &record) {
     if (crash_revision == record.revision ||
         (record.order_first && !record.settled_volume &&
          ((opening_boundary == "proof" && record.order_first->kind == OpeningObservationKind::execution) ||
+          (opening_boundary == "dispute" && record.order_first->terminal_empty() &&
+           !record.order_first->witnesses.empty()) ||
+          (opening_boundary == "guard" && record.order_first->terminal_empty() &&
+           record.order_first->observing) ||
           (opening_boundary == "witness" && record.order_first->kind == OpeningObservationKind::waiting &&
            !record.order_first->witnesses.empty()))))
         std::_Exit(73);
@@ -192,6 +196,13 @@ void refuse_forged_proof(const std::filesystem::path &root, const AccountKey &ac
         throw std::runtime_error("expected an order-first receipt");
     auto next = *loaded.record;
     const auto revision = next.revision++;
+    if (next.order_first->disputed_zero()) {
+        next.order_first->observing = false;
+        next.order_first->witnesses.clear();
+        if (!next.valid() || store.commit(next, revision) != StoreCommitStatus::conflict)
+            throw std::runtime_error("public CAS cleared a disputed zero");
+        return;
+    }
     if (next.order_first->kind == OpeningObservationKind::waiting &&
         (!next.order_first->witnesses.empty() || next.order_first->observing)) {
         next.order_first = OpeningObservation{};
@@ -270,6 +281,24 @@ void run(const std::filesystem::path &root, const std::string &action, const std
         trace(session.open(trade, {account, "EURUSD", side,
                               std::stoull(action.substr(5)), filling,
                               dispatch::ManagedQuantityDomain::nanolots, mode, deviation}));
+    } else if (action == "stale-guard") {
+        session.recover();
+        trace(session.observe());
+        WindowsFileJournalStore store(root / "journal");
+        auto loaded = store.load({account, 7, 1});
+        if (!loaded.record || !loaded.record->order_first || !loaded.record->order_first->observing)
+            throw std::runtime_error("missing historical read fence");
+        // A benign same-state CAS invalidates the reader's exact armed revision.
+        const auto revision = loaded.record->revision++;
+        if (store.commit(*loaded.record, revision) != StoreCommitStatus::committed)
+            throw std::runtime_error("could not advance the historical revision");
+        trace(session.recover());
+        return;
+    } else if (action == "idle-polls") {
+        trace(session.recover());
+        for (int i = 0; i < 5; ++i)
+            if (session.observe().status != SessionStatus::reconciling)
+                throw std::runtime_error("idle observation lost pending receipt");
     } else if (action == "two-polls") {
         session.recover();
         trace(session.observe());

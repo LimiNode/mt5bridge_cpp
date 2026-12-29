@@ -412,6 +412,11 @@ struct OpeningObservation {
         return kind == OpeningObservationKind::cancelled || kind == OpeningObservationKind::expired;
     }
 
+    /// \brief A terminal receipt is not evidence of flatness after an interrupted or contradictory read.
+    bool disputed_zero() const {
+        return terminal_empty() && (observing || !witnesses.empty());
+    }
+
     /// \brief A later complete image must include all prior deals, not just the same sum.
     bool retains(const OpeningObservation &prior) const {
         auto it = witnesses.begin();
@@ -489,12 +494,12 @@ struct OperationRecord {
             p[0].history_window->to_msc != p[1].history_window->to_msc)
             return false;
         const auto &proof = *order_first;
-        if (proof.observing && (proof.kind != OpeningObservationKind::waiting ||
+        if (proof.observing && !proof.terminal_empty() && (proof.kind != OpeningObservationKind::waiting ||
             operation_state != OperationState::reconciling ||
             journal_state != JournalState::reconciling || revision <= result_source_revision))
             return false;
         if (!proof.witnesses.empty()) {
-            if (proof.terminal_empty() || proof.witnesses.size() > kMaxOpeningWitnesses ||
+            if ((proof.terminal_empty() && proof.observing) || proof.witnesses.size() > kMaxOpeningWitnesses ||
                 revision <= result_source_revision || journal_state != JournalState::reconciling)
                 return false;
             std::uint64_t prior = 0;

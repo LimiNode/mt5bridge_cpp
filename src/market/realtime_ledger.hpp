@@ -108,6 +108,13 @@ public:
                     (c.tail > c.visible && c.time < newest_published_))
                     result.gap(c.time, std::max(c.time, newest_published_));
                 c.visible = c.tail;
+            } else if (c.added_on_forward) {
+                // A slow forward cursor can discover an insertion behind a
+                // tail-only publication after the overlap has moved past both.
+                // Seed the next comparison if the recovery window grows.
+                if (c.time < newest_published_)
+                    result.gap(c.time, newest_published_);
+                c.visible = c.forward;
             }
             c.forward = c.tail = 0;
             c.added_on_forward = false;

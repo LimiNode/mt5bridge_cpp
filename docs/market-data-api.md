@@ -171,8 +171,11 @@ count includes the inclusive boundary already consumed by pagination. A tick
 seen only in the tail is delivered immediately but cannot move the forward
 cursor. Credits survive deletion/reinsertion and are pruned only behind both
 the forward cursor and the widest possible tail (60 s, at most one million
-distinct payloads per source). A change behind the frontier or a disappearance
-raises a source GAP with inclusive repair bounds. New equal-time occurrences
+distinct payloads per source). An observed change behind the published
+frontier or a disappearance raises a source GAP with inclusive repair
+bounds. This includes a late insertion found only by the slower forward
+pass after the tail has expired. Changes outside **both** reads are not
+detectable by this mechanism. New equal-time occurrences
 extend the frontier. A 4403/IPC page or unfinished traversal publishes nothing
 and changes neither credit nor cursor: replay starts at the last clean boundary.
 Each poll captures a `now_msc` snapshot before entering MT5 IPC. Because

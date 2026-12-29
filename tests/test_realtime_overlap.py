@@ -108,6 +108,13 @@ class OverlapTests(unittest.TestCase):
     def test_delayed_forward_after_tail_expired(self):
         self.check_stable([0, 1], ("A", "AB", "AB"), [0, 1], slow_read=4)
 
+    def test_late_forward_insertion_after_tail_expired(self):
+        # A is the forward cursor, but the tail has already delivered C.
+        # The next forward pass alone can see B after the pause.
+        (seen, gaps), = self.observe([0, 1, 2], ("A", "AC", "ABC", "ABC"), slow_read=4)
+        self.assertEqual(seen, [(0, 0), (2, 2), (1, 1)])
+        self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 1, 2, 0)])
+
     def test_full_page_of_identical_occurrences_then_new_bucket(self):
         image = "A" * 1030 + "B"
         self.check_stable([0, 1], (image,), [0] * 1030 + [1], batch=128)

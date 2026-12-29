@@ -392,5 +392,15 @@ stayed reconciling. A native check also rejected a terminal order just
 - All four execution rows above are fake-only. Broker-specific execution,
   session hours, quote age and actual terminal latency remain unverified.
   The long-lived RETURN corrective needs independent review and separate
-  merge authorization. An order-only response without the result-bound
-  deal remains unresolved; later history alone cannot supply that binding.
+  merge authorization. At this checkpoint an order-only response without
+  the result-bound deal remained unresolved.
+
+### Post-campaign SDK qualification (stacked drafts)
+
+The [current guide](managed-trade-manager.md) describes the subsequent
+order-first OPEN scope. The receipt is never retrofitted with a deal.
+Journal v11 admits separate observation evidence for a validated order,
+including late execution or terminal zero. No pre-fill cancellation,
+repeated send, or new public C layout is implied. Typed C++ IDs and exact
+lot quantities use the same V1 pipeline. These checks use the fake broker;
+they are not terminal trading qualification.

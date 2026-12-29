@@ -50,6 +50,9 @@ target_include_directories(mt5bridge_journal PUBLIC
     $<INSTALL_INTERFACE:include>)
 target_include_directories(mt5bridge_journal PRIVATE
     ${PROJECT_SOURCE_DIR}/src)
+if(MSVC)
+    target_compile_options(mt5bridge_journal PRIVATE /W4 /WX)
+endif()
 if(WIN32)
     target_link_libraries(mt5bridge_journal PUBLIC bcrypt)
 endif()
@@ -522,13 +525,8 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                                     src/trade/managed_runtime.cpp
                                     src/trade/canonical_managed_request.cpp
                                     src/trade/python_dispatch_transport.cpp
-                                    src/dispatch/managed_request_binding.cpp
-                                    src/dispatch/file_journal_store.cpp
                                     src/dispatch/managed_trade_owner.cpp
                                     src/dispatch/managed_ownership.cpp
-                                    src/dispatch/managed_opening_source_verifier.cpp
-                                    src/dispatch/managed_opening_provenance_producer.cpp
-                                    src/dispatch/file_managed_opening_allocation_store.cpp
                                     src/dispatch/private_trade_manager.cpp
                                     tests/file_journal_store_test.cpp
                                     tests/managed_trade_python_integration_test.cpp

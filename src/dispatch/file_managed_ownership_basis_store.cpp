@@ -31,28 +31,6 @@ constexpr std::size_t kMaxRecordBytes = kEnvelopeBytes + kMaxBodyBytes;
 
 using namespace file_store_support;
 
-void append_provenance(std::vector<std::uint8_t> &bytes,
-                       const BrokerReversalProvenance &provenance) {
-    append_u64(bytes, provenance.graph_instance_id);
-    append_u64(bytes, provenance.pre_graph_revision);
-    append_u64(bytes, provenance.post_graph_revision);
-    append_u64(bytes, provenance.pre_positions_revision);
-    append_u64(bytes, provenance.post_positions_revision);
-    append_u64(bytes, provenance.history_deals_revision);
-    append_u64(bytes, provenance.evidence_digest);
-}
-
-bool read_provenance(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
-                     BrokerReversalProvenance &provenance) {
-    return read_u64(bytes, offset, provenance.graph_instance_id) &&
-           read_u64(bytes, offset, provenance.pre_graph_revision) &&
-           read_u64(bytes, offset, provenance.post_graph_revision) &&
-           read_u64(bytes, offset, provenance.pre_positions_revision) &&
-           read_u64(bytes, offset, provenance.post_positions_revision) &&
-           read_u64(bytes, offset, provenance.history_deals_revision) &&
-           read_u64(bytes, offset, provenance.evidence_digest);
-}
-
 std::optional<std::vector<std::uint8_t>> serialize_body(
     const ManagedOwnershipBasis &record) {
     if (!record.valid())

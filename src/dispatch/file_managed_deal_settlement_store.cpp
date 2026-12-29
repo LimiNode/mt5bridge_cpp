@@ -35,22 +35,6 @@ struct PendingPublication {
 
 using namespace file_store_support;
 
-void append_provenance(std::vector<std::uint8_t> &bytes,
-                       const ManagedSettlementProvenance &provenance) {
-    append_u64(bytes, provenance.graph_instance_id);
-    append_u64(bytes, provenance.graph_revision);
-    append_u64(bytes, provenance.history_deals_revision);
-    append_u64(bytes, provenance.evidence_digest);
-}
-
-bool read_provenance(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
-                     ManagedSettlementProvenance &provenance) {
-    return read_u64(bytes, offset, provenance.graph_instance_id) &&
-           read_u64(bytes, offset, provenance.graph_revision) &&
-           read_u64(bytes, offset, provenance.history_deals_revision) &&
-           read_u64(bytes, offset, provenance.evidence_digest);
-}
-
 std::optional<std::vector<std::uint8_t>> serialize_body(
     const ManagedDealSettlement &record) {
     if (!record.valid())

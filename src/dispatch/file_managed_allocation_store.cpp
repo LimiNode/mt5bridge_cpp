@@ -35,46 +35,6 @@ using namespace file_store_support;
 
 enum class SourceValidation { valid, missing, invalid, io_error };
 
-void append_managed_provenance(std::vector<std::uint8_t> &bytes,
-                               const ManagedSettlementProvenance &provenance) {
-    append_u64(bytes, provenance.graph_instance_id);
-    append_u64(bytes, provenance.graph_revision);
-    append_u64(bytes, provenance.history_deals_revision);
-    append_u64(bytes, provenance.evidence_digest);
-}
-
-bool read_managed_provenance(const std::vector<std::uint8_t> &bytes,
-                             std::size_t &offset,
-                             ManagedSettlementProvenance &provenance) {
-    return read_u64(bytes, offset, provenance.graph_instance_id) &&
-           read_u64(bytes, offset, provenance.graph_revision) &&
-           read_u64(bytes, offset, provenance.history_deals_revision) &&
-           read_u64(bytes, offset, provenance.evidence_digest);
-}
-
-void append_broker_provenance(std::vector<std::uint8_t> &bytes,
-                              const BrokerReversalProvenance &provenance) {
-    append_u64(bytes, provenance.graph_instance_id);
-    append_u64(bytes, provenance.pre_graph_revision);
-    append_u64(bytes, provenance.post_graph_revision);
-    append_u64(bytes, provenance.pre_positions_revision);
-    append_u64(bytes, provenance.post_positions_revision);
-    append_u64(bytes, provenance.history_deals_revision);
-    append_u64(bytes, provenance.evidence_digest);
-}
-
-bool read_broker_provenance(const std::vector<std::uint8_t> &bytes,
-                            std::size_t &offset,
-                            BrokerReversalProvenance &provenance) {
-    return read_u64(bytes, offset, provenance.graph_instance_id) &&
-           read_u64(bytes, offset, provenance.pre_graph_revision) &&
-           read_u64(bytes, offset, provenance.post_graph_revision) &&
-           read_u64(bytes, offset, provenance.pre_positions_revision) &&
-           read_u64(bytes, offset, provenance.post_positions_revision) &&
-           read_u64(bytes, offset, provenance.history_deals_revision) &&
-           read_u64(bytes, offset, provenance.evidence_digest);
-}
-
 std::optional<std::vector<std::uint8_t>> serialize_body(
     const ManagedAllocationEntry &record) {
     if (!record.valid())
@@ -94,8 +54,8 @@ std::optional<std::vector<std::uint8_t>> serialize_body(
     append_u64(body, record.allocation_key.managed_key.operation_key.operation_id);
     append_u64(body, record.allocation_key.managed_key.deal_ticket);
     append_u32(body, static_cast<std::uint32_t>(record.allocation_key.leg));
-    append_managed_provenance(body, record.settlement_provenance);
-    append_broker_provenance(body, record.broker_provenance);
+    append_provenance(body, record.settlement_provenance);
+    append_provenance(body, record.broker_provenance);
     append_u64(body, record.settlement_source_operation_revision);
     append_u64(body, record.settlement_frontier_revision);
     append_u64(body, record.settlement_frontier_digest.value_or(0));
@@ -162,8 +122,8 @@ std::optional<ManagedAllocationEntry> deserialize_record(
                   record.allocation_key.managed_key.operation_key.operation_id) ||
         !read_u64(body, body_offset, record.allocation_key.managed_key.deal_ticket) ||
         !read_u32(body, body_offset, leg) ||
-        !read_managed_provenance(body, body_offset, record.settlement_provenance) ||
-        !read_broker_provenance(body, body_offset, record.broker_provenance) ||
+        !read_provenance(body, body_offset, record.settlement_provenance) ||
+        !read_provenance(body, body_offset, record.broker_provenance) ||
         !read_u64(body, body_offset, record.settlement_source_operation_revision) ||
         (version >= kFormatVersion &&
          !read_u64(body, body_offset, record.settlement_frontier_revision)) ||

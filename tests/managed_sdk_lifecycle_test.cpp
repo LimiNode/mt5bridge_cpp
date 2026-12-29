@@ -339,6 +339,38 @@ void command_outcomes(TradeManager &manager, const std::wstring &action) {
             "blocked OPEN inherited an earlier order outcome");
 }
 
+/// \brief A second symbol cannot create a second position or supersede the active trade.
+void two_pairs(TradeManager &manager, bool restart) {
+    const auto policy = DealPolicy::market(FillingPolicy::ioc);
+    const auto next = [&] { return manager.open(8, "GBPUSD", TradeSide::sell, 30000000, policy); };
+    if (!restart) {
+        await(manager, open_one(manager));
+        require(manager.snapshot().status == MT5_MANAGER_FILLED, "first OPEN did not fill");
+        await(manager, next());
+        const auto blocked = manager.snapshot();
+        require(blocked.command_trade_id == 8 && blocked.command_status == MT5_MANAGER_BLOCKED &&
+                blocked.trade_id == 7 && blocked.status == MT5_MANAGER_FILLED &&
+                blocked.open_nanolots == 30000000, "second pair changed active trade");
+        await(manager, manager.close(7, 2, 30000000, policy));
+        require(manager.snapshot().status == MT5_MANAGER_CLOSED, "first pair did not close");
+        await(manager, next());
+    }
+    const auto active = manager.snapshot();
+    require(active.trade_id == 8 && active.status == MT5_MANAGER_FILLED && active.position_identifier,
+            "second pair not owned after flat");
+    await(manager, open_one(manager));
+    require(manager.snapshot().command_status == MT5_MANAGER_BLOCKED, "stale key accepted");
+    await(manager, next());
+    const auto duplicate = manager.snapshot();
+    require(duplicate.command_status == MT5_MANAGER_FILLED && duplicate.trade_id == 8 &&
+            duplicate.position_identifier == active.position_identifier &&
+            duplicate.open_nanolots == 30000000, "duplicate changed the retained position");
+    if (restart) {
+        await(manager, manager.close(8, 2, 30000000, policy));
+        require(manager.snapshot().status == MT5_MANAGER_CLOSED, "second pair did not close");
+    }
+}
+
 /// \brief Callback re-entry, GAP, thread ownership and DLL lifetime.
 void events(Client &client, const TradeManagerOptions &options) {
     auto manager = client.start_trade_manager(options);
@@ -585,6 +617,9 @@ int wmain(int argc, wchar_t **argv) try {
         }
         await(manager, manager.refresh());
         require(manager.snapshot().open_nanolots == 30000000, "refresh lost late fills");
+    } else if (action == L"two-pairs" || action == L"two-pairs-restart") {
+        auto manager = client.start_trade_manager(options);
+        two_pairs(manager, action == L"two-pairs-restart");
     } else if (action == L"late") {
         auto manager = client.start_trade_manager(options);
         if (!manager.snapshot().trade_id)

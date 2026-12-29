@@ -3,6 +3,10 @@
 import json
 import os
 from pathlib import Path
+import platform
+import re
+import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -39,6 +43,106 @@ def child(exe, dll, home, root, command, scenario="ok", expect=0):
     if scenario in ("late-zero", "retry-marker") and "fake order_send entered" in result.stderr:
         raise AssertionError("unexpected transport entry")
     return result.stdout.splitlines()
+
+
+def sequential(bot, dll, home, size, samples=1):
+    """Populate only via V1; count independent broker entries and measure cold process replay."""
+    # Use a private path on the build volume, retaining its exact journal binding on failure.
+    root = Path(tempfile.mkdtemp(prefix="bot-failure-", dir=Path.cwd()))
+    trace = root / "trace.log"
+    trace.write_text(f"seed=deterministic root={root} scenario=sequential size={size} "
+                     f"system={platform.platform()} python={sys.version} dll={dll}\n", encoding="utf-8")
+
+    def run(action):
+        env = environment(home, root, "sequential")
+        env["MT5BRIDGE_TRACE_EXECUTION"] = "1"
+        started = time.monotonic_ns()
+        with trace.open("a", encoding="utf-8") as log:
+            print(action, started, file=log, flush=True)
+            result = subprocess.run([bot, dll, root, action], env=env, timeout=14400 if size == 100 else 120,
+                                    capture_output=True, text=True, errors="replace")
+            print(time.monotonic_ns(), result.returncode, result.stdout, result.stderr, file=log)
+        if result.returncode:
+            raise AssertionError((action, result.returncode, result.stdout[-500:], result.stderr[-500:]))
+        if action == "inspect" and "fake order_send entered" in result.stderr:
+            raise AssertionError("startup sent an order")
+        return result.stdout
+
+    try:
+        print("journal", root / "journal", "deterministic", size, flush=True)
+        run(str(size))
+        expected = []
+        for n in range(size):
+            symbol = "GBPUSD" if n % 2 else "EURUSD"
+            deal = dict(action=1, type=n % 2, symbol=symbol, volume=0.03, type_filling=1)
+            expected += [deal, dict(deal, type=1 - n % 2, position=7110 + 20 * n)]
+        book = json.loads((root / "broker.json").read_text())
+        if (book["orders"] or book["positions"] or book["requests"] != expected or
+                len(book["history"]) != len(expected) or len(book["deals"]) != len(expected)):
+            raise AssertionError(("unexpected broker state", book))
+        journal = root / "journal"
+        total = sum(p.stat().st_size for p in journal.rglob("*") if p.is_file())
+        measurements = []
+        reads = []
+        for _ in range(samples):
+            rows = run("inspect")
+            match = re.fullmatch(rf"startup_us=(\d+) trade={size} operation=2 status=CLOSED open=0 pending=0\s*", rows)
+            if not match:
+                raise AssertionError(rows)
+            measurements.append(int(match[1]))
+            reads.append(int((root / "reads.txt").read_text()))
+        calls = (root / "calls.txt").read_text().splitlines()
+        if (calls != [str(i + 1) for i in range(len(expected))] or
+                json.loads((root / "broker.json").read_text()) != book):
+            raise AssertionError(("transport count after replay", calls))
+        print("closed", size, "calls", len(calls), "journal_bytes", total,
+              "deal_reads", reads, "startup_us", measurements,
+              "median_us", statistics.median(measurements), flush=True)
+    except Exception:
+        print("preserved", root, file=sys.stderr)
+        raise
+    shutil.rmtree(root)
+
+
+def bot_cases(bot, dll, home):
+    """Stop on uncertain completion, reject a second pair, verify partial reduction and split deals."""
+    sequential(bot, dll, home, 10)
+    runner = bot.with_name("managed_sdk_lifecycle.exe")
+    with tempfile.TemporaryDirectory() as root:
+        for action, count in (("two-pairs", 3), ("two-pairs-restart", 4)):
+            child(runner, dll, home, root, action, "sequential")
+            book = json.loads(Path(root, "broker.json").read_text())
+            if (len(book["requests"]) != count or len(Path(root, "calls.txt").read_text().splitlines()) != count or
+                    len(book["positions"]) != 4 - count or book["orders"]):
+                raise AssertionError((action, book))
+    for action, scenario, status, calls in (("partial", "ok", "CLOSED", 3),
+                                            ("1", "split", "CLOSED", 2),
+                                            ("1", "none", "RECONCILING", 1),
+                                            ("1", "placed", "RECONCILING", 1),
+                                            ("1", "closed", "REJECTED", 1)):
+        with tempfile.TemporaryDirectory() as root:
+            child(bot, dll, home, root, action, scenario, expect=int(status != "CLOSED"))
+            before = json.loads(Path(root, "broker.json").read_text())
+            rows = child(bot, dll, home, root, "inspect")
+            if (f"status={status} " not in rows[0] or len(before["requests"]) != calls or
+                    len(Path(root, "calls.txt").read_text().splitlines()) != calls or
+                    before != json.loads(Path(root, "broker.json").read_text())):
+                raise AssertionError((scenario, rows, before))
+            if scenario == "split" and [d["volume"] for d in before["deals"]] != [0.01, 0.02] * 2:
+                raise AssertionError(before)
+            if action == "partial" and [r["volume"] for r in before["requests"]] != [0.03, 0.01, 0.02]:
+                raise AssertionError(before)
+    with tempfile.TemporaryDirectory() as root:
+        env = environment(home, root, "sequential")
+        env.pop("MT5BRIDGE_FAKE_SESSION")
+        stopped = subprocess.run([bot, dll, root, "10"], capture_output=True, env=env, timeout=10)
+        if stopped.returncode != 1 or b"isolated fake root" not in stopped.stderr or any(Path(root).iterdir()):
+            raise AssertionError("unverified fixture admitted")
+        env["MT5BRIDGE_FAKE_SESSION"] = root
+        env["PYTHONPATH"] = str(FAKE.resolve().parent / "fake_market_mt5_module")
+        other = subprocess.run([bot, dll, root, "10"], capture_output=True, env=env, timeout=10)
+        if other.returncode != 1 or b"fake session not confirmed" not in other.stderr or Path(root, "journal").exists():
+            raise AssertionError("wrong fixture admitted")
 
 
 def example(exe, dll, home):
@@ -99,7 +203,7 @@ def worker_recovery(runner, dll, home, block_history):
             raise AssertionError("worker lost a late conflict or repeated dispatch")
 
 
-def lifecycle(exe, dll, home):
+def lifecycle(exe, dll, home, testing=True):
     runner = Path(exe).with_name("managed_sdk_lifecycle.exe")
     for block_history in (False, True):
         worker_recovery(runner, dll, home, block_history)
@@ -135,12 +239,13 @@ def lifecycle(exe, dll, home):
                 if (Path(root, "calls.txt").read_text().splitlines() != expected or
                         len(list(Path(root, "journal").glob("op-*.bin"))) != len(expected)):
                     raise AssertionError("contradiction admitted another operation")
-    with tempfile.TemporaryDirectory() as root:
-        child(runner, dll, home, root, "worker-error", "worker-error")
-        rows = child(exe, dll, home, root, "open")
-        if (rows[-1] != "result 7 1 9 30000000 30000000 0 10009" or
-                Path(root, "calls.txt").read_text().splitlines() != ["1"]):
-            raise AssertionError(("worker failure replay", rows))
+    if testing:  # Requires the test-only worker fault hook, absent from production.
+        with tempfile.TemporaryDirectory() as root:
+            child(runner, dll, home, root, "worker-error", "worker-error")
+            rows = child(exe, dll, home, root, "open")
+            if (rows[-1] != "result 7 1 9 30000000 30000000 0 10009" or
+                    Path(root, "calls.txt").read_text().splitlines() != ["1"]):
+                raise AssertionError(("worker failure replay", rows))
     for action in ("replace", "shutdown-error"):
         with tempfile.TemporaryDirectory() as root:
             child(runner, dll, home, root, action, action)
@@ -276,12 +381,16 @@ def installed(build, config, home, generator, platform, seed=None):
         example(exe, dll, home)
         if seed:
             aged_return(seed, exe, dll, home)
-        lifecycle(exe, dll, home)
+        lifecycle(exe, dll, home, testing=bool(seed))
+        bot_cases(exe.with_name("sequential_bot.exe"), dll, home)
         demo_harness(dll, home)
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--install":
+    if sys.argv[1] == "--benchmark":
+        for count in (1, 10, 100):
+            sequential(*sys.argv[2:5], count, samples=5)
+    elif sys.argv[1] == "--install":
         installed(*sys.argv[2:])
     else:
         example(*sys.argv[1:4])

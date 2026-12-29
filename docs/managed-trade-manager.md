@@ -1,7 +1,7 @@
 # TradeManager V1: installed C++17 client
 
-**Candidate, DEMO only.** Use one account, one stable absolute UTF-8 journal
-directory and one isolated symbol with one active trade. Competing terminals,
+**Experimental, DEMO only.** Use one account, one stable absolute UTF-8 journal
+directory and one isolated symbol at a time with one active trade. Competing terminals,
 manual orders or external writers are not excluded by the Windows lease. All
 cooperating processes must use the **same directory**. There is no live mode,
 credential input, automatic account switch, sliced strategy or raw request input.
@@ -28,6 +28,32 @@ and broker directories and selects the file-backed fake through PYTHONPATH.
 The example requires a process marker from that fake. Each command runs in
 a new process: open, reduce, recover, duplicate reduce, finish, recover, next.
 The broker's cumulative call counts must be 1, 2, 2, 2, 3, 3, 4.
+
+### Sequential bot and restart
+
+[sequential_bot](../examples/sequential_bot.cpp) runs the same SDK against a
+fresh, isolated fake. Ten Market IOC cycles alternate pair and side. The
+10 ms delay merely paces the example; progress requires the matching command,
+trade, operation, confirmed execution and remaining quantity. Another mode
+reduces 0.03 by 0.01 then 0.02. On an uncertain result stop and use
+`inspect` on the **same** directory, not the next ID or another OPEN.
+The startup measurement excludes DLL loading and CPython initialization,
+includes V1 start and first snapshot, and never authorizes a send.
+
+After building the installed consumer with the matching production package
+and staging python311.dll as above, the longer fake-only benchmark is:
+
+```powershell
+py -3.11 -B tests/managed_sdk_test.py --benchmark <bot-exe> <absolute-installed-dll> <python-home>
+```
+
+It creates new temporary roots for 1, 10 and 100 trades without fabricating a
+journal. Five fresh processes inspect each account. The ordinary CTest uses
+only 10 cycles, plus independent faults and a two-process replay of old and
+current keys. The installed production suite omits the injected worker
+exception; that hook exists only in the test build. Trusted test fixtures
+and their private directories are prerequisites: a fake marker is a safety
+check against mistakes, not authentication of arbitrary Python code.
 
 ## Typed C++17 calls
 

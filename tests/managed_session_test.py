@@ -4,11 +4,13 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 
 EXE, HOME_PATH = sys.argv[1:3]
@@ -25,17 +27,19 @@ def check(ok, *info):
 @contextmanager
 def execution_case():
     """Keep the original journal, broker files and per-child traces on the first failure."""
-    with tempfile.TemporaryDirectory() as root:
-        trace = Path(root, "dispatch.log")
-        trace.touch()
-        try:
-            yield root
-        except Exception:
-            saved = Path(tempfile.mkdtemp(prefix="execution-failure-", dir=Path.cwd()))
-            print("failed execution preserved:", saved, file=sys.stderr, flush=True)
-            shutil.copytree(root, saved, dirs_exist_ok=True)
-            print(trace.read_text(encoding="utf-8"), file=sys.stderr, flush=True)
-            raise
+    # Session records bind the absolute path. A copy at a different path cannot be replayed.
+    root = tempfile.mkdtemp(prefix="execution-failure-", dir=Path.cwd())
+    trace = Path(root, "dispatch.log")
+    trace.write_text(f"seed=deterministic suite={sys.argv[3:]} journal={Path(root, 'journal')} "
+                     f"python={sys.version} system={platform.platform()} executable={EXE}\n",
+                     encoding="utf-8")
+    try:
+        yield root
+    except Exception:
+        print("failed execution preserved:", root, file=sys.stderr, flush=True)
+        print(trace.read_text(encoding="utf-8"), file=sys.stderr, flush=True)
+        raise
+    shutil.rmtree(root)
 
 
 def child(root, action="open", scenario="ok", revision=0, mutation="", crash=False,
@@ -54,6 +58,7 @@ def child(root, action="open", scenario="ok", revision=0, mutation="", crash=Fal
         env["MT5BRIDGE_TRACE_EXECUTION"] = "1"
         with trace.open("a", encoding="utf-8") as log:
             print(action, scenario, revision, mutation, mode, filling, deviation, at, file=log)
+    started = time.monotonic_ns()
     try:
         result = subprocess.run(command, env=env,
                                 timeout=12, capture_output=True, text=True, errors="replace")
@@ -64,7 +69,8 @@ def child(root, action="open", scenario="ok", revision=0, mutation="", crash=Fal
         raise
     if trace.exists():
         with trace.open("a", encoding="utf-8") as log:
-            print("exit", result.returncode, "\nstdout:", result.stdout, "stderr:", result.stderr, file=log)
+            print("exit", result.returncode, "duration_ns", time.monotonic_ns() - started,
+                  "\nstdout:", result.stdout, "stderr:", result.stderr, file=log)
     check(result.returncode == (73 if crash else 0), action, scenario, revision,
           result.returncode, result.stdout, result.stderr)
     print(action, scenario, revision, mutation, result.stdout.strip(), flush=True)
@@ -863,16 +869,18 @@ def journal_formats():
         audit(root, 1)
 
     for version in (8, 9, 10):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             if version == 10:
-                child(root, "nano:30000000", "return-partial", mode=3, filling=2)
-                child(root, "cancel:2", mode=3, filling=2)
+                check(child(root, "nano:30000000", "return-partial", mode=3, filling=2)[-1][0] == "partial")
+                removed = child(root, "cancel:2", mode=3, filling=2)[-1]
+                check(removed[0] == "cancelled", "v10 seed not settled", removed)
             else:
                 child(root, "nano:30000000")
                 if version == 9:
                     child(root, "close:2:10000000")
-            path, data = image(root, version)
             calls = 1 if version == 8 else 2
+            audit(root, calls)
+            path, data = image(root, version)
             cases = [(11, data)]
             if version == 8:
                 cases += [(7, data[:-4]), (8, data[:-4] + struct.pack("<I", 2))]
@@ -1262,7 +1270,7 @@ def late_evidence():
 def cancel(mode, deviation, closing=False, scenario="ok", revision=0):
     """Cancel only the broker-bound remainder. Restart between both terminal CASes."""
     opts = dict(mode=mode, deviation=deviation, filling=2, at=T0)
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         if closing:
             check(child(root, "nano:30000000", **opts)[-1][0] == "filled")
         action = "close:2:30000000" if closing else "nano:30000000"

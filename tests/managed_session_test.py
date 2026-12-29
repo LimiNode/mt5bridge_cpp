@@ -120,18 +120,18 @@ def market():
 
 
 def interruptions():
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         child(root, "before", crash=True)
         check(child(root, "recover")[-1][0] == "idle")
         audit(root, 0)
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         child(root, scenario="entered", crash=True)
         for action in ("recover", "open"):
             check(child(root, action)[-1][0] == "reconciling")
             audit(root, 1)
     # 1..6: create through rebase. 7..8: barrier/submitting. 9..12: result and settlement.
     for revision in range(1, 13):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             child(root, revision=revision, crash=True)
             expected = "blocked" if revision <= 6 else "reconciling" if revision <= 8 else "filled"
             for action in ("recover", "open"):
@@ -352,7 +352,7 @@ def unrelated_deals():
 def interrupted_observation():
     """Crash, I/O failure and lease loss cannot convert an unfinished read to zero."""
     for boundary in ("read-crash", "read-lease", "write-fail", "opening:witness"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             waiting = child(root, "nano:30000000", "placed", at=T0)[-1]
             path, = Path(root, "journal").glob("op-*.bin")
             original = path.read_bytes()
@@ -508,7 +508,7 @@ def account_interruptions():
     """Fail before the initial history query and on each side of the witness CAS."""
     at = T0 + 2 * DAY
     for boundary in ("marker", "read-crash", "read-throw", "read-lease", "write-fail", "opening:witness"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             _, waiting, path, receipt = account_pair(root)
             if boundary == "marker":
                 obstruction = path.with_suffix(".bin.tmp")
@@ -783,7 +783,7 @@ def journal_formats():
         check(frame(version, data) == original, "fixture header drift")
         return path, data
 
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         child(root, "open")
         path, data = image(root, 8)
         path.write_bytes(frame(7, data[:-4]))
@@ -791,7 +791,7 @@ def journal_formats():
             check(child(root, action)[-1][:6] == ["filled", "7", "1", "1", "1", "1"])
         audit(root, 1)
 
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         check(child(root, "nano:30000000", "reject")[-1][0] == "rejected")
         path, data = image(root, 8)
         check(child(root, "next:10000000")[-1][0] == "filled")
@@ -804,7 +804,7 @@ def journal_formats():
         audit(root, 2)
 
     # A key orders terminal trades deterministically; it is not a timestamp.
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         check(child(root, "next:10000000", "reject")[-1][:3] == ["rejected", "8", "1"])
         check(child(root, "nano:10000000")[-1][0] == "filled")
         check(child(root, "recover")[-1][:3] == ["filled", "7", "1"])
@@ -812,7 +812,7 @@ def journal_formats():
         check(child(root, "recover")[-1][:3] == ["rejected", "8", "1"])
         audit(root, 3)
 
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         action = "nano:30000000"
         check(child(root, action, "placed-split", at=T0)[-1][0] == "filled")
         path, witnessed = image(root, 12)
@@ -850,7 +850,7 @@ def journal_formats():
             check(child(root, action, at=T0 + DAY)[-1][0] == "filled")
             audit(root, 1)
 
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         child(root, "nano:30000000", "placed", at=T0)
         terminal_empty(root, T0 + 1)
         check(child(root, "recover", at=T0 + 1)[-1][0] == "cancelled")
@@ -905,7 +905,7 @@ def journal_formats():
 
 def publication_interruptions():
     for boundary in ("fact", "prepare", "publish"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             child(root, "nano:30000000", "split", revision="opening:" + boundary, crash=True)
             audit(root, 1)
             for action in ("recover", "nano:30000000"):
@@ -917,13 +917,13 @@ def publication_interruptions():
 
 
 def receipt_echo():
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         check(child(root, "nano:30000000", "named")[-1][0] == "filled")
         check(child(root, "recover")[-1][0] == "filled")
         check(child(root, "close:2:30000000", "named")[-1][0] == "closed")
         check(child(root, "recover")[-1][0] == "closed")
         audit(root, 2)
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         row = child(root, "nano:30000000", "foreign-echo")[-1]
         check(row[0] == "reconciling" and row[5] == "0", row)
         check(child(root, "recover")[-1][0] == "reconciling")
@@ -933,13 +933,13 @@ def receipt_echo():
 def incomplete_evidence():
     # A result-bound deal proves neither a matching order nor the current position.
     for scenario in ("external", "extra", "type-missing", "foreign-order", "wrong-policy"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             row = child(root, "nano:30000000", scenario)[-1]
             check(row[0] in ("reconciling", "conflict") and row[5] == "0", scenario, row)
             check(child(root, "recover")[-1][0] == "filled")
             audit(root, 1)
     for scenario in ("type-missing", "entry-missing", "foreign-order", "wrong-policy"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             check(child(root, "nano:30000000")[-1][0] == "filled")
             recovered = child(root, "recover", scenario)[-1]
             check(recovered[0] == "conflict", scenario, recovered)
@@ -1191,7 +1191,7 @@ def returned(mode, deviation):
 def late_evidence():
     """Keep the original anchor, causality and full ticket set across a delayed fill."""
     for boundary in ("fact", "prepare", "publish"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             opts = dict(mode=3, filling=2, at=T0)
             initial = child(root, "nano:30000000", "return-partial", **opts)[-1]
             check(initial[0] == "partial", initial)
@@ -1208,7 +1208,7 @@ def late_evidence():
 
     for closing in (False, True):
         opts = dict(mode=3, filling=2, at=T0)
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             if closing:
                 child(root, "nano:30000000", **opts)
             parent = "close:2:30000000" if closing else "nano:30000000"
@@ -1315,7 +1315,7 @@ def continuing_return(scenario, revision=0):
     code = "10006" if rejected else "10009" if scenario == "remove-pending" else "0"
     for closing in (False, True):
         opts = dict(mode=3, filling=2, at=T0)
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             if closing:
                 child(root, "nano:30000000", **opts)
             parent = "close:2:30000000" if closing else "nano:30000000"
@@ -1444,9 +1444,13 @@ if __name__ == "__main__":
         for mode, deviation in ((1, 7), (0, 0), (3, "-")):
             returned(mode, deviation)
         sys.exit(0)
-    if sys.argv[3:] == ["evidence"]:
-        late_evidence()
+    if sys.argv[3:] == ["interrupted-removals"]:
         interrupted_removals()
+        sys.exit(0)
+    if sys.argv[3:] in (["evidence"], ["evidence-core"]):
+        late_evidence()
+        if sys.argv[3] == "evidence":
+            interrupted_removals()
         receipt_echo()
         journal_formats()
         publication_interruptions()

@@ -97,8 +97,15 @@ class ClockTests(unittest.TestCase):
         def fetch(symbol, when, count, flags):
             lower = round(when.timestamp() * 1000)
             start = since.setdefault(symbol, lower)
-            now = time.time_ns() // 1_000_000
             if symbol == "IPC" and symbol not in heads:
+                # CPython 3.11 time.time_ns() on Windows can lag the DLL's
+                # precise UTC sample by a timer quantum, predating subscribe.
+                if sys.platform == "win32":
+                    stamp = c.c_uint64()
+                    c.windll.kernel32.GetSystemTimePreciseAsFileTime(c.byref(stamp))
+                    now = stamp.value // 10_000 - 11_644_473_600_000
+                else:
+                    now = time.time_ns() // 1_000_000
                 start = since[symbol] = now + 1
                 time.sleep(.005)
             times = {"EMPTY": [], "MIXED": [start, start + 7_200_000],
@@ -155,6 +162,7 @@ class ClockTests(unittest.TestCase):
         time.sleep(1.40)
         aged = sample()
         self.assertEqual([len(s) for s in seen], [0, 1, 1, 0, 0, 1, 1, 1, 2])
+        self.assertEqual(seen[names.index("IPC")], [since["IPC"]])
         for ages in (initial, aged):
             self.assertEqual([ages[n] for n in ("EMPTY", "BEHIND")], [-1, -1])
             self.assertEqual([ages[n] for n in ("MIXED", "AHEAD")], [-2, -2])

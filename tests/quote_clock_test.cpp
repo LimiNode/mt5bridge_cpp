@@ -23,6 +23,16 @@ int main() {
     clock.observe(&tick, tick, tick.time_msc, start);
     require(clock.lag(start) == 0);
 
+    // Head arrived 1 ms past the read horizon, but before IPC completed.
+    auto ipc = clock;
+    auto next = tick;
+    ++next.time_msc;
+    constexpr ClockSample returned{start.utc_ms + 5, start.steady_ms + 5};
+    ipc.observe(nullptr, next, next.time_msc, returned);
+    require(ipc.lag(returned) == MT5_HISTORY_HEAD_UNVERIFIED);
+    ipc.observe(&next, next, next.time_msc, returned);
+    require(ipc.lag(returned) == 4);
+
     constexpr int64_t weekend = 2 * 24 * 60 * 60 * 1000;
     constexpr ClockSample monday{start.utc_ms + weekend, start.steady_ms + weekend};
     clock.observe(nullptr, tick, -1, monday);

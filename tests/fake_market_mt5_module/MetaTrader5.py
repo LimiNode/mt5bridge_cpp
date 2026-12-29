@@ -54,6 +54,14 @@ def copy_ticks_from(symbol, when, count, flags):
     lower = round(when.timestamp() * 1000)
     start = _since.setdefault(symbol, lower)
     now = time.time_ns() // 1_000_000
+    if symbol == "RESUME":
+        # A known grid and a stable price sequence across fresh interpreter processes.
+        origin = Path(os.environ["MT5BRIDGE_FAKE_SESSION"], "grid.txt")
+        if not origin.exists():
+            origin.write_text(str(lower - 160), encoding="ascii")
+        start = int(origin.read_text(encoding="ascii"))
+        if not 0 <= now - start <= 60_000:
+            raise RuntimeError("expired grid fixture")
     if symbol in ("QUIET", "BAD"):
         n = 1
     elif symbol == "BURST":

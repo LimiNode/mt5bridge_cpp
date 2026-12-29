@@ -6,3 +6,4 @@
 #include "market.h"
 #include "market/feed.hpp"
 #include "market/bars.hpp"
+#include "market/continuity.hpp"

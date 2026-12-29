@@ -29,11 +29,15 @@ def installed(build, config, home, generator, platform=""):
         bars, = out.rglob("terminal_bars_test.exe")
         for phase in ("first", "restart"):
             subprocess.run([bars, dll, root, phase], cwd=temp, env=env, check=True, timeout=30)
-        for name in ("market_feed_test", "multisymbol_watch", "pair_signal"):
+        bounds, = out.rglob("tick_continuity_test.exe")
+        subprocess.run([bounds], cwd=temp, env=env, check=True, timeout=30)
+        for name in ("market_feed_test", "multisymbol_watch", "pair_signal", "recover_ticks"):
             exe, = out.rglob(name + ".exe")
             args = [exe, dll] if name == "market_feed_test" else [exe, dll, root]
             subprocess.run(args, cwd=temp, env=env, check=True, timeout=30)
             if name != "market_feed_test":
+                if name == "recover_ticks":
+                    subprocess.run(args, cwd=temp, env=env, check=True, timeout=30)
                 missing = env.copy()
                 missing.pop("MT5BRIDGE_FAKE_SESSION")
                 negative = subprocess.run(args, cwd=temp, env=missing, timeout=10,

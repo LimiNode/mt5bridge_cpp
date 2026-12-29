@@ -256,6 +256,38 @@ diagnostics. See the [standalone CMake consumer](../tests/installed_market/CMake
   error. Check `known_fields` on capabilities. Direction, execution, inventory
   and price quality do not establish trading authority or session state.
 
+## Optional tick continuity
+
+The [restart example](../examples/recover_ticks.cpp) uses one
+`market::TickContinuity` per **all-ticks** source. The application owns the
+symbol/index mapping, checkpoint and single event pump. Keep the same
+broker/feed identity when restoring. Omit the class entirely when an external
+router repairs the stream.
+
+1. Subscribe before loading history. Route each borrowed event to `accept`
+   on the pump thread. Raw (default) only forwards data; prefill joins once
+   then stops on loss; recover allows bounded retries after disconnect,
+   overflow in the native ring or a configured pause. READY only means the
+   transport responded. Without a fresh live anchor, wait or rebootstrap.
+2. Start at a known tick time in ms. Outside callbacks, call `repair(client)`
+   after pumping, or issue one `request()` and return that ticket, the sorted
+   complete inclusive range and its completion evidence to `complete` on
+   the same thread. Keep pumping during an external read. Disconnect or GAP
+   invalidates the ticket. Do not retain tickets across object lifetimes.
+   Cap the number of reads, inclusive span and buffer size (defaults 3,
+   60 s and 4096 rows per input); back off between attempts in the owner loop.
+3. Save `checkpoint()` with the state derived from each returned batch.
+   A restart must reread the entire last timestamp, **not** last + 1 ms.
+   All saved and live payload counts must be present in history. The right
+   bucket must also match live counts exactly; an extra historical occurrence
+   might still be queued. Strictly newer live data can follow a verified
+   overlap. A tick carries live, history or overlap provenance. This is not
+   an atomic application commit, source ordering oracle or freshness proof.
+4. Unknown endpoints, partial reads or a missing occurrence withhold data.
+   On rewrite, exhausted limits or local buffer overflow, rebuild from a trusted
+   earlier application checkpoint; don't acknowledge a GAP on READY. No API
+   can prove the absence of an unseen interior deletion by the terminal.
+
 ## Terminal bar events (C++17)
 
 ```cpp

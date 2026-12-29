@@ -44,6 +44,11 @@ public:
     /// \brief A new source starts a new pair of clock observations.
     explicit QuoteClock(ClockSample origin = ClockSample::now()) : origin_(origin) {}
 
+    /// \brief Compare every field: two payloads can share a millisecond.
+    bool matches(const Mt5Tick &tick) const {
+        return latest_ && std::memcmp(&tick, &*latest_, sizeof(Mt5Tick)) == 0;
+    }
+
     /// \brief Observe only committed rows. Do not refresh age on late backfill or a replay.
     void observe(const Mt5Tick *last, const std::optional<Mt5Tick> &head,
                  int64_t furthest_seen_ms, ClockSample after) {
@@ -55,7 +60,7 @@ public:
             verdict_ = MT5_HISTORY_CLOCK_UNCERTAIN;
         } else if (!latest_) {
             verdict_ = MT5_HISTORY_NO_TICK;
-        } else if (!head || std::memcmp(&*head, &*latest_, sizeof(Mt5Tick)) != 0 ||
+        } else if (!head || !matches(*head) ||
                    furthest_seen_ms > latest_->time_msc) {
             verdict_ = MT5_HISTORY_HEAD_UNVERIFIED;
         } else {

@@ -97,11 +97,11 @@ typedef struct Mt5SubscriptionEvent {
     const Mt5SnapshotView *snapshot; ///< Snapshot payload, or NULL for non-snapshot events.
 } Mt5SubscriptionEvent;
 
-/// \brief No realtime tick since source creation; not proof of a closed market.
+/// \brief No realtime tick delivered to this member; not proof of a closed market.
 #define MT5_HISTORY_NO_TICK ((int64_t)-1)
 /// \brief Source rows beyond IPC completion or a detected wall clock discontinuity.
 #define MT5_HISTORY_CLOCK_UNCERTAIN ((int64_t)-2)
-/// \brief Data delivered but the latest payload could not be corroborated.
+/// \brief Unmatched head or a pending batch or source rewrite for this reader.
 #define MT5_HISTORY_HEAD_UNVERIFIED ((int64_t)-3)
 
 /// \struct Mt5SubscriptionDiagnostics

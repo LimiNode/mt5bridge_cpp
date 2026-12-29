@@ -35,8 +35,9 @@ version-independent.
 - `mt5bridge_shutdown()` is idempotent, returns a status, and completes before
   unloading the DLL.
 - ABI 8 is checked by both `mt5bridge::Client` and the ctypes adapter before
-  use. POD sizes and field offsets are compile-time assertions in `data.h` and
-  `trade.h`; the additive trade observation surface has its own API version.
+  use. The focused headers under `market/` and `trade/` assert POD sizes
+  and field offsets. The optional Manager V1 table negotiates its own
+  version and size. Neither the C++ Feed nor bar or repair state crosses C.
 - Steady-state calls that touch Python are serialized. Runtime-call admission
   checks the lifecycle state under `g_mutex`, then releases that state mutex
   before taking the interpreter mutex and calling Python. An in-flight
@@ -138,6 +139,13 @@ with the prior cursor bucket and can commit a new cursor. A partial pair
 cannot publish. On shutdown the lifecycle owner closes admission, detaches
 the poller under the mutex, joins outside it and drains active calls before
 Python teardown. No additional event queue or interpreter was introduced.
+
+A matched head is evidence for one reader only after its cursor has
+caught up, including source rewrites. The C++ Feed additionally latches
+unrepaired GAPs and checks group quality. TerminalBars compares repeated
+terminal windows; TickContinuity is optional and its checkpoint belongs to
+the application. Neither translates terminal clocks nor authorizes dispatch.
+See [beta.1 measurements and open limits](beta1-qualification.md).
 
 Everything below `include/mt5bridge*` is consumer-facing SDK/API. The source
 under `src/` is implementation owned by native targets and must not be
@@ -367,30 +375,33 @@ worker process.
 
 ## Migration path
 
+Items 1–8 trace the implemented layers and their limits. Items 9–13 are
+future work, not capabilities of the installed V1 manager.
+
 1. Keep the current embedded-Python backend as the release path.
 2. Complete the typed raw observation surface in bounded slices: active orders,
    positions, history orders, and history deals. The ABI exposes these
    collection snapshots through matching C++ and ctypes facades. Keep every
    MT5 ticket,
    position identifier, order/deal link, reason, entry, volume, price, and
-   external id needed by the future graph. No unmanaged public `order_send` is
+   external id needed by the graph. No unmanaged public `order_send` is
    exposed.
 3. Build the observation-only account-scoped graph and reconciliation
    evaluator.
    The current `ObservationGraph` stores deterministic ticket-keyed evidence
    and explicit order/deal/position links without side effects. Its global
    revision is supplemented by per-domain freshness and revision-tagged
-   history coverage, so a later worker can prove post-baseline absence without
-   treating stale evidence as current. A later journal layer may associate
-   `TradeGroupId`, `TradeId`, `OperationId`, and `CloseObligation`; the graph
-   must not infer them from raw snapshots. `ReconciliationEngine` currently
+   history coverage, so a worker can prove post-baseline absence without
+   treating stale evidence as current. The journal binds `TradeId` and
+   `OperationId`; the graph must not infer them from raw snapshots.
+   Trade groups and timed obligations are not part of V1. `ReconciliationEngine`
    evaluates explicit predicates over this evidence and leaves deadline
    ownership to its caller. `ObservationGraph` instances carry a process-local
    provenance identity and are non-copyable, so a baseline cannot silently move
    to another owner. `ReconciliationBaseline` is captured through the graph
    factory and exposes both that identity and revisions read-only. Requests carry
    the baseline as `std::optional`, making absence explicit rather than a
-   default-invalid sentinel. A future worker/journal owner must retain the
+   default-invalid sentinel. The worker must retain the
    captured value and evaluate it against the same graph instance while the
    owner remains alive. Durable post-dispatch records retain the baseline as
    provenance; after restart, the recovery worker re-anchors its in-memory
@@ -404,7 +415,7 @@ worker process.
    worker thread, or side effect.
 5. Add the bounded environment-consistency policy. Feed it two or more
    coordinator-created samples with one graph identity and consecutive
-   revisions before a future dispatch layer: a deal that becomes visible
+   revisions before dispatch: a deal that becomes visible
    before its history order is `awaiting_confirmation`, direct link conflicts
    are `cross_view_mismatch`, and changing coherent samples exhaust as
    `unstable_environment`. This remains observation-only and has no journal,

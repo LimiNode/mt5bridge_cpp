@@ -1,38 +1,74 @@
 # mt5bridge_cpp
 
-C++17 bridge embedding CPython to call the MetaTrader5 Python API from native apps (quotes, bars, orders). The host-facing surface is the Windows x64 `mt5_bridge.dll` with a small UTF-8 JSON C ABI.
+C++17 client for MetaTrader 5 on Windows x64. The DLL embeds CPython 3.11.
+ABI 8 exposes a JSON control plane and typed market and trade data. Use the
+matching headers and DLL: older ABI 8 builds can report zero lag for no data.
+Do not run an unversioned, pre-commit manager prototype with this DLL.
+Rebuild it with the installed SDK; the API table size alone cannot detect
+an incompatible snapshot layout. See [V1 compatibility](docs/beta1-qualification.md#e--compatibility-and-qualification-boundaries).
 
 ## Quickstart
 
-1. Clone the repository.
-2. Build the bridge using MSVC or MinGW.
-   - For a one-step MSVC build run `scripts\build_msvc.bat`.
-   - Alternatively follow the manual CMake commands below.
-3. Prepare the runtime environment (see [Runtime setup](#runtime-setup)).
-4. Run `build\bin\Release\usage_example.exe` (Visual Studio) or the
-   generator-specific `build\bin\usage_example.exe` to confirm the setup.
+To run the bot examples **without a terminal**, use a Windows x64 developer
+shell with MSVC, CMake, CPython 3.11 development files and NumPy:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release -R "^mt5bridge_(market|managed)_sdk$" -V
+cmake -S . -B production -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF
+cmake --build production --config Release
+cmake --install production --config Release --prefix "$PWD/sdk"
+```
+
+The tests install separate temporary packages and provide isolated fake
+modules. The final three commands install the production package.
+For an application, stage the matching `python311.dll` next to `mt5_bridge.dll`, and follow
+[runtime setup](#runtime-setup). Pass `-DCMAKE_PREFIX_PATH=<absolute-sdk>`
+when configuring your C++17 application:
+
+```cmake
+find_package(mt5bridge CONFIG REQUIRED)
+target_link_libraries(my_bot PRIVATE mt5bridge::client)
+```
 
 ## Multiple symbols with the installed C++17 SDK
 
-Link `mt5bridge::client` from `find_package(mt5bridge CONFIG REQUIRED)`.
-Use the **matching** DLL and headers. On the initialized Client owner thread:
+Include `<mt5bridge.hpp>`. On the initialized Client's owner thread,
+keep one Feed alive across iterations:
 
 ```cpp
 mt5bridge::market::Feed feed(client);
-const auto group = feed.watch({"EURUSD", "EURJPY"});
-// Once per host iteration, not inside a callback:
-feed.pump();
-const auto latest = feed.latest(group);
-if (latest.ready({1000, 250})) { /* signal only, no trading permission */ }
+const auto group = feed.watch({"EURUSD", "GBPUSD"});
+// Repeat from the host loop. Only the pump invokes the event handler.
+feed.pump(128);
+const auto view = feed.latest(group);
+if (view.ready({1000, 250})) { // both ages <= 1 s; source spread <= 250 ms
+    [[maybe_unused]] const auto spread =
+        view.instruments[0].quote->tick.bid - view.instruments[1].quote->tick.ask;
+    // Signal only: this says nothing about permission to trade.
+}
 ```
 
-[Monitor](examples/multisymbol_watch.cpp) · [Pair signal](examples/pair_signal.cpp) ·
-[Tick cursor and restart](examples/recover_ticks.cpp) ·
-[Ownership and repair](docs/market-data-api.md#one-c17-pump) ·
-[Terminal M1/M5 events](docs/market-data-api.md#terminal-bar-events-c17).
-Run these synthetic examples via `ctest --test-dir build -C Release -R mt5bridge_market_sdk -V`.
-The [terminal check](docs/beta1-qualification.md) found valid history with a
-different clock from the live head. Do not treat this as bot-ready realtime.
+To read a bounded, inclusive interval in milliseconds, use
+`client.copy_ticks_range("EURUSD", from_ms, to_ms)` outside callbacks.
+For a GAP, pause signals. Buffer the live tail, re-read from the saved
+timestamp including all duplicates and cover the indicated repair range.
+Acknowledge only the repaired GAP revision. With no provable overlap,
+restart from an earlier checkpoint. [Detailed contract](docs/market-data-api.md#one-c17-pump).
+
+| Capability | Example or plan | Boundary |
+|---|---|---|
+| Grouped ticks, history, latest and as-of selection | [Monitor](examples/multisymbol_watch.cpp) · [Pair signal](examples/pair_signal.cpp) | Not a simultaneous broker view; a quiet or unverified required member blocks signals |
+| Terminal M1/M5 events and corrections | [Two-process test](tests/terminal_bars_test.cpp) | A later open confirms close; no calendar inference or synthetic bars |
+| Optional tick prefill and repair | [Cursor and restart](examples/recover_ticks.cpp) | Bounded overlap; disable when an external router owns recovery |
+| Experimental DEMO TradeManager V1 | [Sequential bot](examples/sequential_bot.cpp) · [Partial exit](examples/managed_trade_example.cpp) | Fake execution tested, one active trade, no blind resend; no live-account entry |
+| Planned, not V1 | [Execution planning](docs/beta1-qualification.md#after-beta1-separate-execution-planning-task) | Additional entry slices, timed exits, overlapping trades and multi-leg coordination |
+
+The [ctypes adapter](python/mt5bridge_py.py) covers a subset of the SDK,
+not the C++ group pump and continuity layer. The [read-only DEMO probe](docs/beta1-qualification.md)
+found history two hours behind the terminal head in the host window.
+**Realtime bot readiness and broker execution are not established.**
 
 ## Build
 
@@ -74,8 +110,8 @@ runtime DLL is currently supported and tested only with MSVC because the
 official Windows Python import library and extension wheels are MSVC-built.
 
 ```bash
-cmake -S . -B build -G "MinGW Makefiles"
-cmake --build build
+cmake -S . -B build_mingw -G "MinGW Makefiles" -DMT5BRIDGE_BUILD_RUNTIME=OFF
+cmake --build build_mingw
 ```
 
 ## Runtime setup
@@ -92,7 +128,7 @@ cmake --build build
    Set `PYTHONHOME`/`PYTHONPATH` to that runtime when launching examples. The
    MetaTrader5 Python package discovers the logged-in terminal through its own
    `initialize()` call; this project does not read a `bridge.ini` file.
-4. Run `build\bin\Release\usage_example.exe` (Visual Studio) or
+3. Run `build\bin\Release\usage_example.exe` (Visual Studio) or
    `build\bin\usage_example.exe` (single-config generators).
 
 For a future distributable release, the supported one-file user experience is
@@ -143,7 +179,7 @@ are tracked in [`docs/mt5-quirks.md`](docs/mt5-quirks.md).
 The C++ rate helper is strict by default: incomplete or unproven history throws;
 use `Client::query_rates_range()` when an application explicitly accepts
 best-effort rows and needs the returned diagnostics/coverage evidence.
-Trade submission is deliberately single-shot; the planned bounded,
+Managed submission is single-shot. The bounded,
 ticket/identifier-graph reconciliation flow is documented in
 [`docs/trade-api.md`](docs/trade-api.md) and
 [`docs/adr/0004-trade-reconciliation.md`](docs/adr/0004-trade-reconciliation.md).
@@ -353,7 +389,10 @@ $env:PYTHONPATH = (Resolve-Path ..\..\..\venv\Lib\site-packages).Path
 The check reads a bounded 72-hour tick window and probes up to seven days of
 M1 bars. It then strict-validates the actual first/last bars available from the
 terminal, so weekend or holiday gaps do not become a false completeness claim.
-It prints recovery diagnostics and shuts the bridge down before exiting. Set
+It also waits up to five seconds for a delivered tick with a corroborated
+head no older than two seconds. Quiet sessions, stale history and an
+incompatible clock are inconclusive and exit nonzero. It prints recovery
+diagnostics and shuts the bridge down before exiting. Set
 `PYTHONPATH` to the project environment that contains `MetaTrader5` when the
 embedded runtime cannot discover it automatically.
 

@@ -1,8 +1,11 @@
 # Trade API contract
 
-This document defines the trade layer planned above the existing MT5 Python
-bridge. It records what can be proven from the terminal and what must remain
-explicitly uncertain.
+Start with the [installed V1 guide](managed-trade-manager.md) for executable
+commands, statuses and recovery. This design note also describes **future**
+policies. The public surface today is typed observation plus one optional
+experimental DEMO manager: one active TradeId, a single worker, OPEN,
+qualified CLOSE and cancellation of an identified RETURN remainder.
+There is no public raw send, multi-position allocation or planner.
 
 ## Implementation stages
 
@@ -18,9 +21,9 @@ explicitly uncertain.
    independently observed entities.
 4. **TradeManager:** stable logical IDs, asynchronous worker delivery, and
    callbacks/state events.
-5. **Managed policies:** timed close obligations, execution planning, hybrid
+5. **Planned managed policies:** timed close obligations, execution planning, hybrid
    exits, and risk guards are layered above the reconciled manager.
-6. **Optional native backend:** an MQL5 EA/service provides
+6. **Proposed native backend:** an MQL5 EA/service provides
    `OrderSendAsync`/`OnTradeTransaction` records through IPC when the Python
    backend's synchronous call is insufficient.
 
@@ -33,7 +36,7 @@ from one result object. It defines the typed request/result structures and
 capability records needed to explain why a broker accepted, delayed, partially
 filled, or rejected an operation. Stage 1 does not expose an unmanaged
 side-effecting `order_send` to production callers; that primitive remains
-internal until stage 2 supplies durable intent, account/lease verification,
+internal to the manager, behind durable intent, account/lease verification,
 and the non-resendable dispatch barrier.
 
 ## Installed manager and observation interfaces
@@ -61,8 +64,7 @@ in [`include/mt5bridge/trade.h`](../include/mt5bridge/trade.h):
   successful transport call; it never submits an order. Every documented
   result field is required; a truncated backend record fails closed instead of
   becoming a result containing ambiguous zero/default values.
-  `retcode_external` is deliberately reserved for the future `order_send`
-  result.
+  `retcode_external` belongs to the durable send result, not the check.
 
 The collection surface is also typed and read-only:
 
@@ -188,8 +190,8 @@ stores the baseline as `std::optional`, so a missing capture is explicit and
 cannot be confused with a default-invalid value. This keeps application code
 from editing one domain counter or reusing a baseline from another graph. A
 baseline from a different process-local graph produces `AMBIGUOUS` with
-`ReconciliationReason::graph_mismatch`. The future worker/journal owner should
-capture and retain this value itself.
+`ReconciliationReason::graph_mismatch`. The worker re-anchors its live baseline
+on restart; it does not restore an old graph identity.
 
 Active and position predicates require a domain revision newer than the
 baseline. History presence predicates require a per-ticket evidence revision
@@ -219,9 +221,8 @@ invented from a snapshot alone. A fresh mismatch remains `PENDING` until the
 caller sets `ReconciliationRequest::deadline_expired`; only then can it become
 `NOT_OBSERVED`. That outcome is unresolved and must not stop later
 reconciliation. Use `ReconciliationResult::resolved()` only for
-`CONFIRMED`, `ACCOUNT_MISMATCH`, and `AMBIGUOUS`. A future
-`ReconciliationWorker` may own the snapshot collection loop, but must be the
-component that builds authoritative account-wide batches. The result counters
+`CONFIRMED`, `ACCOUNT_MISMATCH`, and `AMBIGUOUS`. The caller-driven
+`ReconciliationWorker` uses the observation coordinator for account-wide batches. The result counters
 separate stale/missing observations from contradictory evidence, so callers
 can continue polling while `PENDING` without interpreting a missing predicate
 as a final outcome.
@@ -256,10 +257,9 @@ unresolved prior operation is declared, and every requested active, position,
 and history requirement is newer than the baseline. A request with no evidence
 requirement is invalid rather than vacuously ready. This is observation
 readiness, not proof that sequential MT5 calls formed one atomic cross-domain
-snapshot; a later environment-consistency policy owns that stronger claim. Its
-waiting and mismatch states are non-authorizing; `ready` is evidence that a
-future dispatch layer may continue, not a dispatch operation itself. Durable
-journal, WAL, and `order_send` remain a later stage.
+snapshot. Even repeated matching samples cannot prove broker atomicity.
+Waiting and mismatch states are non-authorizing; `ready` permits only
+further checks. The manager owns the journal, barrier and one-shot send.
 
 ## Bounded environment consistency
 
@@ -408,8 +408,8 @@ This sequence is useful for two common scenarios:
 - **Pre-trade validation:** inspect account/symbol capabilities, then run
   `order_check` to explain an invalid volume, filling mode, or permission.
 - **Startup diagnostics:** record the account identity and known-field masks,
-  then fail closed if a required capability is unavailable. The later Stage 2
-  journal can safely reuse these observations without guessing missing values.
+  then fail closed if a required capability is unavailable. The manager
+  obtains its own observations rather than trusting caller-supplied values.
 
 The example uses the standard MT5 numeric values `TRADE_ACTION_DEAL = 1` and
 `ORDER_TYPE_BUY = 0` only to shape the advisory request. When a recent ask and
@@ -419,7 +419,9 @@ expose or invoke `order_send`; durable dispatch is a separate stage.
 
 ## Identity model
 
-The managed runtime owns three logical levels:
+The target model in [ADR-0006](adr/0006-managed-trade-lifecycle.md) has
+three logical levels. V1 uses TradeId and OperationId. Trade groups,
+ExecutionPlanId and scheduled CloseObligations are not V1 APIs:
 
 ```text
 TradeGroupId / ExecutionPlanId
@@ -770,6 +772,10 @@ only the global callback receives GAP. The snapshot is also independently
 queryable while the session is alive.
 
 ## Required test matrix
+
+This includes design targets for later stages. For V1, concurrent OPEN,
+ambiguous ownership and managed INOUT are blocked, and CloseBy is not a
+command. See [actual qualification](beta1-qualification.md) for measured coverage.
 
 | Scenario | Required outcome |
 | --- | --- |

@@ -294,9 +294,21 @@ before setting operational budgets; never skip evidence checks to meet one.
 ## E — compatibility and qualification boundaries
 
 - ABI 8 and the Manager V1 table are unchanged. The production DLL has
-  the same 46 named exports and ordinals as 391aa82d. Existing #87 and
-  #94 consumers loaded it without rebuilding. The latter exercised OK,
-  market closed and placed across restarts with one fake send per case.
+  the same 46 named exports and ordinals as 391aa82d. The existing #87
+  lifecycle executable loaded it. For #94, one executable was built from
+  the exact headers and example in 71d2f545, then run unchanged with both
+  the #99 and candidate production DLLs. OK, MARKET_CLOSED and PLACED
+  each used three processes (submit, recover, replay) per DLL: six fake
+  sends total, one per journal. The executable hash did not change.
+- A separate **uncommitted local prototype** from 20 December exited
+  with 0xC0000409 on a fake. Its headers describe a 144-byte snapshot
+  and 160-byte event. MSVC x64 probes on the first committed interface
+  (e2c15436), the #94 merge and the candidate all give 152 and 168 bytes.
+  The function table is 48 bytes in all four cases. Its size does not
+  negotiate the sizes of data passed through its functions. Do not mix
+  development binaries, even if they report ABI 8 and V1. Rebuild such
+  clients from a matching package before use. This incompatible prototype
+  is not evidence of a layout change from #94.
 - Journal compatibility is directional. The old reader (befd160e) accepted
   a clean v11 record and refused both the v13 marker and persisted witness
   without modifying the receipt. The current reader retained CONFLICT

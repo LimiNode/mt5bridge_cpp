@@ -6,6 +6,12 @@ manual orders or external writers are not excluded by the Windows lease. All
 cooperating processes must use the **same directory**. There is no live mode,
 credential input, automatic account switch, sliced strategy or raw request input.
 
+Use the matching installed headers and DLL. On Windows x64 the committed
+V1 contract includes a 152-byte `Mt5ManagerSnapshotV1` and a 168-byte
+`Mt5ManagerEventV1`. Rebuild clients of earlier private prototypes before
+loading the DLL. A 48-byte function table alone does not establish that
+the caller uses the same output layouts.
+
 ## Build and run without a terminal
 
 From the repository root, with the Windows x64 CPython 3.11 development

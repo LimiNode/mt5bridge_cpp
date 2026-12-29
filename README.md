@@ -3,6 +3,9 @@
 C++17 client for MetaTrader 5 on Windows x64. The DLL embeds CPython 3.11.
 ABI 8 exposes a JSON control plane and typed market and trade data. Use the
 matching headers and DLL: older ABI 8 builds can report zero lag for no data.
+Do not run an unversioned, pre-commit manager prototype with this DLL.
+Rebuild it with the installed SDK; the API table size alone cannot detect
+an incompatible snapshot layout. See [V1 compatibility](docs/beta1-qualification.md#e--compatibility-and-qualification-boundaries).
 
 ## Quickstart
 

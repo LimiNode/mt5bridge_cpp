@@ -40,6 +40,13 @@ reduces 0.03 by 0.01 then 0.02. On an uncertain result stop and use
 The startup measurement excludes DLL loading and CPython initialization,
 includes V1 start and first snapshot, and never authorizes a send.
 
+The two `key=trade:operation` values describe the submitted command and
+the retained trade separately. A blocked command need not replace that
+trade: `retained_retcode` is **not** evidence that this command ran.
+`wait_ms` times observation after submission, not broker execution.
+The fake example waits up to 600 s per command; a timeout stops the
+example, never extends broker admission or retries an operation.
+
 After building the installed consumer with the matching production package
 and staging python311.dll as above, the longer fake-only benchmark is:
 
@@ -48,12 +55,19 @@ py -3.11 -B tests/managed_sdk_test.py --benchmark <bot-exe> <absolute-installed-
 ```
 
 It creates new temporary roots for 1, 10 and 100 trades without fabricating a
-journal. Five fresh processes inspect each account. The ordinary CTest uses
-only 10 cycles, plus independent faults and a two-process replay of old and
-current keys. The installed production suite omits the injected worker
-exception; that hook exists only in the test build. Trusted test fixtures
+journal. Five fresh processes inspect each account. Only the explicit
+100-trade benchmark allows up to eight hours for population and ten minutes
+per new inspection process. These are harness budgets, not expected latencies.
+The ordinary SDK CTest (240 s total) uses only 10 cycles, plus independent
+faults and a two-process replay of old and current keys. The installed
+production suite omits the injected worker exception; that hook exists
+only in the test build. Trusted test fixtures
 and their private directories are prerequisites: a fake marker is a safety
 check against mistakes, not authentication of arbitrary Python code.
+The ten-trade case also reorders orders and deals independently and inspects
+again. A separate sequence retickets a position without changing its
+identifier; reductions must use the current ticket. See the [measured
+costs and limits](beta1-qualification.md).
 
 ## Typed C++17 calls
 
@@ -298,3 +312,37 @@ timeout never causes resubmission. Use observation-only recovery and
 inspect the broker and journal if interrupted. An unresolved execution can
 leave real **demo** exposure requiring manual supervision.
 No live-account operation is permitted.
+
+### Gate for a future single supervised DEMO cycle
+
+This is a plan, **not approval to run**. The [observed split clock](beta1-qualification.md)
+currently blocks this exercise. Even an accepted OPEN may be invisible to
+the ownership check that must precede CLOSE.
+
+1. Recheck the terminal, precise host UTC, monotonic timing, the same tick
+   across history and callbacks, and available execution timestamps. Require
+   a proved current head, compatible clocks, no GAP and no unexplained
+   discrepancy. Do not shift timestamps or broaden tolerances.
+2. With the owner present in the terminal, agree privately on one exact
+   DEMO server/login, symbol, direction, time window, common stable absolute
+   journal directory, risk limit and manual intervention plan. No other
+   writer, strategy, order or position may be active. Check prior durable
+   state first. Never choose another directory to get an empty session.
+3. Before any send, require separate authorization for exactly one BUY and
+   one matching full CLOSE. The harness is limited to 0.01 lot; proceed only
+   if that is the verified minimum and the grid and permissions allow it.
+   Do not substitute another symbol, amount or account. An advisory check
+   and a recent quote do not guarantee an open session.
+4. The owner watches broker orders, positions and fills independently.
+   Only a fully reconciled matching OPEN and unchanged identity can allow
+   that one CLOSE. On timeout, partial fill, missing receipt, mismatch or
+   interruption: stop issuing commands and use observation only. The owner
+   checks the terminal and broker and manages any residual DEMO exposure
+   manually under the agreed plan. Never rerun the sending mode.
+5. Compare order setup/done and deal times, volume totals and identifiers
+   by ticket, position and range. Restart in observation-only mode against
+   the same journal; verify flat inventory and no additional requests.
+   Preserve the original journal and receipts. For a dispute, keep a private
+   copy after stopping writers, record DLL build, operation keys, revisions,
+   last error and observation times, and escalate. Redact personal and broker
+   identifiers before sharing; V1 cannot unlock an interrupted proof by fiat.

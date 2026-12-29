@@ -59,8 +59,14 @@ def sequential(bot, dll, home, size, samples=1):
         started = time.monotonic_ns()
         with trace.open("a", encoding="utf-8") as log:
             print(action, started, file=log, flush=True)
-            result = subprocess.run([bot, dll, root, action], env=env, timeout=14400 if size == 100 else 120,
-                                    capture_output=True, text=True, errors="replace")
+            try:
+                # Only population may take hours. Each cold start gets its own limit.
+                budget = (600 if action == "inspect" else 28800) if size == 100 else 120
+                result = subprocess.run([bot, dll, root, action], env=env, timeout=budget,
+                                        capture_output=True, text=True, errors="replace")
+            except subprocess.TimeoutExpired as error:
+                print(time.monotonic_ns(), "timeout", error.stdout, error.stderr, file=log)
+                raise
             print(time.monotonic_ns(), result.returncode, result.stdout, result.stderr, file=log)
         if result.returncode:
             raise AssertionError((action, result.returncode, result.stdout[-500:], result.stderr[-500:]))
@@ -70,7 +76,10 @@ def sequential(bot, dll, home, size, samples=1):
 
     try:
         print("journal", root / "journal", "deterministic", size, flush=True)
-        run(str(size))
+        population = run(str(size))
+        waits = [int(value) for value in re.findall(r" wait_ms=(\d+) ", population)]
+        if len(waits) != 2 * size:
+            raise AssertionError(("missing command timings", size, waits))
         expected = []
         for n in range(size):
             symbol = "GBPUSD" if n % 2 else "EURUSD"
@@ -110,7 +119,7 @@ def sequential(bot, dll, home, size, samples=1):
             raise AssertionError(("transport count after replay", calls))
         print("closed", size, "calls", len(calls), "journal_bytes", total,
               "deal_reads", reads, "startup_us", measurements,
-              "median_us", statistics.median(measurements), flush=True)
+              "median_us", statistics.median(measurements), "max_wait_ms", max(waits), flush=True)
     except Exception:
         print("preserved", root, file=sys.stderr)
         raise

@@ -486,6 +486,10 @@ if(MT5BRIDGE_BUILD_RUNTIME)
 
     add_library(mt5_bridge SHARED
                 src/bridge/mt5_bridge.cpp
+                src/runtime/call_admission.cpp
+                src/market/python_market.cpp
+                src/market/history.cpp
+                src/market/subscriptions.cpp
                 src/bridge/manager_api.cpp
                 src/trade/managed_worker.cpp
                 src/trade/managed_session.cpp
@@ -504,6 +508,10 @@ if(MT5BRIDGE_BUILD_RUNTIME)
     if(MSVC)
         set_source_files_properties(src/trade/managed_open_capability_collector.cpp
                                     src/bridge/mt5_bridge.cpp
+                                    src/runtime/call_admission.cpp
+                                    src/market/python_market.cpp
+                                    src/market/history.cpp
+                                    src/market/subscriptions.cpp
                                     src/bridge/manager_api.cpp
                                     src/trade/managed_worker.cpp
                                     src/trade/managed_trade.cpp

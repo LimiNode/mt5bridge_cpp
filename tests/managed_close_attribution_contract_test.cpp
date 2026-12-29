@@ -29,7 +29,7 @@ Mt5DealSnapshot inout_deal() {
     result.entry = static_cast<std::uint32_t>(mt5bridge::BrokerDealEntry::inout);
     result.volume = 6.0;
     result.time_msc = 1500;
-    std::strcpy(result.symbol, "EURUSD");
+    std::memcpy(result.symbol, "EURUSD", sizeof("EURUSD"));
     result.known_fields = MT5BRIDGE_DEAL_KNOWN_TICKET |
                           MT5BRIDGE_DEAL_KNOWN_ORDER_TICKET |
                           MT5BRIDGE_DEAL_KNOWN_POSITION_ID |

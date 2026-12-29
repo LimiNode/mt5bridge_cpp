@@ -73,7 +73,6 @@ struct RealtimeMember {
     uint32_t max_batch = 1024;
     uint32_t capacity = 64;
     uint64_t dropped_batches = 0;
-    Mt5GapReason last_gap_reason = MT5_GAP_NONE;
     uint64_t delivered_inconsistency_epoch = 0;
     uint64_t delivered_epoch = terminal_epoch();
     std::optional<Mt5Tick> latest;
@@ -93,14 +92,15 @@ struct RealtimeMember {
         auto result = source->diagnostics;
         const auto epoch = terminal_epoch();
         result.status = delivery_status(epoch);
+        const bool rewrite_pending = delivered_inconsistency_epoch < source->inconsistency_epoch;
+        result.gap_reason = rewrite_pending ? MT5_GAP_SOURCE_INCONSISTENCY : MT5_GAP_NONE;
         result.reconnects = terminal_reconnects() - source->initial_reconnects;
         result.history_lag_ms = source->clock.lag();
         if (result.history_lag_ms >= 0) {
             if (!latest)
                 result.history_lag_ms = MT5_HISTORY_NO_TICK;
             else if (result.status != MT5_SUBSCRIPTION_READY || next_sequence < source->next_sequence ||
-                     delivered_inconsistency_epoch < source->inconsistency_epoch ||
-                     !source->clock.matches(*latest))
+                     rewrite_pending || !source->clock.matches(*latest))
                 result.history_lag_ms = MT5_HISTORY_HEAD_UNVERIFIED;
         }
         return result;
@@ -375,7 +375,6 @@ void realtime_poller() try {
             const bool rewrite = update.gap_from >= 0;
             if (rewrite) {
                 ++source->diagnostics.history_rewrites;
-                source->diagnostics.gap_reason = MT5_GAP_SOURCE_INCONSISTENCY;
                 ++source->inconsistency_epoch;
                 source->recovery_from_msc = source->recovery_from_msc >= 0
                     ? std::min(source->recovery_from_msc, update.gap_from) : update.gap_from;
@@ -741,7 +740,6 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
                         event.recovery_from_msc = source->recovery_from_msc;
                         event.recovery_to_msc = source->recovery_to_msc;
                         member.delivered_inconsistency_epoch = source->inconsistency_epoch;
-                        member.last_gap_reason = MT5_GAP_SOURCE_INCONSISTENCY;
                         bool all_members_ack = true;
                         for (const auto &subscription_entry : g_realtime_subscriptions)
                             for (const auto &other_member : subscription_entry.second.members)
@@ -770,7 +768,6 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
                         event.dropped = oldest - member.next_sequence;
                         event.gap_reason = MT5_GAP_CONSUMER_OVERFLOW;
                         member.dropped_batches += event.dropped;
-                        member.last_gap_reason = MT5_GAP_CONSUMER_OVERFLOW;
                         member.next_sequence = oldest;
                         found = true;
                         subscription.member_cursor = (member_index + 1) % member_count;

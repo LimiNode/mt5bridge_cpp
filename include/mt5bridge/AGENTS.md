@@ -29,6 +29,8 @@ remain self-contained and none pulls in the heavy runtime.
   A completed history read that reconnected is not a continuous live overlap.
   A shared terminal reset must reach slow pumps before retained old batches;
   those batches cannot prove the live boundary of the new connection.
+  Keep the source rewrite total distinct from a reader's pending GAP. A
+  queued rewrite must block repair even before the next pump delivers it.
 - `trade/*.h` contains typed account, symbol, order-check, order, position, and
   deal PODs. Use `known_fields` masks to distinguish an absent MT5 field from
   a valid zero; never infer trading permissions from a related enum.

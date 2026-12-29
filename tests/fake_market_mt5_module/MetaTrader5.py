@@ -13,6 +13,7 @@ _since = {}
 _heads = {}
 _repair_failures = {"REPAIR": 1, "EXHAUST": 3}
 _epoch = 0
+_rewrite_phase = 0
 _last = (1, "success")
 
 
@@ -54,7 +55,7 @@ def symbol_info_tick(symbol):
 
 
 def copy_ticks_from(symbol, when, count, flags):
-    global _last, _epoch
+    global _last, _epoch, _rewrite_phase
     _last = (1, "success")
     lower = round(when.timestamp() * 1000)
     start = _since.setdefault(symbol, lower)
@@ -67,7 +68,15 @@ def copy_ticks_from(symbol, when, count, flags):
         start = int(origin.read_text(encoding="ascii"))
         if not 0 <= now - start <= 60_000:
             raise RuntimeError("expired grid fixture")
-    if symbol == "RESET":
+    if symbol == "GROW":
+        _rewrite_phase = 1
+        n = 1
+    elif symbol == "DROP":
+        _rewrite_phase = 2
+        n = 1
+    elif symbol == "REWRITE":
+        n = 2 if not _rewrite_phase else 3
+    elif symbol == "RESET":
         if _epoch < 2:
             _epoch = 2
             _last = (-10004, "No IPC connection")
@@ -102,6 +111,8 @@ def copy_ticks_from(symbol, when, count, flags):
     ticks["bid"] = 1.10 + np.arange(n) * .00001
     ticks["ask"] = ticks["bid"] + .00010
     ticks["flags"] = 6
+    if symbol == "REWRITE" and _rewrite_phase == 2:
+        ticks = ticks[1:]  # Remove a row earlier than the saved cursor.
     _heads[symbol] = {k: ticks[-1][k].item() for k in _dtype.names}
     return ticks[ticks["time_msc"] >= lower][:count].copy()
 

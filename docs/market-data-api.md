@@ -200,6 +200,11 @@ of a grouped subscription; `mt5bridge_subscription_diagnostics()` is a
 compatibility shorthand for source index zero. Consumer overflow is reported
 on the GAP event (`gap_reason == MT5_GAP_CONSUMER_OVERFLOW`) and is intentionally
 not written into shared physical-source diagnostics.
+For an upstream rewrite, diagnostics distinguish the **source total**
+(`history_rewrites`) from an **undelivered** source GAP for this reader
+(`gap_reason`). A new reader starts with no pending GAP. Dispatching the
+GAP clears the pending reason, not the counter or the application's repair
+obligation. Keep your own outstanding gap or use `Feed`, which retains it.
 Event sequence numbers are monotonic within a source for TICK_BATCH and GAP
 events, including inconsistency GAPs; a GAP uses the next sequence that can be
 produced, never the oldest retained ring entry. STATUS events have
@@ -285,9 +290,11 @@ router repairs the stream.
    after pumping, or issue one `request()` and return that ticket, the sorted
    complete inclusive range and its completion evidence to `complete` on
    the same thread. Keep pumping during an external read. Disconnect or GAP
-   invalidates the ticket. The synchronous helper samples source status and
-   reconnect/rewrite counters around the read and checks range reconnects
-   even on failure. A successful IPC retry alone cannot bridge connections:
+   invalidates the ticket. The synchronous helper samples source status,
+   pending source GAPs and reconnect/rewrite counters around the read and
+   checks range reconnects even on failure. A pending rewrite may precede
+   the left endpoint: equality of both counters is insufficient. Rebootstrap
+   from an earlier trusted checkpoint. A successful IPC retry alone cannot bridge connections:
    wait for a new live anchor and recheck both boundaries. External readers
    must perform equivalent checks. Do not retain tickets across object lifetimes.
    Cap the number of reads, inclusive span and buffer size (defaults 3,

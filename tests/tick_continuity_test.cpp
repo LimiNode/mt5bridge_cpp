@@ -97,6 +97,64 @@ void reconnect_between_pumps(mt5bridge::Client &owner) {
             repaired[1].tick.time_msc == t + 80 && stream->continuous());
 }
 
+/// \brief A complete B..C comparison cannot repair an earlier removal of A.
+/// Stop even when the pump has not delivered the native GAP yet.
+void rewrite_before_history(mt5bridge::Client &owner) {
+    using namespace std::chrono_literals;
+    md::Feed feed(owner);
+    const auto h = feed.watch({"REWRITE"}, {20});
+    const auto until = std::chrono::steady_clock::now() + 6s;
+    std::optional<md::TickContinuity> stream;
+    std::optional<Mt5SubscriptionEvent> status;
+    std::size_t delivered = 0;
+    const auto pump_to = [&](std::size_t count) {
+        while (delivered < count) {
+            require(std::chrono::steady_clock::now() < until);
+            feed.pump(16, [&](const auto &event) {
+                if (event.type == MT5_SUBSCRIPTION_STATUS)
+                    status = event;
+                if (event.type == MT5_SUBSCRIPTION_TICK_BATCH) {
+                    if (!stream) {
+                        stream.emplace(h, 0, md::StreamCursor{"REWRITE", {}}, event.ticks[0].time_msc,
+                                       md::HistoryOptions{md::HistoryMode::recover, 64, 5000, 30});
+                        stream->accept(status.value());
+                    }
+                    delivered += event.count;
+                }
+                if (stream)
+                    require(stream->accept(event).empty());
+            });
+            std::this_thread::sleep_for(5ms);
+        }
+    };
+    pump_to(2);
+    require(stream->repair(owner).size() == 2 && stream->continuous());
+    const auto t = stream->checkpoint().boundary.front().time_msc;
+    require(owner.copy_ticks_range("GROW", t, t).size() == 1);
+    pump_to(3);
+    require(stream->reason() == md::StreamReason::pause);
+    require(owner.copy_ticks_range("DROP", t, t).size() == 1);
+    while (!feed.latest(h).instruments[0].source.history_rewrites) {
+        require(std::chrono::steady_clock::now() < until);
+        std::this_thread::sleep_for(5ms);
+    }
+    const auto late = feed.watch({"REWRITE"}, {20});
+    const auto fresh = feed.latest(late).instruments[0].source;
+    require(fresh.history_rewrites == 1 && fresh.gap_reason == MT5_GAP_NONE);
+    feed.unwatch(late);
+    require(feed.latest(h).instruments[0].source.gap_reason == MT5_GAP_SOURCE_INCONSISTENCY);
+    const auto rows = stream->repair(owner);
+    std::cout << "queued rewrite: released=" << rows.size()
+              << " continuous=" << stream->continuous() << '\n';
+    require(rows.empty() && stream->reason() == md::StreamReason::rewrite &&
+            !stream->continuous() && stream->checkpoint().boundary.front().time_msc == t);
+    feed.pump(16, [&](const auto &event) { require(stream->accept(event).empty()); });
+    const auto after = feed.latest(h).instruments[0];
+    require(after.gap && after.gap->reason == MT5_GAP_SOURCE_INCONSISTENCY &&
+            after.gap->from_msc == t - 40 && after.source.gap_reason == MT5_GAP_NONE &&
+            after.source.history_rewrites == 1 && !stream->continuous());
+}
+
 /// \brief A successful history retry cannot join two terminal connections.
 void reconnect_during_history(mt5bridge::Client &owner, const char *symbol, bool success) {
     using namespace std::chrono_literals;
@@ -154,6 +212,7 @@ int wmain(int argc, wchar_t **argv) try {
     reconnect_during_history(owner, "REPAIR", true);
     reconnect_during_history(owner, "EXHAUST", false);
     reconnect_between_pumps(owner);
+    rewrite_before_history(owner);
     owner.shutdown();
     using namespace mt5bridge::market;
     Mt5Tick a{}, b{}, c{}, d{};

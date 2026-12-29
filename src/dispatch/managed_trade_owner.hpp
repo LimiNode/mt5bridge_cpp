@@ -275,6 +275,10 @@ private:
     /// \brief Mirrors the backend's durable submitting edge in a candidate state.
     bool state_to_submitting(managed_trade::ManagedTradeState *candidate) const;
 
+    /// \brief Interpret one worker result. Confirmation alone still awaits attribution.
+    OwnerStepResult observation_result(const OperationReconciliationCycle &cycle,
+                                       const OperationReconciliationWorker &worker);
+
     /// \brief Verifies that a worker cycle carries trusted observation provenance.
     bool has_observation_provenance(
         const OperationReconciliationCycle &cycle,

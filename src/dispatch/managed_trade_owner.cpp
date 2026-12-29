@@ -750,6 +750,52 @@ OwnerStepResult ManagedTradeOwner::dispatch_prepared(
     return result;
 }
 
+OwnerStepResult ManagedTradeOwner::observation_result(
+    const OperationReconciliationCycle &cycle, const OperationReconciliationWorker &worker) {
+    const auto &key = worker.key();
+    auto result = result_for(OwnerStepStatus::durable_failure, key, cycle.record);
+    if (!result.record)
+        result.record = journal_.find(key);
+
+    switch (cycle.status) {
+    case OperationReconciliationStatus::confirmed:
+    case OperationReconciliationStatus::pending:
+    case OperationReconciliationStatus::not_observed:
+    case OperationReconciliationStatus::trade_event_gap:
+        result.status = OwnerStepStatus::awaiting_reconciliation;
+        break;
+    case OperationReconciliationStatus::account_mismatch:
+    case OperationReconciliationStatus::ambiguous:
+        // A late OPEN observation cannot erase an already attributed partial fill.
+        if (state_.slice.kind == managed_trade::OperationKind::open &&
+            state_.slice.state == managed_trade::OperationState::partially_filled) {
+            result.status = OwnerStepStatus::ambiguous;
+            break;
+        }
+        if (cycle.record && has_observation_provenance(cycle, worker, key, *cycle.record)) {
+            if (cycle.record->operation_state != OperationState::ambiguous)
+                return result;
+            auto candidate = state_;
+            if (candidate.record_unknown() != managed_trade::MutationStatus::applied ||
+                candidate.reconcile() != managed_trade::MutationStatus::applied)
+                return result;
+            state_ = std::move(candidate);
+        }
+        result.status = OwnerStepStatus::ambiguous;
+        break;
+    case OperationReconciliationStatus::invalid_request:
+        result.status = OwnerStepStatus::invalid_request;
+        break;
+    case OperationReconciliationStatus::operation_not_found:
+    case OperationReconciliationStatus::invalid_state:
+        result.status = OwnerStepStatus::invalid_state;
+        break;
+    case OperationReconciliationStatus::persistence_failed:
+        break;
+    }
+    return result;
+}
+
 OwnerStepResult ManagedTradeOwner::settle_reconciliation(
     OperationReconciliationWorker &worker, bool trade_event_gap,
     bool deadline_expired) {
@@ -775,89 +821,46 @@ OwnerStepResult ManagedTradeOwner::settle_reconciliation(
         return result_for(OwnerStepStatus::invalid_state, key, current);
 
     const auto cycle = worker.step(trade_event_gap, deadline_expired);
-    auto result = result_for(OwnerStepStatus::durable_failure, key, cycle.record);
-    if (!result.record)
-        result.record = journal_.find(*key);
+    auto result = observation_result(cycle, worker);
+    if (!cycle.confirmed())
+        return result;
+    if (!cycle.record ||
+        cycle.record->operation_state != OperationState::reconciling ||
+        !has_observation_provenance(cycle, worker, *key, *cycle.record))
+        return result;
 
-    switch (cycle.status) {
-    case OperationReconciliationStatus::pending:
-    case OperationReconciliationStatus::not_observed:
-    case OperationReconciliationStatus::trade_event_gap:
-        result.status = OwnerStepStatus::awaiting_reconciliation;
+    const auto executed = history_deal_volume(
+        cycle, worker, *cycle.record, DealDirection::entry);
+    if (!executed || *executed == 0 || state_.slice.requested_volume == 0)
         return result;
-    case OperationReconciliationStatus::account_mismatch:
-    case OperationReconciliationStatus::ambiguous:
-        if (!cycle.record ||
-            !has_observation_provenance(cycle, worker, *key, *cycle.record)) {
-            result.status = OwnerStepStatus::ambiguous;
-            return result;
-        }
-        if (cycle.record->operation_state != OperationState::ambiguous)
-            return result;
-        {
-            auto candidate = state_;
-            if (candidate.record_unknown() != managed_trade::MutationStatus::applied ||
-                candidate.reconcile() != managed_trade::MutationStatus::applied)
-                return result;
-            state_ = std::move(candidate);
-        }
-        result.status = OwnerStepStatus::ambiguous;
-        return result;
-    case OperationReconciliationStatus::invalid_request:
-        result.status = OwnerStepStatus::invalid_request;
-        return result;
-    case OperationReconciliationStatus::operation_not_found:
-    case OperationReconciliationStatus::invalid_state:
-        result.status = OwnerStepStatus::invalid_state;
-        return result;
-    case OperationReconciliationStatus::persistence_failed:
-        return result;
-    case OperationReconciliationStatus::confirmed:
-        if (!cycle.record ||
-            cycle.record->operation_state != OperationState::reconciling ||
-            !has_observation_provenance(cycle, worker, *key, *cycle.record))
-            break;
-        {
-            const auto executed = history_deal_volume(
-                cycle, worker, *cycle.record, DealDirection::entry);
-            if (!executed || *executed == 0 || state_.slice.requested_volume == 0)
-                break;
 
-            if (*executed > state_.slice.requested_volume)
-                break;
-            const auto applied_volume = *executed;
-            const auto target_state =
-                *executed == state_.slice.requested_volume
-                    ? OperationState::filled
-                    : OperationState::partially_filled;
-            auto candidate = state_;
-            if (candidate.record_fill(applied_volume) !=
-                    managed_trade::MutationStatus::applied ||
-                candidate.reconcile() != managed_trade::MutationStatus::applied)
-                break;
-            if (!publish_open(*cycle.record, worker.graph(), *executed))
-                return result;
-            const auto final = final_partial(*cycle.record, cycle, *executed);
-            candidate.slice.remainder_final = final;
-            if (final)
-                candidate.pending_remainder_volume = 0;
-            const auto transitioned =
-                fenced_settlement_transition(*key, target_state, *executed, final);
-            if (!transitioned || !transitioned->accepted())
-                break;
-            state_ = std::move(candidate);
-            result.record = transitioned->record;
-            result.status = target_state == OperationState::filled
-                                 ? OwnerStepStatus::completed
-                                 : OwnerStepStatus::partially_filled;
-            return result;
-        }
-        result.status = OwnerStepStatus::awaiting_reconciliation;
+    if (*executed > state_.slice.requested_volume)
         return result;
-    }
-
-    if (cycle.status == OperationReconciliationStatus::confirmed)
-        result.status = OwnerStepStatus::awaiting_reconciliation;
+    const auto applied_volume = *executed;
+    const auto target_state =
+        *executed == state_.slice.requested_volume
+            ? OperationState::filled
+            : OperationState::partially_filled;
+    auto candidate = state_;
+    if (candidate.record_fill(applied_volume) !=
+            managed_trade::MutationStatus::applied ||
+        candidate.reconcile() != managed_trade::MutationStatus::applied)
+        return result;
+    if (!publish_open(*cycle.record, worker.graph(), *executed))
+        return result_for(OwnerStepStatus::durable_failure, key, result.record);
+    const auto final = final_partial(*cycle.record, cycle, *executed);
+    candidate.slice.remainder_final = final;
+    if (final)
+        candidate.pending_remainder_volume = 0;
+    const auto transitioned =
+        fenced_settlement_transition(*key, target_state, *executed, final);
+    if (!transitioned || !transitioned->accepted())
+        return result;
+    state_ = std::move(candidate);
+    result.record = transitioned->record;
+    result.status = target_state == OperationState::filled
+                         ? OwnerStepStatus::completed
+                         : OwnerStepStatus::partially_filled;
     return result;
 }
 
@@ -884,76 +887,47 @@ OwnerStepResult ManagedTradeOwner::settle_pending_remainder(
         return result_for(OwnerStepStatus::invalid_state, key, current);
 
     const auto cycle = worker.step(trade_event_gap, deadline_expired);
-    auto result = result_for(OwnerStepStatus::durable_failure, key, cycle.record);
-    if (!result.record)
-        result.record = journal_.find(*key);
+    auto result = observation_result(cycle, worker);
+    if (!cycle.confirmed())
+        return result;
+    if (!cycle.record ||
+        !has_observation_provenance(cycle, worker, *key, *cycle.record) ||
+        cycle.record->settled_volume != state_.slice.result_volume)
+        return result;
 
-    switch (cycle.status) {
-    case OperationReconciliationStatus::pending:
-    case OperationReconciliationStatus::not_observed:
-    case OperationReconciliationStatus::trade_event_gap:
-        result.status = OwnerStepStatus::awaiting_reconciliation;
+    const auto cumulative = history_deal_volume(
+        cycle, worker, *cycle.record, DealDirection::entry);
+    if (!cumulative || *cumulative == 0 ||
+        *cumulative < cycle.record->settled_volume ||
+        *cumulative > state_.slice.requested_volume)
         return result;
-    case OperationReconciliationStatus::account_mismatch:
-    case OperationReconciliationStatus::ambiguous:
-        result.status = OwnerStepStatus::ambiguous;
-        return result;
-    case OperationReconciliationStatus::invalid_request:
-        result.status = OwnerStepStatus::invalid_request;
-        return result;
-    case OperationReconciliationStatus::operation_not_found:
-    case OperationReconciliationStatus::invalid_state:
-        result.status = OwnerStepStatus::invalid_state;
-        return result;
-    case OperationReconciliationStatus::persistence_failed:
-        return result;
-    case OperationReconciliationStatus::confirmed:
-        if (!cycle.record ||
-            !has_observation_provenance(cycle, worker, *key, *cycle.record) ||
-            cycle.record->settled_volume != state_.slice.result_volume)
-            break;
-        {
-            const auto cumulative = history_deal_volume(
-                cycle, worker, *cycle.record, DealDirection::entry);
-            if (!cumulative || *cumulative == 0 ||
-                *cumulative < cycle.record->settled_volume ||
-                *cumulative > state_.slice.requested_volume)
-                break;
 
-            const auto delta = *cumulative - cycle.record->settled_volume;
-            const auto final = final_partial(*cycle.record, cycle, *cumulative);
-            if ((!delta && !final) || delta > state_.pending_remainder_volume)
-                break;
-            auto candidate = state_;
-            if (delta && candidate.observe_pending_remainder(delta) !=
-                managed_trade::MutationStatus::applied)
-                break;
-            candidate.slice.remainder_final = final;
-            if (final)
-                candidate.pending_remainder_volume = 0;
-            const auto target_state = candidate.slice.state ==
-                                              managed_trade::OperationState::filled
-                                          ? OperationState::filled
-                                          : OperationState::partially_filled;
-            if (!publish_open(*cycle.record, worker.graph(), *cumulative))
-                return result;
-            const auto transitioned =
-                fenced_settlement_transition(*key, target_state, *cumulative, final);
-            if (!transitioned || !transitioned->accepted())
-                break;
-            state_ = std::move(candidate);
-            result.record = transitioned->record;
-            result.status = target_state == OperationState::filled
-                                ? OwnerStepStatus::completed
-                                : OwnerStepStatus::partially_filled;
-            return result;
-        }
-        result.status = OwnerStepStatus::awaiting_reconciliation;
+    const auto delta = *cumulative - cycle.record->settled_volume;
+    const auto final = final_partial(*cycle.record, cycle, *cumulative);
+    if ((!delta && !final) || delta > state_.pending_remainder_volume)
         return result;
-    }
-
-    if (cycle.status == OperationReconciliationStatus::confirmed)
-        result.status = OwnerStepStatus::awaiting_reconciliation;
+    auto candidate = state_;
+    if (delta && candidate.observe_pending_remainder(delta) !=
+        managed_trade::MutationStatus::applied)
+        return result;
+    candidate.slice.remainder_final = final;
+    if (final)
+        candidate.pending_remainder_volume = 0;
+    const auto target_state = candidate.slice.state ==
+                                      managed_trade::OperationState::filled
+                                  ? OperationState::filled
+                                  : OperationState::partially_filled;
+    if (!publish_open(*cycle.record, worker.graph(), *cumulative))
+        return result_for(OwnerStepStatus::durable_failure, key, result.record);
+    const auto transitioned =
+        fenced_settlement_transition(*key, target_state, *cumulative, final);
+    if (!transitioned || !transitioned->accepted())
+        return result;
+    state_ = std::move(candidate);
+    result.record = transitioned->record;
+    result.status = target_state == OperationState::filled
+                        ? OwnerStepStatus::completed
+                        : OwnerStepStatus::partially_filled;
     return result;
 }
 
@@ -983,117 +957,74 @@ OwnerStepResult ManagedTradeOwner::settle_close_reconciliation(
         return result_for(OwnerStepStatus::invalid_state, key, current);
 
     const auto cycle = worker.step(trade_event_gap, deadline_expired);
-    auto result = result_for(OwnerStepStatus::durable_failure, key, cycle.record);
-    if (!result.record)
-        result.record = journal_.find(*key);
+    auto result = observation_result(cycle, worker);
+    if (!cycle.confirmed())
+        return result;
+    if (!cycle.record || cycle.record->operation_kind != OperationKind::close ||
+        !has_observation_provenance(cycle, worker, *key, *cycle.record))
+        return result;
 
-    switch (cycle.status) {
-    case OperationReconciliationStatus::pending:
-    case OperationReconciliationStatus::not_observed:
-    case OperationReconciliationStatus::trade_event_gap:
-        result.status = OwnerStepStatus::awaiting_reconciliation;
-        return result;
-    case OperationReconciliationStatus::account_mismatch:
-    case OperationReconciliationStatus::ambiguous:
-        if (!cycle.record ||
-            !has_observation_provenance(cycle, worker, *key, *cycle.record)) {
-            result.status = OwnerStepStatus::ambiguous;
+    auto candidate = state_;
+    managed_trade::Volume durable_volume = 0;
+    managed_trade::Volume applied_volume = 0;
+    OperationState target_state = OperationState::partially_filled;
+    if (state_.slice.state == managed_trade::OperationState::submitting) {
+        if (cycle.record->operation_state != OperationState::reconciling)
             return result;
-        }
-        if (cycle.record->operation_state != OperationState::ambiguous)
+        const auto executed = history_deal_volume(
+            cycle, worker, *cycle.record, DealDirection::exit);
+        if (!executed || *executed == 0 ||
+            *executed > state_.slice.requested_volume ||
+            *executed > state_.open_volume)
             return result;
-        {
-            auto candidate = state_;
-            if (candidate.record_unknown() != managed_trade::MutationStatus::applied ||
-                candidate.reconcile() != managed_trade::MutationStatus::applied)
-                return result;
-            state_ = std::move(candidate);
-        }
-        result.status = OwnerStepStatus::ambiguous;
-        return result;
-    case OperationReconciliationStatus::invalid_request:
-        result.status = OwnerStepStatus::invalid_request;
-        return result;
-    case OperationReconciliationStatus::operation_not_found:
-    case OperationReconciliationStatus::invalid_state:
-        result.status = OwnerStepStatus::invalid_state;
-        return result;
-    case OperationReconciliationStatus::persistence_failed:
-        return result;
-    case OperationReconciliationStatus::confirmed:
-        if (!cycle.record || cycle.record->operation_kind != OperationKind::close ||
-            !has_observation_provenance(cycle, worker, *key, *cycle.record))
-            break;
-        {
-            auto candidate = state_;
-            managed_trade::Volume durable_volume = 0;
-            managed_trade::Volume applied_volume = 0;
-            OperationState target_state = OperationState::partially_filled;
-            if (state_.slice.state == managed_trade::OperationState::submitting) {
-                if (cycle.record->operation_state != OperationState::reconciling)
-                    break;
-                const auto executed = history_deal_volume(
-                    cycle, worker, *cycle.record, DealDirection::exit);
-                if (!executed || *executed == 0 ||
-                    *executed > state_.slice.requested_volume ||
-                    *executed > state_.open_volume)
-                    break;
-                applied_volume = *executed;
-                target_state = *executed == state_.slice.requested_volume
-                                   ? OperationState::filled
-                                   : OperationState::partially_filled;
-                if (candidate.record_fill(applied_volume) !=
-                        managed_trade::MutationStatus::applied ||
-                    candidate.reconcile() != managed_trade::MutationStatus::applied)
-                    break;
-                durable_volume = applied_volume;
-            } else {
-                if (cycle.record->operation_state != OperationState::partially_filled)
-                    break;
-                const auto cumulative = history_deal_volume(
-                    cycle, worker, *cycle.record, DealDirection::exit);
-                if (!cumulative || *cumulative < cycle.record->settled_volume ||
-                    *cumulative > state_.slice.requested_volume)
-                    break;
-                applied_volume = *cumulative - cycle.record->settled_volume;
-                if (applied_volume == 0 ? !final_partial(*cycle.record, cycle, *cumulative) :
-                    candidate.observe_close_remainder(applied_volume) != managed_trade::MutationStatus::applied)
-                    break;
-                durable_volume = *cumulative;
-                target_state = candidate.slice.state ==
-                                       managed_trade::OperationState::filled
-                                   ? OperationState::filled
-                                   : OperationState::partially_filled;
-            }
-            std::vector<ManagedExitDeal> exits;
-            if (cycle.record->request_encoding == RequestPayloadEncoding::typed_managed_close) {
-                if (!ownership_ || !cycle.observation || !cycle.observation->refresh.sample)
-                    return result;
-                auto consumed = ownership_->prove_exits(
-                    *cycle.record, cycle.observation->refresh.sample->batch(), durable_volume);
-                if (!consumed)
-                    return result;
-                exits = std::move(*consumed);
-            }
-            const auto final = final_partial(*cycle.record, cycle, durable_volume);
-            candidate.slice.remainder_final = final;
-            const auto transitioned = fenced_settlement_transition(
-                *key, target_state, durable_volume, final, std::move(exits));
-            if (!transitioned || !transitioned->accepted())
-                return result;
-            state_ = std::move(candidate);
-            result.record = transitioned->record;
-            result.status = target_state == OperationState::filled
-                                 ? OwnerStepStatus::completed
-                                 : OwnerStepStatus::partially_filled;
+        applied_volume = *executed;
+        target_state = *executed == state_.slice.requested_volume
+                           ? OperationState::filled
+                           : OperationState::partially_filled;
+        if (candidate.record_fill(applied_volume) !=
+                managed_trade::MutationStatus::applied ||
+            candidate.reconcile() != managed_trade::MutationStatus::applied)
             return result;
-        }
-        result.status = OwnerStepStatus::awaiting_reconciliation;
-        return result;
+        durable_volume = applied_volume;
+    } else {
+        if (cycle.record->operation_state != OperationState::partially_filled)
+            return result;
+        const auto cumulative = history_deal_volume(
+            cycle, worker, *cycle.record, DealDirection::exit);
+        if (!cumulative || *cumulative < cycle.record->settled_volume ||
+            *cumulative > state_.slice.requested_volume)
+            return result;
+        applied_volume = *cumulative - cycle.record->settled_volume;
+        if (applied_volume == 0 ? !final_partial(*cycle.record, cycle, *cumulative) :
+            candidate.observe_close_remainder(applied_volume) != managed_trade::MutationStatus::applied)
+            return result;
+        durable_volume = *cumulative;
+        target_state = candidate.slice.state ==
+                               managed_trade::OperationState::filled
+                           ? OperationState::filled
+                           : OperationState::partially_filled;
     }
-
-    if (cycle.status == OperationReconciliationStatus::confirmed)
-        result.status = OwnerStepStatus::awaiting_reconciliation;
+    std::vector<ManagedExitDeal> exits;
+    if (cycle.record->request_encoding == RequestPayloadEncoding::typed_managed_close) {
+        if (!ownership_ || !cycle.observation || !cycle.observation->refresh.sample)
+            return result_for(OwnerStepStatus::durable_failure, key, result.record);
+        auto consumed = ownership_->prove_exits(
+            *cycle.record, cycle.observation->refresh.sample->batch(), durable_volume);
+        if (!consumed)
+            return result_for(OwnerStepStatus::durable_failure, key, result.record);
+        exits = std::move(*consumed);
+    }
+    const auto final = final_partial(*cycle.record, cycle, durable_volume);
+    candidate.slice.remainder_final = final;
+    const auto transitioned = fenced_settlement_transition(
+        *key, target_state, durable_volume, final, std::move(exits));
+    if (!transitioned || !transitioned->accepted())
+        return result_for(OwnerStepStatus::durable_failure, key, result.record);
+    state_ = std::move(candidate);
+    result.record = transitioned->record;
+    result.status = target_state == OperationState::filled
+                         ? OwnerStepStatus::completed
+                         : OwnerStepStatus::partially_filled;
     return result;
 }
 
@@ -1122,94 +1053,51 @@ OwnerStepResult ManagedTradeOwner::settle_cancel_reconciliation(
         return result_for(OwnerStepStatus::invalid_state, key, current);
 
     const auto cycle = worker.step(trade_event_gap, deadline_expired);
-    auto result = result_for(OwnerStepStatus::durable_failure, key, cycle.record);
-    if (!result.record)
-        result.record = journal_.find(*key);
+    auto result = observation_result(cycle, worker);
+    if (!cycle.confirmed())
+        return result;
+    if (!cycle.record || cycle.record->operation_kind != OperationKind::cancel ||
+        cycle.record->operation_state != OperationState::reconciling ||
+        !has_observation_provenance(cycle, worker, *key, *cycle.record))
+        return result;
+    if (cycle.record->request_encoding == RequestPayloadEncoding::typed_managed_cancel)
+        return settle_return_removal(*cycle.record, *open_record, cycle, worker);
 
-    switch (cycle.status) {
-    case OperationReconciliationStatus::pending:
-    case OperationReconciliationStatus::not_observed:
-    case OperationReconciliationStatus::trade_event_gap:
-        result.status = OwnerStepStatus::awaiting_reconciliation;
+    const auto cumulative = cancel_cumulative_entry_volume(
+        cycle, worker, *open_record);
+    if (!cumulative || *cumulative < open_record->settled_volume ||
+        !open_record->reconciliation_descriptor ||
+        *cumulative >
+            open_record->reconciliation_descriptor->requested_volume)
         return result;
-    case OperationReconciliationStatus::account_mismatch:
-    case OperationReconciliationStatus::ambiguous:
-        if (!cycle.record ||
-            !has_observation_provenance(cycle, worker, *key, *cycle.record)) {
-            result.status = OwnerStepStatus::ambiguous;
+    const auto late_fill = *cumulative - open_record->settled_volume;
+    auto candidate = state_;
+    if (late_fill != 0 &&
+        (late_fill > candidate.pending_remainder_volume ||
+         candidate.observe_cancel_remainder(late_fill) !=
+             managed_trade::MutationStatus::applied))
+        return result;
+    if (late_fill != 0) {
+        const auto open_state =
+            *cumulative == open_record->reconciliation_descriptor->requested_volume
+                ? OperationState::filled
+                : OperationState::partially_filled;
+        const auto open_transition = journal_.transition_operation(
+            open_record->key, open_state, *cumulative);
+        if (!open_transition.accepted())
             return result;
-        }
-        if (cycle.record->operation_state != OperationState::ambiguous)
-            return result;
-        {
-            auto candidate = state_;
-            if (candidate.record_unknown() != managed_trade::MutationStatus::applied ||
-                candidate.reconcile() != managed_trade::MutationStatus::applied)
-                return result;
-            state_ = std::move(candidate);
-        }
-        result.status = OwnerStepStatus::ambiguous;
-        return result;
-    case OperationReconciliationStatus::invalid_request:
-        result.status = OwnerStepStatus::invalid_request;
-        return result;
-    case OperationReconciliationStatus::operation_not_found:
-    case OperationReconciliationStatus::invalid_state:
-        result.status = OwnerStepStatus::invalid_state;
-        return result;
-    case OperationReconciliationStatus::persistence_failed:
-        return result;
-    case OperationReconciliationStatus::confirmed:
-        if (!cycle.record || cycle.record->operation_kind != OperationKind::cancel ||
-            cycle.record->operation_state != OperationState::reconciling ||
-            !has_observation_provenance(cycle, worker, *key, *cycle.record))
-            break;
-        if (cycle.record->request_encoding == RequestPayloadEncoding::typed_managed_cancel)
-            return settle_return_removal(*cycle.record, *open_record, cycle, worker);
-        {
-            const auto cumulative = cancel_cumulative_entry_volume(
-                cycle, worker, *open_record);
-            if (!cumulative || *cumulative < open_record->settled_volume ||
-                !open_record->reconciliation_descriptor ||
-                *cumulative >
-                    open_record->reconciliation_descriptor->requested_volume)
-                break;
-            const auto late_fill = *cumulative - open_record->settled_volume;
-            auto candidate = state_;
-            if (late_fill != 0 &&
-                (late_fill > candidate.pending_remainder_volume ||
-                 candidate.observe_cancel_remainder(late_fill) !=
-                     managed_trade::MutationStatus::applied))
-                break;
-            if (late_fill != 0) {
-                const auto open_state =
-                    *cumulative == open_record->reconciliation_descriptor->requested_volume
-                        ? OperationState::filled
-                        : OperationState::partially_filled;
-                const auto open_transition = journal_.transition_operation(
-                    open_record->key, open_state, *cumulative);
-                if (!open_transition.accepted())
-                    break;
-            }
-            if (candidate.record_cancel_accepted() !=
-                    managed_trade::MutationStatus::applied ||
-                candidate.reconcile() != managed_trade::MutationStatus::applied)
-                break;
-            const auto transitioned = journal_.transition_operation(
-                *key, OperationState::cancelled);
-            if (!transitioned.accepted())
-                break;
-            state_ = std::move(candidate);
-            result.record = transitioned.record;
-            result.status = OwnerStepStatus::completed;
-            return result;
-        }
-        result.status = OwnerStepStatus::awaiting_reconciliation;
-        return result;
     }
-
-    if (cycle.status == OperationReconciliationStatus::confirmed)
-        result.status = OwnerStepStatus::awaiting_reconciliation;
+    if (candidate.record_cancel_accepted() !=
+            managed_trade::MutationStatus::applied ||
+        candidate.reconcile() != managed_trade::MutationStatus::applied)
+        return result;
+    const auto transitioned = journal_.transition_operation(
+        *key, OperationState::cancelled);
+    if (!transitioned.accepted())
+        return result;
+    state_ = std::move(candidate);
+    result.record = transitioned.record;
+    result.status = OwnerStepStatus::completed;
     return result;
 }
 

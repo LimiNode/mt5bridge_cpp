@@ -95,6 +95,27 @@ mt5bridge::ObservationBatch observation_batch(const mt5bridge::AccountKey &key,
     return batch;
 }
 
+/// \brief A worker for the right key but a foreign graph may normalize the journal,
+/// not settle the slice, cancel a remainder or overwrite confirmed exposure.
+template<class Settle>
+void reject_foreign_graph(mt5bridge::dispatch::ManagedTradeOwner &owner,
+                          mt5bridge::OperationJournal &journal,
+                          const mt5bridge::OperationKey &key, Settle settle) {
+    const mt5bridge::AccountKey foreign{"Other-Server", key.account.login};
+    FakeObservationProvider provider({observation_batch(foreign)});
+    mt5bridge::ObservationCoordinator coordinator(provider, foreign);
+    require(coordinator.refresh({}).sample.has_value(), "foreign graph setup");
+    mt5bridge::OperationReconciliationWorker worker(journal, key, coordinator, {});
+    const auto before = owner.state();
+    const auto result = settle(worker);
+    require(result.status == mt5bridge::dispatch::OwnerStepStatus::ambiguous &&
+                result.record && result.record->key == key && !worker.last_cycle() &&
+                owner.state().open_volume == before.open_volume &&
+                owner.state().pending_remainder_volume == before.pending_remainder_volume &&
+                owner.state().slice.state == before.slice.state,
+            "foreign graph mutated a managed settlement");
+}
+
 mt5bridge::ObservationBatch history_deals_batch(
     const mt5bridge::AccountKey &key, mt5bridge::ObservationWindow window,
     std::vector<Mt5DealSnapshot> deals) {
@@ -599,6 +620,8 @@ int main() {
                     owner.state().open_volume == 0,
                 "owner loop allowed unproven evidence to settle accepted operation");
 
+        reject_foreign_graph(owner, journal, *executed.key,
+            [&](auto &worker) { return owner.settle_reconciliation(worker); });
         mt5bridge::OperationReconciliationWorker settlement_worker(
             journal, *executed.key, coordinator, collection);
         const auto settled = owner.settle_reconciliation(settlement_worker);
@@ -1427,6 +1450,8 @@ int main() {
                     close_executed.key && close_owner.state().slice.kind ==
                         mt5bridge::managed_trade::OperationKind::close,
                 "close owner did not reach reconciliation");
+        reject_foreign_graph(close_owner, close_journal, *close_executed.key,
+            [&](auto &worker) { return close_owner.settle_close_reconciliation(worker); });
         mt5bridge::OperationReconciliationWorker close_worker(
             close_journal, *close_executed.key, close_coordinator, deal_collection);
         const auto close_inout =
@@ -1590,6 +1615,8 @@ int main() {
                     mt5bridge::dispatch::OwnerStepStatus::awaiting_reconciliation &&
                     cancel_executed.key,
                 "cancel owner did not reach reconciliation");
+        reject_foreign_graph(cancel_owner, cancel_journal, *cancel_executed.key,
+            [&](auto &worker) { return cancel_owner.settle_cancel_reconciliation(worker); });
         mt5bridge::OperationReconciliationWorker cancel_worker(
             cancel_journal, *cancel_executed.key, cancel_coordinator,
             cancel_collection);

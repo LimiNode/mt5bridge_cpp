@@ -491,7 +491,8 @@ public:
     /// \return True when the complete range is covered by post-baseline evidence.
     bool history_orders_covered(ObservationWindow window,
                                 std::uint64_t since_revision) const {
-        return coverage_covers(history_order_coverage_, window, since_revision);
+        return coverage_covers(history_order_coverage_, window,
+            [since_revision](std::uint64_t r) { return r > since_revision; });
     }
 
     /// \brief Tests whether history orders cover a range by one graph revision.
@@ -500,7 +501,8 @@ public:
     /// \return True when the complete range was covered no later than the revision.
     bool history_orders_covered_at(ObservationWindow window,
                                    std::uint64_t through_revision) const {
-        return coverage_covers_at(history_order_coverage_, window, through_revision);
+        return coverage_covers(history_order_coverage_, window,
+            [through_revision](std::uint64_t r) { return r <= through_revision; });
     }
 
     /// \brief Tests whether history deals cover a range after a baseline revision.
@@ -509,7 +511,8 @@ public:
     /// \return True when the complete range is covered by post-baseline evidence.
     bool history_deals_covered(ObservationWindow window,
                                std::uint64_t since_revision) const {
-        return coverage_covers(history_deal_coverage_, window, since_revision);
+        return coverage_covers(history_deal_coverage_, window,
+            [since_revision](std::uint64_t r) { return r > since_revision; });
     }
 
     /// \brief Tests whether history deals cover a range by one graph revision.
@@ -518,7 +521,8 @@ public:
     /// \return True when the complete range was covered no later than the revision.
     bool history_deals_covered_at(ObservationWindow window,
                                   std::uint64_t through_revision) const {
-        return coverage_covers_at(history_deal_coverage_, window, through_revision);
+        return coverage_covers(history_deal_coverage_, window,
+            [through_revision](std::uint64_t r) { return r <= through_revision; });
     }
 
     /// \brief Tests whether one complete history-deal window was accepted at
@@ -530,7 +534,8 @@ public:
     /// revision; older coverage cannot authorize later evidence.
     bool history_deals_covered_at_exact(ObservationWindow window,
                                         std::uint64_t revision) const {
-        return coverage_covers_exact(history_deal_coverage_, window, revision);
+        return coverage_covers(history_deal_coverage_, window,
+            [revision](std::uint64_t r) { return r == revision; });
     }
 
     /// \brief Finds active orders linked to a position identifier.
@@ -748,14 +753,15 @@ private:
         coverage->swap(merged);
     }
 
+    /// \brief Revision filters differ, but each must prove the same gapless inclusive union.
+    template<class AcceptRevision>
     static bool coverage_covers(const std::vector<ObservationCoverage> &coverage,
-                                ObservationWindow requested,
-                                std::uint64_t since_revision) {
+                                ObservationWindow requested, AcceptRevision accept) {
         if (!requested.valid())
             return false;
         std::vector<ObservationWindow> candidates;
         for (const auto &entry : coverage) {
-            if (entry.revision <= since_revision || !entry.window.valid() ||
+            if (!entry.valid() || !accept(entry.revision) ||
                 entry.window.to_msc < requested.from_msc ||
                 entry.window.from_msc > requested.to_msc)
                 continue;
@@ -773,55 +779,7 @@ private:
                 continue;
             if (candidate.from_msc > cursor)
                 return false;
-            if (candidate.to_msc >= requested.to_msc ||
-                candidate.to_msc == (std::numeric_limits<std::int64_t>::max)())
-                return true;
-            cursor = candidate.to_msc + 1;
-        }
-        return false;
-    }
-
-    static bool coverage_covers_at(const std::vector<ObservationCoverage> &coverage,
-                                   ObservationWindow requested,
-                                   std::uint64_t through_revision) {
-        return coverage_covers_revision(coverage, requested, through_revision, false);
-    }
-
-    static bool coverage_covers_exact(const std::vector<ObservationCoverage> &coverage,
-                                      ObservationWindow requested,
-                                      std::uint64_t exact_revision) {
-        return coverage_covers_revision(coverage, requested, exact_revision, true);
-    }
-
-    static bool coverage_covers_revision(const std::vector<ObservationCoverage> &coverage,
-                                         ObservationWindow requested,
-                                         std::uint64_t revision, bool exact) {
-        if (!requested.valid() || revision == 0)
-            return false;
-        std::vector<ObservationWindow> candidates;
-        for (const auto &entry : coverage) {
-            if (entry.revision == 0 ||
-                (exact ? entry.revision != revision : entry.revision > revision) ||
-                !entry.window.valid() ||
-                entry.window.to_msc < requested.from_msc ||
-                entry.window.from_msc > requested.to_msc)
-                continue;
-            candidates.push_back(entry.window);
-        }
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const ObservationWindow &left, const ObservationWindow &right) {
-                      if (left.from_msc != right.from_msc)
-                          return left.from_msc < right.from_msc;
-                      return left.to_msc < right.to_msc;
-                  });
-        std::int64_t cursor = requested.from_msc;
-        for (const auto &candidate : candidates) {
-            if (candidate.to_msc < cursor)
-                continue;
-            if (candidate.from_msc > cursor)
-                return false;
-            if (candidate.to_msc >= requested.to_msc ||
-                candidate.to_msc == (std::numeric_limits<std::int64_t>::max)())
+            if (candidate.to_msc >= requested.to_msc)
                 return true;
             cursor = candidate.to_msc + 1;
         }

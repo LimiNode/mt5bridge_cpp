@@ -29,6 +29,74 @@ std::vector<md::StreamTick> input(md::TickContinuity &c, std::vector<Mt5Tick> ti
     return c.accept(e);
 }
 
+/// \brief The terminal is shared: a range for a different symbol can reconnect it
+/// while a slow pump still has a pre-disconnect tick in the ring.
+void reconnect_between_pumps(mt5bridge::Client &owner) {
+    using namespace std::chrono_literals;
+    md::Feed feed(owner);
+    const auto h = feed.watch({"SLOWPUMP"}, {20, 1});
+    const auto until = std::chrono::steady_clock::now() + 8s;
+    const auto wait = [&](auto predicate) {
+        while (!predicate()) {
+            require(std::chrono::steady_clock::now() < until);
+            std::this_thread::sleep_for(10ms);
+        }
+    };
+    std::optional<md::TickContinuity> stream;
+    std::optional<Mt5SubscriptionEvent> status;
+    wait([&] {
+        feed.pump(16, [&](const auto &event) {
+            if (event.type == MT5_SUBSCRIPTION_STATUS)
+                status = event;
+            if (event.type == MT5_SUBSCRIPTION_TICK_BATCH) {
+                stream.emplace(h, 0, md::StreamCursor{"SLOWPUMP", {}}, event.ticks[0].time_msc,
+                               md::HistoryOptions{md::HistoryMode::recover});
+                stream->accept(status.value());
+                stream->accept(event);
+            }
+        });
+        return stream.has_value();
+    });
+    require(stream->repair(owner).size() == 1 && stream->continuous());
+    const auto t = stream->checkpoint().boundary.front().time_msc;
+    require(owner.copy_ticks_range("ADVANCE", t, t).size() == 1);
+    wait([&] { return feed.latest(h).instruments[0].source.history_lag_ms == MT5_HISTORY_HEAD_UNVERIFIED; });
+    Mt5FetchDiagnostics range{};
+    require(owner.copy_ticks_range("RESET", t, t, 0, &range).size() == 1 && range.reconnects == 1);
+    // A new subscriber can see the clean poll. The older member still owes
+    // its application a reset; repair() may be called before the next pump.
+    const auto late = feed.watch({"SLOWPUMP"}, {20, 1});
+    wait([&] {
+        return feed.latest(late).instruments[0].source.status == MT5_SUBSCRIPTION_READY;
+    });
+    feed.unwatch(late);
+    const auto d = feed.latest(h).instruments[0].source;
+    std::cout << "unacknowledged reset: status=" << d.status << " reconnects=" << d.reconnects << '\n';
+    require(d.status == MT5_SUBSCRIPTION_RECONNECTING && d.reconnects == 1 && d.history_lag_ms < 0);
+    int lost = 0, ready = 0, delivered = 0;
+    wait([&] {
+        feed.pump(1, [&](const auto &e) {
+            const auto rows = stream->accept(e);
+            if (e.type == MT5_SUBSCRIPTION_STATUS) {
+                lost += e.status == MT5_SUBSCRIPTION_RECONNECTING;
+                ready += e.status == MT5_SUBSCRIPTION_READY;
+            } else if (e.type == MT5_SUBSCRIPTION_TICK_BATCH) {
+                ++delivered;
+                std::cout << "backlog=" << delivered << " disconnect=" << lost << " ready=" << ready
+                          << " released=" << rows.size() << " continuous=" << stream->continuous() << '\n';
+                require(rows.empty() && !stream->continuous());
+                if (delivered == 1)
+                    require(!stream->request());
+            }
+        });
+        return delivered == 2;
+    });
+    require(lost == 1 && ready == 1);
+    const auto repaired = stream->repair(owner);
+    require(repaired.size() == 2 && repaired[0].tick.time_msc == t + 40 &&
+            repaired[1].tick.time_msc == t + 80 && stream->continuous());
+}
+
 /// \brief A successful history retry cannot join two terminal connections.
 void reconnect_during_history(mt5bridge::Client &owner, const char *symbol, bool success) {
     using namespace std::chrono_literals;
@@ -85,6 +153,7 @@ int wmain(int argc, wchar_t **argv) try {
     owner.initialize();
     reconnect_during_history(owner, "REPAIR", true);
     reconnect_during_history(owner, "EXHAUST", false);
+    reconnect_between_pumps(owner);
     owner.shutdown();
     using namespace mt5bridge::market;
     Mt5Tick a{}, b{}, c{}, d{};

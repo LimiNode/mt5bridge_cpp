@@ -201,6 +201,15 @@ Event sequence numbers are monotonic within a source for TICK_BATCH and GAP
 events, including inconsistency GAPs; a GAP uses the next sequence that can be
 produced, never the oldest retained ring entry. STATUS events have
 `sequence == 0` and are outside the data sequence.
+A terminal reset affects every active symbol, even when another query
+triggered it. A reader that missed the interruption receives RECONNECTING
+before its old backlog and READY only after a clean poll and draining that
+backlog. Several resets without intervening delivery may coalesce. Per-member
+diagnostics withhold READY across this boundary; `reconnects` counts successful
+terminal reinitializations since the physical source started. Even a failed
+attempt invalidates continuity. An epoch spanning a reset cannot commit
+forward or overlap rows. This detects bridge-initiated resets, not transparent
+changes at the broker.
 `MT5_SUBSCRIPTION_STOPPED` is reserved in ABI 7 and is not emitted by v1;
 shutdown invalidates the handle after joining the poller.
 The callback return value is a cancellation signal: a non-zero return consumes

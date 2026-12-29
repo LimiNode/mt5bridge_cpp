@@ -40,6 +40,9 @@ struct RealtimeSource {
     int64_t initial_from_msc = -1;
     std::chrono::steady_clock::time_point next_poll{};
     uint64_t next_sequence = 1;
+    const uint32_t initial_reconnects = terminal_reconnects();
+    uint64_t confirmed_epoch = terminal_epoch();
+    uint64_t epoch_start = 1;
     int64_t cursor_time_msc = -1;
     int64_t overlap_ms = 1000;
     mt5bridge::market::RealtimeLedger ledger;
@@ -53,6 +56,12 @@ struct RealtimeSource {
     uint64_t inconsistency_epoch = 0;
     int64_t recovery_from_msc = -1;
     int64_t recovery_to_msc = -1;
+
+    /// \brief A reset anywhere in the terminal invalidates the last clean poll.
+    Mt5SubscriptionStatus transport(uint64_t epoch) const {
+        return status == MT5_SUBSCRIPTION_FAILED || epoch == confirmed_epoch
+            ? status : MT5_SUBSCRIPTION_RECONNECTING;
+    }
 };
 /// \struct RealtimeMember
 /// \brief Logical subscriber cursor over a shared source ring.
@@ -66,16 +75,30 @@ struct RealtimeMember {
     uint64_t dropped_batches = 0;
     Mt5GapReason last_gap_reason = MT5_GAP_NONE;
     uint64_t delivered_inconsistency_epoch = 0;
+    uint64_t delivered_epoch = terminal_epoch();
     std::optional<Mt5Tick> latest;
+
+    /// \brief Preserve an interruption even if the poller recovered between pumps.
+    /// Old backlog is data, but cannot supply the live anchor after a reset.
+    Mt5SubscriptionStatus delivery_status(uint64_t epoch) const {
+        const auto status = source->transport(epoch);
+        if (status == MT5_SUBSCRIPTION_READY &&
+            (delivered_epoch != epoch || next_sequence < source->epoch_start))
+            return MT5_SUBSCRIPTION_RECONNECTING;
+        return status;
+    }
 
     /// \brief A shared head is not evidence that this reader received it.
     Mt5SubscriptionDiagnostics health() const {
         auto result = source->diagnostics;
+        const auto epoch = terminal_epoch();
+        result.status = delivery_status(epoch);
+        result.reconnects = terminal_reconnects() - source->initial_reconnects;
         result.history_lag_ms = source->clock.lag();
         if (result.history_lag_ms >= 0) {
             if (!latest)
                 result.history_lag_ms = MT5_HISTORY_NO_TICK;
-            else if (next_sequence < source->next_sequence ||
+            else if (result.status != MT5_SUBSCRIPTION_READY || next_sequence < source->next_sequence ||
                      delivered_inconsistency_epoch < source->inconsistency_epoch ||
                      !source->clock.matches(*latest))
                 result.history_lag_ms = MT5_HISTORY_HEAD_UNVERIFIED;
@@ -115,7 +138,6 @@ struct RealtimePageRead {
     int error_code = 1;
     bool ok = false;
     bool fatal = false;
-    bool reconnected = false;
 };
 
 /// \brief Reads one realtime page under one short market-data admission.
@@ -148,8 +170,8 @@ RealtimePageRead read_realtime_page(const std::string &symbol, int64_t from_msc,
     if (!ticks || ticks.get() == Py_None) {
         PyErr_Clear();
         result.error_code = mt5_last_error_code(mt5.get());
-        if (is_ipc_error(result.error_code) && reinitialize_terminal(mt5.get()))
-            result.reconnected = true;
+        if (is_ipc_error(result.error_code))
+            reinitialize_terminal(mt5.get());
         return result;
     }
     if (!copy_ticks_array(ticks.get(), &result.values)) {
@@ -159,8 +181,8 @@ RealtimePageRead read_realtime_page(const std::string &symbol, int64_t from_msc,
         return result;
     }
     result.error_code = mt5_last_error_code(mt5.get());
-    if (is_ipc_error(result.error_code) && reinitialize_terminal(mt5.get()))
-        result.reconnected = true;
+    if (is_ipc_error(result.error_code))
+        reinitialize_terminal(mt5.get());
     result.ok = true;
     return result;
 }
@@ -187,7 +209,6 @@ struct RealtimePass {
     int error = 0;
     bool complete = false;
     bool fatal = false;
-    bool reconnected = false;
     bool exhausted = false;
 };
 
@@ -202,7 +223,6 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
         const auto count = static_cast<int>(std::min<std::size_t>(
             page_size + pass.boundary.size(), std::numeric_limits<int>::max()));
         auto read = read_realtime_page(symbol, from, count, flags);
-        pass.reconnected = pass.reconnected || read.reconnected;
         pass.error = read.error_code == 1 ? 0 : read.error_code;
         if (!read.ok || is_transient_read_error(read.error_code)) {
             pass.fatal = read.fatal;
@@ -325,13 +345,13 @@ void realtime_poller() try {
             const int64_t overlap_from = std::max<int64_t>(
                 source->initial_from_msc, std::max(source->ledger.retained_from, now_msc - overlap_ms));
             const uint32_t page_size = std::max<uint32_t>(1024u, max_batch);
+            const auto epoch = terminal_epoch();
             auto forward = read_pass(symbol, flags, first, now_msc, page_size, boundary_snapshot);
             const auto tail = read_pass(symbol, flags, overlap_from, now_msc, page_size, {});
             // Only the ledger spends publication credit, and only on a clean pair of reads.
-            const bool partial = !forward.complete || !tail.complete;
-            const bool reconnected = forward.reconnected || tail.reconnected;
             const bool budget_exhausted = forward.exhausted || tail.exhausted;
-            const auto head = partial ? std::optional<Mt5Tick>{} : read_tick_head(symbol);
+            const auto head = forward.complete && tail.complete ? read_tick_head(symbol) : std::optional<Mt5Tick>{};
+            const bool partial = !forward.complete || !tail.complete || terminal_epoch() != epoch;
             const auto after = mt5bridge::market::ClockSample::now();
             mt5bridge::market::RealtimeLedger::Update update;
             if (budget_exhausted) {
@@ -352,8 +372,6 @@ void realtime_poller() try {
                 continue;
             source->diagnostics.poll_duration_us = duration_us;
             source->diagnostics.last_mt5_error = tail.error ? tail.error : forward.error;
-            if (reconnected)
-                ++source->diagnostics.reconnects;
             const bool rewrite = update.gap_from >= 0;
             if (rewrite) {
                 ++source->diagnostics.history_rewrites;
@@ -368,7 +386,6 @@ void realtime_poller() try {
                                   std::max(forward.newest_seen, tail.newest_seen), after);
             if (forward.fatal || tail.fatal || update.saturated || budget_exhausted) {
                 source->status = MT5_SUBSCRIPTION_FAILED;
-                source->diagnostics.status = source->status;
                 source->retry_at = std::chrono::steady_clock::time_point{};
                 continue;
             }
@@ -376,7 +393,6 @@ void realtime_poller() try {
                 ++source->consecutive_failures;
                 source->diagnostics.consecutive_failures = source->consecutive_failures;
                 source->status = MT5_SUBSCRIPTION_RECONNECTING;
-                source->diagnostics.status = source->status;
                 const uint32_t shift = std::min<uint32_t>(source->consecutive_failures, 5u);
                 source->retry_at = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(std::min<uint32_t>(5000u, 100u << shift));
@@ -386,7 +402,11 @@ void realtime_poller() try {
             source->diagnostics.consecutive_failures = 0;
             source->retry_at = std::chrono::steady_clock::time_point{};
             source->status = MT5_SUBSCRIPTION_READY;
-            source->diagnostics.status = source->status;
+            const bool reconnected = source->confirmed_epoch != epoch;
+            if (reconnected) {
+                source->confirmed_epoch = epoch;
+                source->epoch_start = source->next_sequence;
+            }
             if (!fresh.empty()) {
                 const bool grow_overlap = reconnected || rewrite ||
                     source->clock.lag(after) > source->overlap_ms;
@@ -417,10 +437,8 @@ void realtime_poller() try {
     }
 } catch (...) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    for (auto &entry : g_realtime_sources) {
+    for (auto &entry : g_realtime_sources)
         entry.second->status = MT5_SUBSCRIPTION_FAILED;
-        entry.second->diagnostics.status = MT5_SUBSCRIPTION_FAILED;
-    }
 }
 
 } // namespace
@@ -699,10 +717,13 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
                         (subscription.member_cursor + member_offset) % member_count;
                     auto &member = subscription.members[member_index];
                     auto &source = member.source;
-                    if (member.delivered_status != source->status) {
-                        member.delivered_status = source->status;
+                    const auto epoch = terminal_epoch();
+                    const auto status = member.delivery_status(epoch);
+                    member.delivered_epoch = epoch;
+                    if (member.delivered_status != status) {
+                        member.delivered_status = status;
                         event.type = MT5_SUBSCRIPTION_STATUS;
-                        event.status = source->status;
+                        event.status = status;
                         event.handle = subscription.handle;
                         event.source_index = static_cast<uint32_t>(member_index);
                         found = true;
@@ -712,7 +733,7 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
                     }
                     if (member.delivered_inconsistency_epoch < source->inconsistency_epoch) {
                         event.type = MT5_SUBSCRIPTION_GAP;
-                        event.status = source->status;
+                        event.status = status;
                         event.handle = subscription.handle;
                         event.source_index = static_cast<uint32_t>(member_index);
                         event.sequence = member.next_sequence;
@@ -742,7 +763,7 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
                         std::min<std::size_t>(member.capacity, source->ring.size());
                     if (member.next_sequence < oldest) {
                         event.type = MT5_SUBSCRIPTION_GAP;
-                        event.status = source->status;
+                        event.status = status;
                         event.handle = subscription.handle;
                         event.source_index = static_cast<uint32_t>(member_index);
                         event.sequence = oldest;
@@ -761,7 +782,7 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
                             continue;
                         tick_copy = batch.ticks;
                         event.type = MT5_SUBSCRIPTION_TICK_BATCH;
-                        event.status = source->status;
+                        event.status = status;
                         event.handle = subscription.handle;
                         event.source_index = static_cast<uint32_t>(member_index);
                         event.sequence = batch.sequence;

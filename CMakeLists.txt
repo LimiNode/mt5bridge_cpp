@@ -334,6 +334,28 @@ if(BUILD_TESTING)
                           mt5bridge::client mt5bridge::journal)
     add_test(NAME mt5bridge_header_umbrellas
              COMMAND mt5bridge_header_umbrellas_test)
+    # Compile each installed entry on its own. No private include directories,
+    # unity build or umbrella prefix may supply a missing dependency.
+    file(GLOB_RECURSE sdk_headers CONFIGURE_DEPENDS RELATIVE "${PROJECT_SOURCE_DIR}/include"
+         "include/*.h" "include/*.hpp")
+    add_library(mt5bridge_isolated_headers OBJECT)
+    target_link_libraries(mt5bridge_isolated_headers PRIVATE mt5bridge::client)
+    set_target_properties(mt5bridge_isolated_headers PROPERTIES UNITY_BUILD OFF)
+    foreach(header IN LISTS sdk_headers)
+        string(REPLACE "/" "_" probe "${header}")
+        set(stem "${CMAKE_CURRENT_BINARY_DIR}/probes/${probe}")
+        file(GENERATE OUTPUT "${stem}.cpp" CONTENT "#include <${header}>\n")
+        target_sources(mt5bridge_isolated_headers PRIVATE "${stem}.cpp")
+        if(header MATCHES "[.]h$")
+            file(GENERATE OUTPUT "${stem}.c" CONTENT "#include <${header}>\n")
+            target_sources(mt5bridge_isolated_headers PRIVATE "${stem}.c")
+        endif()
+    endforeach()
+    if(MSVC)
+        target_compile_options(mt5bridge_isolated_headers PRIVATE /W4 /WX
+            $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
+    endif()
+
     add_executable(mt5bridge_header_self_containment_test
                    tests/header_self_containment_main.cpp
                    tests/header_self_containment_market_common.c

@@ -3,7 +3,7 @@
 /// \file dispatch/admission.hpp
 /// \brief Defines the durable pre-side-effect dispatch admission contract.
 
-#include "journal.hpp"
+#include "operation_journal.hpp"
 
 namespace mt5bridge {
 

@@ -3,6 +3,9 @@
 
 #include <mt5bridge/dispatch/journal.hpp>
 
+// Older clients obtained the complete admission contract from this path alone.
+static_assert(sizeof(mt5bridge::OperationJournal) && sizeof(mt5bridge::DispatchAdmissionBarrier));
+
 extern "C" int mt5bridge_probe_dispatch_journal_header() {
     return 0;
 }

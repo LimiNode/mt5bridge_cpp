@@ -26,6 +26,7 @@ remain self-contained and none pulls in the heavy runtime.
   A shared source cannot certify a quote for a reader still behind its head.
   The C++ market Feed owns the only Client queue reader for its lifetime.
   Preserve raw access outside that claim and never send exceptions across C.
+  A completed history read that reconnected is not a continuous live overlap.
 - `trade/*.h` contains typed account, symbol, order-check, order, position, and
   deal PODs. Use `known_fields` masks to distinguish an absent MT5 field from
   a valid zero; never infer trading permissions from a related enum.

@@ -2,6 +2,9 @@
 /// \brief Exact overlap multiplicities, repair limits, restart and response fencing.
 
 #include <mt5bridge/market/continuity.hpp>
+#include <mt5bridge/market/feed.hpp>
+
+#include <iostream>
 
 namespace md = mt5bridge::market;
 
@@ -25,10 +28,64 @@ std::vector<md::StreamTick> input(md::TickContinuity &c, std::vector<Mt5Tick> ti
     e.gap_reason = gap;
     return c.accept(e);
 }
+
+/// \brief A successful history retry cannot join two terminal connections.
+void reconnect_during_history(mt5bridge::Client &owner, const char *symbol, bool success) {
+    using namespace std::chrono_literals;
+    md::Feed feed(owner);
+    const auto h = feed.watch({symbol}, {25});
+    std::optional<md::TickContinuity> stream;
+    std::optional<Mt5SubscriptionEvent> status;
+    const auto until = std::chrono::steady_clock::now() + 5s;
+    const auto pump = [&] {
+        require(std::chrono::steady_clock::now() < until);
+        std::this_thread::sleep_for(10ms);
+        feed.pump(16, [&](const Mt5SubscriptionEvent &event) {
+            if (event.type == MT5_SUBSCRIPTION_STATUS)
+                status = event;
+            if (event.type == MT5_SUBSCRIPTION_TICK_BATCH && !stream) {
+                stream.emplace(h, 0, md::StreamCursor{symbol, {}},
+                               event.ticks[0].time_msc - 40, md::HistoryOptions{md::HistoryMode::recover});
+                stream->accept(status.value());
+            }
+            if (stream)
+                require(stream->accept(event).empty());
+        });
+    };
+    while (!stream)
+        pump();
+    const auto rejected = stream->repair(owner);
+    Mt5FetchDiagnostics d{};
+    require(owner.last_fetch_diagnostics(&d) && bool(d.complete) == success && d.reconnects > 0);
+    std::cout << "history: reconnects=" << d.reconnects << " complete=" << int(d.complete)
+              << " published=" << rejected.size() << " continuous=" << stream->continuous() << '\n';
+    require(rejected.empty() && stream->reason() == md::StreamReason::transport &&
+            !stream->continuous() && !stream->request() && stream->checkpoint().boundary.empty());
+    for (;;) {
+        pump();
+        const auto repaired = stream->repair(owner);
+        if (repaired.empty()) {
+            require(!stream->continuous());
+            continue;
+        }
+        require(stream->continuous() && repaired.size() == 3 && repaired[0].origin == md::TickOrigin::history &&
+                repaired[1].origin == md::TickOrigin::overlap &&
+                repaired[2].origin == md::TickOrigin::overlap);
+        break;
+    }
+    feed.unwatch(h);
+}
 } // namespace
 
-/// \brief Deterministic host-side recovery contracts, independent of IPC timing.
-int main() {
+/// \brief Verify actual IPC retry fencing and deterministic host-side recovery contracts.
+int wmain(int argc, wchar_t **argv) try {
+    if (argc != 2)
+        return 2;
+    mt5bridge::Client owner(argv[1]);
+    owner.initialize();
+    reconnect_during_history(owner, "REPAIR", true);
+    reconnect_during_history(owner, "EXHAUST", false);
+    owner.shutdown();
     using namespace mt5bridge::market;
     Mt5Tick a{}, b{}, c{}, d{};
     a.time_msc = 10;
@@ -116,4 +173,8 @@ int main() {
     input(once, {b});
     once.complete(once.request().value(), {b}, true);
     require(!once.request() && once.reason() == StreamReason::exhausted);
+    return 0;
+} catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }

@@ -552,6 +552,10 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         cls.event_callback_type = ctypes.CFUNCTYPE(c_int, POINTER(Mt5SubscriptionEvent), c_void_p)
         cls.module.mt5bridge_process_events.argtypes = [c_size_t, cls.event_callback_type, c_void_p]
         cls.module.mt5bridge_process_events.restype = c_int
+        cls.module.mt5bridge_subscription_diagnostics.argtypes = [
+            Mt5SubscriptionHandle, POINTER(Mt5SubscriptionDiagnostics)
+        ]
+        cls.module.mt5bridge_subscription_diagnostics.restype = c_int
         cls.module.mt5bridge_subscription_source_diagnostics.argtypes = [
             Mt5SubscriptionHandle, c_uint32, POINTER(Mt5SubscriptionDiagnostics)
         ]

@@ -53,13 +53,6 @@ struct RealtimeSource {
     uint64_t inconsistency_epoch = 0;
     int64_t recovery_from_msc = -1;
     int64_t recovery_to_msc = -1;
-
-    /// \brief Compute age at the actual diagnostic read, including between polls.
-    Mt5SubscriptionDiagnostics health() const {
-        auto result = diagnostics;
-        result.history_lag_ms = clock.lag();
-        return result;
-    }
 };
 /// \struct RealtimeMember
 /// \brief Logical subscriber cursor over a shared source ring.
@@ -73,6 +66,22 @@ struct RealtimeMember {
     uint64_t dropped_batches = 0;
     Mt5GapReason last_gap_reason = MT5_GAP_NONE;
     uint64_t delivered_inconsistency_epoch = 0;
+    std::optional<Mt5Tick> latest;
+
+    /// \brief A shared head is not evidence that this reader received it.
+    Mt5SubscriptionDiagnostics health() const {
+        auto result = source->diagnostics;
+        result.history_lag_ms = source->clock.lag();
+        if (result.history_lag_ms >= 0) {
+            if (!latest)
+                result.history_lag_ms = MT5_HISTORY_NO_TICK;
+            else if (next_sequence < source->next_sequence ||
+                     delivered_inconsistency_epoch < source->inconsistency_epoch ||
+                     !source->clock.matches(*latest))
+                result.history_lag_ms = MT5_HISTORY_HEAD_UNVERIFIED;
+        }
+        return result;
+    }
 };
 
 /// \struct RealtimeSubscription
@@ -759,6 +768,8 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
                         event.ticks = tick_copy.data();
                         event.count = tick_copy.size();
                         member.next_sequence = batch.sequence + 1;
+                        if (!member.latest || tick_copy.back().time_msc >= member.latest->time_msc)
+                            member.latest = tick_copy.back();
                         found = true;
                         subscription.member_cursor = (member_index + 1) % member_count;
                         g_rr_cursor = (index + 1) % subscription_count;
@@ -808,7 +819,7 @@ MT5BRIDGE_EXPORT int mt5bridge_subscription_diagnostics(
         set_error("subscription has no sources");
         return -1;
     }
-    *diagnostics = it->second.members.front().source->health();
+    *diagnostics = it->second.members.front().health();
     return 0;
 } catch (...) {
     set_current_exception_error();
@@ -824,7 +835,7 @@ MT5BRIDGE_EXPORT int mt5bridge_subscription_source_diagnostics(
     const auto it = g_realtime_subscriptions.find(handle.id);
     if (it == g_realtime_subscriptions.end()) { set_error("unknown subscription handle"); return -1; }
     if (source_index >= it->second.members.size()) { set_error("source index out of range"); return -1; }
-    *diagnostics = it->second.members[source_index].source->health();
+    *diagnostics = it->second.members[source_index].health();
     return 0;
 } catch (...) {
     set_current_exception_error();

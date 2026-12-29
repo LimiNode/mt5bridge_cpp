@@ -319,13 +319,16 @@ signed `history_lag_ms` in fresh per-source diagnostics. ABI 8 retains the
 same POD size. Never cast this value to unsigned or compare only to an upper
 age bound. Rebuild consumers that assumed zero for empty history.
 
-* `MT5_HISTORY_NO_TICK` (-1): no delivered row for this physical source.
+* `MT5_HISTORY_NO_TICK` (-1): no delivered row for this reader, even if a
+  shared source already has a quote.
 * `MT5_HISTORY_CLOCK_UNCERTAIN` (-2): a source timestamp exceeded even the
   IPC completion time, or UTC stepped relative to monotonic time. Recreate
   the physical source after resolving a local clock step. There is no
   server offset correction. A tick inside IPC waits for the next horizon.
 * `MT5_HISTORY_HEAD_UNVERIFIED` (-3): no valid `symbol_info_tick`, an
-  unmatched payload (including a filtered stream), or a newer unseen row.
+  unmatched payload (including a filtered stream), or a pending batch or
+  source rewrite for this reader. Drain and sample again. Equal timestamps
+  alone do not prove that the reader has seen the matched head.
 * Otherwise, age of the latest matched full payload, reevaluated on every
   diagnostic call even outside the overlap. Still require recent local
   delivery, no unrepaired GAP and a running source. Check known prices; no

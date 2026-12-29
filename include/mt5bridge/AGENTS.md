@@ -23,6 +23,7 @@ remain self-contained and none pulls in the heavy runtime.
   C callbacks. Keep it free of STL, exceptions, and Python/JSON dependencies.
   READY indicates transport only. Treat negative history_lag_ms as a reason,
   not an age; keep source time separate from local monotonic receipt.
+  A shared source cannot certify a quote for a reader still behind its head.
   The C++ market Feed owns the only Client queue reader for its lifetime.
   Preserve raw access outside that claim and never send exceptions across C.
 - `trade/*.h` contains typed account, symbol, order-check, order, position, and

@@ -75,7 +75,12 @@ int wmain(int argc, wchar_t **argv) try {
                feed.latest(tiny).instruments[0].gap;
     });
     feed.refresh_account(peer);
-    const auto copy = feed.latest(peer);
+    md::GroupSnapshot copy;
+    until([&] {
+        feed.pump();
+        copy = feed.latest(peer);
+        return copy.ready({1000, 1000, {0}});
+    });
     require(!copy.ready({1000, 1000}) && copy.ready({1000, 1000, {0}}), "uncertain clock");
     require(copy.instruments[1].source.history_lag_ms == MT5_HISTORY_CLOCK_UNCERTAIN, "ahead");
     const auto &good = copy.instruments[0].permissions;

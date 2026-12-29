@@ -13,6 +13,79 @@ class ClockTests(unittest.TestCase):
         rt.FakeMt5RuntimeTests.setUpClass()
         cls.dll = rt.FakeMt5RuntimeTests.module
 
+    def test_only_a_caught_up_member_may_use_a_matched_head(self):
+        fake = rt.fake_module([])
+        times = []
+        size = 0
+        reads = 0
+
+        def fetch(symbol, when, count, flags):
+            nonlocal reads
+            lower = round(when.timestamp() * 1000)
+            if not times:
+                # Both prices have the same timestamp: comparing ages alone
+                # cannot tell which logical reader has seen the new payload.
+                times.append(lower)
+            rows = rt.page(times[0], size)
+            rows["time_msc"] = times[0]
+            rows["bid"] += rows["volume"] * .001
+            fake.last = (1, "success")
+            if size:
+                fake.symbol_info_tick = lambda _: {k: rows[-1][k].item() for k in rows.dtype.names}
+                reads += 1
+            return rows[rows["time_msc"] >= lower][:count].copy()
+
+        fake.copy_ticks_from = fetch
+        sys.modules["MetaTrader5"] = fake
+        self.addCleanup(sys.modules.pop, "MetaTrader5", None)
+        self.assertEqual(self.dll.mt5bridge_initialize(None), 0)
+        self.addCleanup(self.dll.mt5bridge_shutdown)
+        src = rt.Mt5TickSourceRequest(b"PAIR", 0, 0)
+        req = rt.Mt5SubscriptionRequest(c.pointer(src), 1, 25, 1, 16, 0, 0, (0, 0))
+        handles = [rt.Mt5SubscriptionHandle(), rt.Mt5SubscriptionHandle()]
+        for h in handles:
+            self.assertEqual(self.dll.mt5bridge_subscribe_ticks(c.byref(req), c.byref(h)), 0)
+            self.addCleanup(self.dll.mt5bridge_unsubscribe, h)
+
+        def age(h):
+            d = rt.Mt5SubscriptionDiagnostics()
+            self.assertEqual(self.dll.mt5bridge_subscription_diagnostics(h, c.byref(d)), 0)
+            indexed = rt.Mt5SubscriptionDiagnostics()
+            self.assertEqual(self.dll.mt5bridge_subscription_source_diagnostics(h, 0, c.byref(indexed)), 0)
+            self.assertEqual(d.history_lag_ms < 0, indexed.history_lag_ms < 0)
+            return d.history_lag_ms
+
+        seen = []
+
+        @rt.FakeMt5RuntimeTests.event_callback_type
+        def event(p, _):
+            if p.contents.type == rt.MT5_SUBSCRIPTION_TICK_BATCH:
+                seen.append(p.contents.handle.id)
+            return 0
+
+        for size in (1, 2):
+            previous = reads
+            deadline = time.monotonic() + 5
+            while reads < previous + 6 and time.monotonic() < deadline:
+                time.sleep(.005)
+            self.assertGreaterEqual(reads, previous + 6)
+            if size == 2:
+                self.assertEqual([age(h) for h in handles], [-3, -3])
+                self.assertEqual(self.dll.mt5bridge_process_events(1, event, None), 1)
+                for h in handles:
+                    self.assertEqual(age(h) >= 0, h.id == seen[-1])
+            self.assertGreaterEqual(self.dll.mt5bridge_process_events(32, event, None), 0)
+            for h in handles:
+                self.assertEqual(seen.count(h.id), size)
+                self.assertGreaterEqual(age(h), 0)
+
+        late = rt.Mt5SubscriptionHandle()
+        self.assertEqual(self.dll.mt5bridge_subscribe_ticks(c.byref(req), c.byref(late)), 0)
+        self.addCleanup(self.dll.mt5bridge_unsubscribe, late)
+        self.assertGreaterEqual(self.dll.mt5bridge_process_events(32, event, None), 0)
+        self.assertEqual(age(late), -1)
+        self.assertNotIn(late.id, seen)
+
     def test_age_clock_and_head_are_independent(self):
         names = "EMPTY QUIET MIXED AHEAD BEHIND IPC STALE SAME PRICE".split()
         fake = rt.fake_module([])

@@ -206,6 +206,19 @@ int main() {
                     !graph.history_deals_covered({1000, 2500}, 3) &&
                     !graph.history_deals_covered({1500, 2500}, 4),
                 "history coverage freshness proof is incorrect");
+        // The two overlapping observations cover the full range together,
+        // but neither exact revision can stand for their union.
+        require(graph.history_deals_covered({1000, 2500}, 0) &&
+                    !graph.history_deals_covered({1000, 2500}, 1) &&
+                    !graph.history_deals_covered_at({1000, 2500}, 3) &&
+                    graph.history_deals_covered_at({1000, 2500}, 4) &&
+                    !graph.history_deals_covered_at_exact({1000, 2500}, 4) &&
+                    graph.history_deals_covered_at_exact({1500, 2500}, 4) &&
+                    !graph.history_deals_covered_at_exact({1500, 2000}, 0) &&
+                    !graph.history_orders_covered_at({1000, 2000}, 0) &&
+                    graph.history_orders_covered_at({1000, 2000}, 1) &&
+                    !graph.history_orders_covered({1000, 2000}, 1),
+                "after, through and exact revisions shared coverage");
 
         mt5bridge::ObservationBatch positive_only;
         positive_only.account = key;

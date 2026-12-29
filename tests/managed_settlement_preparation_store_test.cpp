@@ -1,7 +1,7 @@
 /// \file managed_settlement_preparation_store_test.cpp
 /// \brief Exercises durable staged settlement preparation and restart finalization.
 
-#include "managed_deal_settlement_producer.hpp"
+#include "dispatch/managed_deal_settlement_producer.hpp"
 
 #include <mt5bridge/dispatch/file_managed_allocation_store.hpp>
 #include <mt5bridge/dispatch/file_managed_deal_settlement_store.hpp>
@@ -9,7 +9,7 @@
 #include <mt5bridge/dispatch/file_managed_settlement_preparation_store.hpp>
 #include <mt5bridge/dispatch/managed_staged_allocation_admission.hpp>
 
-#include "file_store_support.hpp"
+#include "dispatch/file_store_support.hpp"
 #include "support/memory_journal_store.hpp"
 
 #include <algorithm>

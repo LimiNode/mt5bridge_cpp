@@ -3,7 +3,7 @@
 
 #include "managed_session.hpp"
 #if defined(MT5BRIDGE_INTERNAL_TESTING)
-#include "file_journal_store_test_support.hpp"
+#include "dispatch/file_journal_store_test_support.hpp"
 #include "managed_execution_trace.hpp"
 #endif
 

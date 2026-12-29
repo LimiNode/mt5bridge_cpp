@@ -4,8 +4,8 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
-#include "file_journal_store_test_support.hpp"
-#include "managed_session.hpp"
+#include "dispatch/file_journal_store_test_support.hpp"
+#include "trade/managed_session.hpp"
 
 #include <mt5bridge/abi.h>
 

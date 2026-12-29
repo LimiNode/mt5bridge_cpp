@@ -1,7 +1,7 @@
 /// \file managed_deal_settlement_store_test.cpp
 /// \brief Exercises immutable per-deal facts and cumulative settlement frontiers.
 
-#include "managed_deal_settlement_producer.hpp"
+#include "dispatch/managed_deal_settlement_producer.hpp"
 
 #include <mt5bridge.hpp>
 

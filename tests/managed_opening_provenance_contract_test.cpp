@@ -1,7 +1,7 @@
 /// \file managed_opening_provenance_contract_test.cpp
 /// \brief Verifies the C3A opening-provenance trust boundary.
 
-#include "managed_opening_provenance_contract.hpp"
+#include "dispatch/managed_opening_provenance_contract.hpp"
 
 #include <cstdint>
 #include <iostream>

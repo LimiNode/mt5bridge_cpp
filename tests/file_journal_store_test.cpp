@@ -2,7 +2,7 @@
 /// \brief Exercises the Windows-backed durable journal store.
 
 #include <mt5bridge.hpp>
-#include "file_store_support.hpp"
+#include "dispatch/file_store_support.hpp"
 
 #include <cstdlib>
 #include <cstdint>

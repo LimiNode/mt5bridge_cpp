@@ -1,8 +1,8 @@
 /// \file managed_opening_allocation_store_test.cpp
 /// \brief Verifies durable source-derived OPEN allocation frontiers.
 
-#include "managed_opening_allocation.hpp"
-#include "managed_opening_source_verifier.hpp"
+#include "dispatch/managed_opening_allocation.hpp"
+#include "dispatch/managed_opening_source_verifier.hpp"
 
 #include <mt5bridge/dispatch/file_journal_store.hpp>
 

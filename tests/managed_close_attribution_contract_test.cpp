@@ -1,7 +1,7 @@
 /// \file managed_close_attribution_contract_test.cpp
 /// \brief Exercises the fail-closed C3 managed-attribution prerequisite.
 
-#include "managed_close_attribution_contract.hpp"
+#include "dispatch/managed_close_attribution_contract.hpp"
 
 #include <mt5bridge/reconciliation/engine.hpp>
 

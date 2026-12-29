@@ -1,8 +1,8 @@
 /// \file managed_trade_python_negative_test.cpp
 /// \brief Exercises fail-closed Python-backed owner boundaries.
 
-#include "managed_trade_owner.hpp"
-#include "python_dispatch_transport.hpp"
+#include "dispatch/managed_trade_owner.hpp"
+#include "trade/python_dispatch_transport.hpp"
 
 #include <mt5bridge/dispatch/file_journal_store.hpp>
 #include <mt5bridge/reconciliation/engine.hpp>

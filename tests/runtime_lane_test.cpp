@@ -1,7 +1,7 @@
 /// \file runtime_lane_test.cpp
 /// \brief Tests bounded priority and starvation protection for runtime lanes.
 
-#include "runtime_lane.hpp"
+#include "runtime/runtime_lane.hpp"
 
 #include <condition_variable>
 #include <iostream>

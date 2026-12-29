@@ -49,7 +49,7 @@ target_include_directories(mt5bridge_journal PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
 target_include_directories(mt5bridge_journal PRIVATE
-    ${PROJECT_SOURCE_DIR}/src/dispatch)
+    ${PROJECT_SOURCE_DIR}/src)
 if(WIN32)
     target_link_libraries(mt5bridge_journal PUBLIC bcrypt)
 endif()
@@ -63,14 +63,14 @@ add_library(mt5bridge_one_shot_backend STATIC
             src/dispatch/one_shot_backend.cpp)
 target_include_directories(mt5bridge_one_shot_backend PRIVATE
                            ${PROJECT_SOURCE_DIR}/include
-                           ${PROJECT_SOURCE_DIR}/src/dispatch)
+                           ${PROJECT_SOURCE_DIR}/src)
 add_library(mt5bridge::one_shot_backend ALIAS mt5bridge_one_shot_backend)
 
 # Private runtime admission lanes keep trade-critical calls from waiting
 # behind an unbounded queue of market-data work without changing the public ABI.
 add_library(mt5bridge_runtime_lane STATIC src/runtime/runtime_lane.cpp)
 target_include_directories(mt5bridge_runtime_lane PRIVATE
-                           ${PROJECT_SOURCE_DIR}/src/runtime)
+                           ${PROJECT_SOURCE_DIR}/src)
 add_library(mt5bridge::runtime_lane ALIAS mt5bridge_runtime_lane)
 
 # Private logical managed-trade state stays separate from the public SDK and
@@ -78,7 +78,7 @@ add_library(mt5bridge::runtime_lane ALIAS mt5bridge_runtime_lane)
 # performs no broker or interpreter calls.
 add_library(mt5bridge_managed_trade STATIC src/trade/managed_trade.cpp)
 target_include_directories(mt5bridge_managed_trade PRIVATE
-                           ${PROJECT_SOURCE_DIR}/src/trade)
+                           ${PROJECT_SOURCE_DIR}/src)
 add_library(mt5bridge::managed_trade ALIAS mt5bridge_managed_trade)
 
 # Private owner-loop orchestration composes managed logical state with the
@@ -89,8 +89,7 @@ add_library(mt5bridge_managed_trade_owner STATIC
             src/dispatch/managed_trade_owner.cpp)
 target_include_directories(mt5bridge_managed_trade_owner PRIVATE
                            ${PROJECT_SOURCE_DIR}/include
-                           ${PROJECT_SOURCE_DIR}/src/dispatch
-                           ${PROJECT_SOURCE_DIR}/src/trade)
+                           ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(mt5bridge_managed_trade_owner PRIVATE
                       mt5bridge::managed_trade mt5bridge::journal
                       mt5bridge::one_shot_backend)
@@ -102,7 +101,7 @@ add_library(mt5bridge_private_owner_loop STATIC
             src/dispatch/private_owner_loop.cpp)
 target_include_directories(mt5bridge_private_owner_loop PRIVATE
                            ${PROJECT_SOURCE_DIR}/include
-                           ${PROJECT_SOURCE_DIR}/src/dispatch)
+                           ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(mt5bridge_private_owner_loop PRIVATE mt5bridge::journal)
 add_library(mt5bridge::private_owner_loop ALIAS mt5bridge_private_owner_loop)
 
@@ -111,8 +110,7 @@ add_library(mt5bridge_private_trade_manager STATIC
             src/dispatch/private_trade_manager.cpp)
 target_include_directories(mt5bridge_private_trade_manager PRIVATE
                            ${PROJECT_SOURCE_DIR}/include
-                           ${PROJECT_SOURCE_DIR}/src/dispatch
-                           ${PROJECT_SOURCE_DIR}/src/trade)
+                           ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(mt5bridge_private_trade_manager PRIVATE
                       mt5bridge::managed_trade_owner
                       mt5bridge::private_owner_loop)
@@ -122,7 +120,7 @@ add_library(mt5bridge::private_trade_manager ALIAS mt5bridge_private_trade_manag
 add_library(mt5bridge_typed_managed_open_validation STATIC
             src/dispatch/typed_managed_open_validation.cpp)
 target_include_directories(mt5bridge_typed_managed_open_validation PRIVATE
-                           ${PROJECT_SOURCE_DIR}/src/dispatch)
+                           ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(mt5bridge_typed_managed_open_validation PRIVATE mt5bridge::client)
 
 if(BUILD_TESTING)
@@ -180,7 +178,7 @@ if(BUILD_TESTING)
     add_executable(mt5bridge_file_journal_store_test
                    tests/file_journal_store_test.cpp)
     target_include_directories(mt5bridge_file_journal_store_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_file_journal_store_test PRIVATE
                           mt5bridge::client mt5bridge::journal)
     add_test(NAME mt5bridge_file_journal_store
@@ -212,7 +210,7 @@ if(BUILD_TESTING)
     add_executable(mt5bridge_managed_deal_settlement_store_test
                    tests/managed_deal_settlement_store_test.cpp)
     target_include_directories(mt5bridge_managed_deal_settlement_store_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_deal_settlement_store_test PRIVATE
                           mt5bridge::client mt5bridge::journal)
     add_test(NAME mt5bridge_managed_deal_settlement_store
@@ -220,7 +218,7 @@ if(BUILD_TESTING)
     add_executable(mt5bridge_managed_settlement_preparation_store_test
                    tests/managed_settlement_preparation_store_test.cpp)
     target_include_directories(mt5bridge_managed_settlement_preparation_store_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_settlement_preparation_store_test PRIVATE
                           mt5bridge::client mt5bridge::journal)
     add_test(NAME mt5bridge_managed_settlement_preparation_store
@@ -234,7 +232,7 @@ if(BUILD_TESTING)
     add_executable(mt5bridge_managed_broker_volume_admission_test
                    tests/managed_broker_volume_admission_test.cpp)
     target_include_directories(mt5bridge_managed_broker_volume_admission_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_broker_volume_admission_test PRIVATE
                           mt5bridge::client mt5bridge::journal)
     add_test(NAME mt5bridge_managed_broker_volume_admission
@@ -242,8 +240,7 @@ if(BUILD_TESTING)
     add_executable(mt5bridge_managed_inout_close_delta_candidate_test
                    tests/managed_inout_close_delta_candidate_test.cpp)
     target_include_directories(mt5bridge_managed_inout_close_delta_candidate_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch
-                               ${PROJECT_SOURCE_DIR}/src/trade)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_inout_close_delta_candidate_test PRIVATE
                           mt5bridge::client mt5bridge::managed_trade)
     add_test(NAME mt5bridge_managed_inout_close_delta_candidate
@@ -251,8 +248,7 @@ if(BUILD_TESTING)
     add_executable(mt5bridge_managed_close_attribution_contract_test
                    tests/managed_close_attribution_contract_test.cpp)
     target_include_directories(mt5bridge_managed_close_attribution_contract_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch
-                               ${PROJECT_SOURCE_DIR}/src/trade)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_close_attribution_contract_test PRIVATE
                           mt5bridge::client mt5bridge::managed_trade)
     add_test(NAME mt5bridge_managed_close_attribution_contract
@@ -261,7 +257,7 @@ if(BUILD_TESTING)
                    tests/managed_opening_provenance_contract_test.cpp)
     target_include_directories(mt5bridge_managed_opening_provenance_contract_test PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_opening_provenance_contract_test PRIVATE
                           mt5bridge::client)
     add_test(NAME mt5bridge_managed_opening_provenance_contract
@@ -269,7 +265,7 @@ if(BUILD_TESTING)
     add_executable(mt5bridge_managed_opening_quantity_contract_test
                    tests/managed_opening_quantity_contract_test.cpp)
     target_include_directories(mt5bridge_managed_opening_quantity_contract_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_opening_quantity_contract_test PRIVATE
                           mt5bridge::client)
     add_test(NAME mt5bridge_managed_opening_quantity_contract
@@ -277,7 +273,7 @@ if(BUILD_TESTING)
     add_executable(mt5bridge_typed_managed_open_validation_test
                    tests/typed_managed_open_validation_test.cpp)
     target_include_directories(mt5bridge_typed_managed_open_validation_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_typed_managed_open_validation_test PRIVATE
                           mt5bridge_typed_managed_open_validation mt5bridge::client)
     add_test(NAME mt5bridge_typed_managed_open_validation
@@ -286,7 +282,7 @@ if(BUILD_TESTING)
                    tests/managed_opening_execution_evidence_test.cpp)
     target_include_directories(mt5bridge_managed_opening_execution_evidence_test PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_opening_execution_evidence_test PRIVATE
                           mt5bridge::client)
     add_test(NAME mt5bridge_managed_opening_execution_evidence
@@ -295,7 +291,7 @@ if(BUILD_TESTING)
                    tests/managed_opening_fact_store_test.cpp)
     target_include_directories(mt5bridge_managed_opening_fact_store_test PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_opening_fact_store_test PRIVATE
                           mt5bridge::journal)
     add_test(NAME mt5bridge_managed_opening_fact_store
@@ -304,7 +300,7 @@ if(BUILD_TESTING)
                    tests/managed_opening_source_verifier_test.cpp)
     target_include_directories(mt5bridge_managed_opening_source_verifier_test PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
-                               ${PROJECT_SOURCE_DIR}/src/dispatch
+                               ${PROJECT_SOURCE_DIR}/src
                                ${PROJECT_SOURCE_DIR}/tests)
     target_link_libraries(mt5bridge_managed_opening_source_verifier_test PRIVATE
                           mt5bridge::journal mt5bridge::one_shot_backend)
@@ -314,7 +310,7 @@ if(BUILD_TESTING)
                    tests/managed_opening_allocation_store_test.cpp)
     target_include_directories(mt5bridge_managed_opening_allocation_store_test PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
-                               ${PROJECT_SOURCE_DIR}/src/dispatch
+                               ${PROJECT_SOURCE_DIR}/src
                                ${PROJECT_SOURCE_DIR}/tests)
     target_link_libraries(mt5bridge_managed_opening_allocation_store_test PRIVATE
                           mt5bridge::journal)
@@ -384,13 +380,13 @@ if(BUILD_TESTING)
     target_link_libraries(mt5bridge_header_self_containment_test PRIVATE
                           mt5bridge::client)
     target_include_directories(mt5bridge_header_self_containment_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME mt5bridge_header_self_containment
              COMMAND mt5bridge_header_self_containment_test)
     add_executable(mt5bridge_one_shot_backend_test
                    tests/one_shot_backend_test.cpp)
     target_include_directories(mt5bridge_one_shot_backend_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_one_shot_backend_test PRIVATE
                           mt5bridge::client mt5bridge::journal
                           mt5bridge::one_shot_backend)
@@ -399,14 +395,14 @@ if(BUILD_TESTING)
     add_executable(mt5bridge_runtime_lane_test
                    tests/runtime_lane_test.cpp)
     target_include_directories(mt5bridge_runtime_lane_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/runtime)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_runtime_lane_test PRIVATE mt5bridge::runtime_lane)
     add_test(NAME mt5bridge_runtime_lane
              COMMAND mt5bridge_runtime_lane_test)
     add_executable(mt5bridge_managed_trade_state_test
                    tests/managed_trade_state_test.cpp)
     target_include_directories(mt5bridge_managed_trade_state_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/src/trade)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_trade_state_test PRIVATE
                           mt5bridge::managed_trade)
     add_test(NAME mt5bridge_managed_trade_state
@@ -415,8 +411,7 @@ if(BUILD_TESTING)
                    tests/managed_trade_owner_test.cpp)
     target_include_directories(mt5bridge_managed_trade_owner_test PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
-                               ${PROJECT_SOURCE_DIR}/src/dispatch
-                               ${PROJECT_SOURCE_DIR}/src/trade)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_managed_trade_owner_test PRIVATE
                           mt5bridge::managed_trade_owner
                           mt5bridge::private_trade_manager)
@@ -426,8 +421,7 @@ if(BUILD_TESTING)
                    tests/private_trade_manager_concurrency_test.cpp)
     target_include_directories(mt5bridge_private_trade_manager_concurrency_test PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
-                               ${PROJECT_SOURCE_DIR}/src/dispatch
-                               ${PROJECT_SOURCE_DIR}/src/trade)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_private_trade_manager_concurrency_test PRIVATE
                           mt5bridge::managed_trade_owner
                           mt5bridge::private_trade_manager)
@@ -438,7 +432,7 @@ if(BUILD_TESTING)
                    tests/private_owner_loop_test.cpp)
     target_include_directories(mt5bridge_private_owner_loop_test PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
-                               ${PROJECT_SOURCE_DIR}/src/dispatch)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(mt5bridge_private_owner_loop_test PRIVATE
                           mt5bridge::private_owner_loop mt5bridge::journal)
     add_test(NAME mt5bridge_private_owner_loop
@@ -479,11 +473,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                 src/trade/python_dispatch_transport.cpp)
     target_include_directories(mt5_bridge PRIVATE
                                ${PROJECT_SOURCE_DIR}/include
-                               ${PROJECT_SOURCE_DIR}/src
-                               ${PROJECT_SOURCE_DIR}/src/bridge
-                               ${PROJECT_SOURCE_DIR}/src/dispatch
-                               ${PROJECT_SOURCE_DIR}/src/runtime
-                               ${PROJECT_SOURCE_DIR}/src/trade)
+                               ${PROJECT_SOURCE_DIR}/src)
     target_compile_definitions(mt5_bridge PRIVATE MT5BRIDGE_BUILD_DLL)
     target_link_libraries(mt5_bridge PRIVATE Python3::Python mt5bridge::runtime_lane
                                             mt5bridge::journal
@@ -537,8 +527,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
         add_executable(mt5bridge_managed_session_test tests/managed_session_test.cpp)
         target_compile_definitions(mt5bridge_managed_session_test PRIVATE MT5BRIDGE_INTERNAL_TESTING)
         target_include_directories(mt5bridge_managed_session_test PRIVATE
-                                   ${PROJECT_SOURCE_DIR}/src/trade
-                                   ${PROJECT_SOURCE_DIR}/src/dispatch)
+                                   ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(mt5bridge_managed_session_test PRIVATE
                               mt5_bridge mt5bridge::private_trade_manager mt5bridge::client Python3::Python)
         if(MSVC)
@@ -588,9 +577,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
         target_compile_definitions(mt5bridge_typed_managed_open_request_test PRIVATE
                                    MT5BRIDGE_INTERNAL_TESTING)
         target_include_directories(mt5bridge_typed_managed_open_request_test PRIVATE
-                                   ${PROJECT_SOURCE_DIR}/src/trade
-                                   ${PROJECT_SOURCE_DIR}/src/dispatch
-                                   ${PROJECT_SOURCE_DIR}/src/runtime)
+                                   ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(mt5bridge_typed_managed_open_request_test PRIVATE
                               mt5_bridge mt5bridge::journal mt5bridge::private_owner_loop Python3::Python)
         if(MSVC)
@@ -609,9 +596,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
         target_compile_definitions(mt5bridge_managed_open_capability_collector_test PRIVATE
                                    MT5BRIDGE_INTERNAL_TESTING)
         target_include_directories(mt5bridge_managed_open_capability_collector_test PRIVATE
-                                   ${PROJECT_SOURCE_DIR}/src/dispatch
-                                   ${PROJECT_SOURCE_DIR}/src/trade
-                                   ${PROJECT_SOURCE_DIR}/src/runtime)
+                                   ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(mt5bridge_managed_open_capability_collector_test PRIVATE
                               mt5_bridge mt5bridge::journal Python3::Python)
         if(MSVC)
@@ -683,9 +668,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                        src/trade/python_dispatch_transport.cpp)
         target_include_directories(mt5bridge_managed_trade_python_integration_test PRIVATE
                                    ${PROJECT_SOURCE_DIR}/include
-                                   ${PROJECT_SOURCE_DIR}/src/dispatch
-                                   ${PROJECT_SOURCE_DIR}/src/runtime
-                                   ${PROJECT_SOURCE_DIR}/src/trade)
+                                   ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(mt5bridge_managed_trade_python_integration_test PRIVATE
                               mt5bridge::managed_trade_owner
                               mt5bridge::private_owner_loop
@@ -754,9 +737,7 @@ if(MT5BRIDGE_BUILD_RUNTIME)
                        src/trade/python_dispatch_transport.cpp)
         target_include_directories(mt5bridge_managed_trade_python_negative_test PRIVATE
                                    ${PROJECT_SOURCE_DIR}/include
-                                   ${PROJECT_SOURCE_DIR}/src/dispatch
-                                   ${PROJECT_SOURCE_DIR}/src/runtime
-                                   ${PROJECT_SOURCE_DIR}/src/trade)
+                                   ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(mt5bridge_managed_trade_python_negative_test PRIVATE
                               mt5bridge::managed_trade_owner Python3::Python)
         add_test(

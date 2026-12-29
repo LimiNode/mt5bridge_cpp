@@ -46,6 +46,8 @@ may load it dynamically; they must not depend on private C++ or Python objects.
   public headers use relative quotes for headers in the same domain and
   `<mt5bridge/...>` for cross-domain or consumer-facing dependencies, and
   private implementation files include sibling private headers with quotes.
+  Qualify cross-domain private includes and private test imports from the
+  target-local src root (for example, `"runtime/runtime_entry.hpp"`).
   Never use `..` traversal in public headers.
 - Use lowercase `snake_case` for project source/module files and directories,
   including C++, TLA+, and test files; reserve `CamelCase` for C++ type names.

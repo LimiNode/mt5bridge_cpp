@@ -29,7 +29,10 @@ and future changes more expensive without adding behavior.
 - Keep public SDK headers under `include/mt5bridge/` and private implementation
   under the owning `src/{bridge,runtime,market,trade,dispatch}/` directory.
   Private headers belong beside their implementation files; do not create a
-  parallel private include tree.
+  parallel private include tree. Include local siblings by file name. For
+  cross-domain private imports and private test imports use paths qualified
+  from the target-local `src` root, e.g. `"dispatch/managed_quantity.hpp"`.
+  Do not add a flat include search path per implementation directory.
 - Do not split a single implementation unit for visual symmetry. Extract a
   private `.hpp`/`.cpp` pair only when a real responsibility boundary or a
   second caller requires it.

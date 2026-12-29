@@ -1,13 +1,13 @@
 /// \file managed_trade_python_integration_test.cpp
 /// \brief Exercises the private owner loop through the real Python transport.
 
-#include "managed_trade_owner.hpp"
-#include "python_dispatch_transport.hpp"
-#include "private_owner_loop.hpp"
-#include "private_trade_manager.hpp"
-#include "managed_request_binding.hpp"
+#include "dispatch/managed_trade_owner.hpp"
+#include "trade/python_dispatch_transport.hpp"
+#include "dispatch/private_owner_loop.hpp"
+#include "dispatch/private_trade_manager.hpp"
+#include "dispatch/managed_request_binding.hpp"
 
-#include "python_ref.hpp"
+#include "runtime/python_ref.hpp"
 
 #include <mt5bridge/dispatch/file_journal_store.hpp>
 #include <mt5bridge/dispatch/operation_recovery.hpp>

@@ -4,7 +4,7 @@
 #include <mt5bridge/dispatch/managed_broker_volume_admission.hpp>
 #include <mt5bridge/dispatch/file_managed_deal_settlement_store.hpp>
 
-#include "managed_deal_settlement_producer.hpp"
+#include "dispatch/managed_deal_settlement_producer.hpp"
 #include "support/memory_journal_store.hpp"
 
 #include <chrono>

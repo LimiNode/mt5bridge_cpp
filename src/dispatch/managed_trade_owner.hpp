@@ -3,7 +3,7 @@
 /// \file dispatch/managed_trade_owner.hpp
 /// \brief Defines the private owner-loop bridge for one managed trade operation.
 
-#include "managed_trade.hpp"
+#include "trade/managed_trade.hpp"
 #include "one_shot_backend.hpp"
 
 #include <mt5bridge/dispatch/admission.hpp>

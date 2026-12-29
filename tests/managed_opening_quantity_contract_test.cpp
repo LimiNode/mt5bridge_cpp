@@ -1,7 +1,7 @@
 /// \file managed_opening_quantity_contract_test.cpp
 /// \brief Verifies the private C3A B2 exact quantity-domain contract.
 
-#include "managed_opening_quantity_contract.hpp"
+#include "dispatch/managed_opening_quantity_contract.hpp"
 
 #include <cmath>
 #include <cstdint>

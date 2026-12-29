@@ -7,9 +7,9 @@
 #include <Python.h>
 
 #include "managed_open_capability_collector.hpp"
-#include "managed_opening_quantity_contract.hpp"
-#include "python_ref.hpp"
-#include "python_fields.hpp"
+#include "dispatch/managed_opening_quantity_contract.hpp"
+#include "runtime/python_ref.hpp"
+#include "runtime/python_fields.hpp"
 
 #include <algorithm>
 #include <cmath>

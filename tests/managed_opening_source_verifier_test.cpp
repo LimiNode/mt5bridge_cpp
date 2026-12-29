@@ -1,11 +1,11 @@
 /// \file managed_opening_source_verifier_test.cpp
 /// \brief Verifies independent durable OPEN source attribution.
 
-#include "managed_opening_source_verifier.hpp"
-#include "managed_opening_allocation.hpp"
-#include "managed_opening_provenance_producer.hpp"
-#include "managed_opening_source_digest.hpp"
-#include "one_shot_backend.hpp"
+#include "dispatch/managed_opening_source_verifier.hpp"
+#include "dispatch/managed_opening_allocation.hpp"
+#include "dispatch/managed_opening_provenance_producer.hpp"
+#include "dispatch/managed_opening_source_digest.hpp"
+#include "dispatch/one_shot_backend.hpp"
 
 #include "support/memory_journal_store.hpp"
 #include "support/fake_observation_provider.hpp"

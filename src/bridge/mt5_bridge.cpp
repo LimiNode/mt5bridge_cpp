@@ -4,17 +4,17 @@
 #include <mt5bridge/abi.h>
 #include <mt5bridge/market.h>
 #include <mt5bridge/trade.h>
-#include "python_dispatch_transport.hpp"
-#include "managed_open_capability_collector.hpp"
-#include "observation_buffers.hpp"
-#include "runtime_entry.hpp"
+#include "trade/python_dispatch_transport.hpp"
+#include "trade/managed_open_capability_collector.hpp"
+#include "trade/observation_buffers.hpp"
+#include "runtime/runtime_entry.hpp"
 #include "manager_api.hpp"
 #include "market/realtime_ledger.hpp"
 #include "market/quote_clock.hpp"
 #include "market/python_tick_head.hpp"
-#include "python_ref.hpp"
-#include "python_fields.hpp"
-#include "runtime_lane.hpp"
+#include "runtime/python_ref.hpp"
+#include "runtime/python_fields.hpp"
+#include "runtime/runtime_lane.hpp"
 
 #ifndef PY_SSIZE_T_CLEAN
 #define PY_SSIZE_T_CLEAN

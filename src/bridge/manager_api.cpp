@@ -2,7 +2,7 @@
 /// \brief C-only manager function table and lifetime-safe handle registry.
 
 #include "manager_api.hpp"
-#include "managed_worker.hpp"
+#include "trade/managed_worker.hpp"
 #include <mt5bridge/abi.h>
 
 #include <limits>

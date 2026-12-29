@@ -3,7 +3,7 @@
 /// \file python_dispatch_transport.hpp
 /// \brief Declares the private embedded-Python dispatch transport.
 
-#include "one_shot_backend.hpp"
+#include "dispatch/one_shot_backend.hpp"
 
 #include <optional>
 

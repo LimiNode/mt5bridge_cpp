@@ -3,11 +3,16 @@
 
 #include "python_market.hpp"
 
+#include <atomic>
 #include <cstring>
 
 namespace mt5bridge::market {
 using runtime::PyRef;
 namespace {
+// Written only under interpreter admission. The poller and queue readers
+// must see a reset without taking that admission or waiting for the GIL.
+std::atomic<uint64_t> connection_epoch{0};
+std::atomic<uint32_t> successful_reconnects{0};
 
 /// \brief Finds a named field in a NumPy structured-array dtype.
 /// \param array Borrowed structured array.
@@ -215,10 +220,14 @@ bool is_partial_read_error(int code) {
 /// \return True for IPC transport failures.
 bool is_ipc_error(int code) { return code <= -10000 && code >= -10005; }
 
+uint64_t terminal_epoch() { return connection_epoch.load(); }
+uint32_t terminal_reconnects() { return successful_reconnects.load(); }
+
 /// \brief Reinitializes the MetaTrader Python module after an IPC failure.
 /// \param mt5 Borrowed MetaTrader5 module.
 /// \return True when the terminal reconnects successfully.
 bool reinitialize_terminal(PyObject *mt5) {
+    ++connection_epoch;
     PyRef shutdown(PyObject_CallMethod(mt5, "shutdown", nullptr));
     if (!shutdown) {
         PyErr_Clear();
@@ -230,6 +239,7 @@ bool reinitialize_terminal(PyObject *mt5) {
         PyErr_Clear();
         return false;
     }
+    ++successful_reconnects;
     return true;
 }
 

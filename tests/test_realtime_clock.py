@@ -13,6 +13,81 @@ class ClockTests(unittest.TestCase):
         rt.FakeMt5RuntimeTests.setUpClass()
         cls.dll = rt.FakeMt5RuntimeTests.module
 
+    def subscribe_pair(self, fake):
+        """Create two readers before the fixture releases the first tick."""
+        sys.modules["MetaTrader5"] = fake
+        self.addCleanup(sys.modules.pop, "MetaTrader5", None)
+        self.assertEqual(self.dll.mt5bridge_initialize(None), 0)
+        self.addCleanup(self.dll.mt5bridge_shutdown)
+        src = rt.Mt5TickSourceRequest(b"PAIR", 0, 0)
+        req = rt.Mt5SubscriptionRequest(c.pointer(src), 1, 25, 1, 16, 0, 0, (0, 0))
+        handles = [rt.Mt5SubscriptionHandle(), rt.Mt5SubscriptionHandle()]
+        for h in handles:
+            self.assertEqual(self.dll.mt5bridge_subscribe_ticks(c.byref(req), c.byref(h)), 0)
+            self.addCleanup(self.dll.mt5bridge_unsubscribe, h)
+        return handles
+
+    def test_disconnect_survives_a_slow_pump(self):
+        for success in (True, False):
+            with self.subTest(reconnected=success):
+                self.check_disconnect(success)
+            self.doCleanups()
+
+    def check_disconnect(self, success):
+        """A reset during a poll must reach both readers, even if initialize fails."""
+        fake = rt.fake_module([])
+        first = None
+        active = False
+        reset = False
+        after = 0
+
+        def fetch(symbol, when, count, flags):
+            nonlocal first, reset, after
+            lower = round(when.timestamp() * 1000)
+            if first is None:
+                first = lower
+            if reset:
+                reset = False
+                fake.last = (-10004, "no connection")
+                return None
+            if fake.shutdown_calls:
+                after += 1
+            rows = rt.page(first, int(active) + bool(after))
+            fake.last = (1, "success")
+            return rows[rows["time_msc"] >= lower][:count].copy()
+
+        fake.copy_ticks_from = fetch
+        handles = self.subscribe_pair(fake)
+        fake.initialize = lambda: success
+        events = {h.id: [] for h in handles}
+        active = True
+
+        @rt.FakeMt5RuntimeTests.event_callback_type
+        def collect(pointer, _):
+            e = pointer.contents
+            events[e.handle.id].append((e.type, e.status))
+            return 0
+
+        until = time.monotonic() + 5
+        ready_tick = (rt.MT5_SUBSCRIPTION_TICK_BATCH, 1)
+        while not all(ready_tick in log for log in events.values()) and time.monotonic() < until:
+            self.dll.mt5bridge_process_events(16, collect, None)
+            time.sleep(.005)
+        for log in events.values():
+            self.assertIn(ready_tick, log)
+            log.clear()
+        reset = True
+        while after < 6 and time.monotonic() < until:
+            time.sleep(.005)
+        self.assertGreaterEqual(after, 6)
+        for h in handles:
+            d = rt.Mt5SubscriptionDiagnostics()
+            self.assertEqual(self.dll.mt5bridge_subscription_diagnostics(h, c.byref(d)), 0)
+            self.assertEqual((d.status, d.reconnects), (2, int(success)))
+        self.assertEqual(self.dll.mt5bridge_process_events(16, collect, None), 6)
+        for log in events.values():
+            self.assertEqual(log, [(1, 2), (1, 1), ready_tick])
+
     def test_only_a_caught_up_member_may_use_a_matched_head(self):
         fake = rt.fake_module([])
         times = []
@@ -36,16 +111,7 @@ class ClockTests(unittest.TestCase):
             return rows[rows["time_msc"] >= lower][:count].copy()
 
         fake.copy_ticks_from = fetch
-        sys.modules["MetaTrader5"] = fake
-        self.addCleanup(sys.modules.pop, "MetaTrader5", None)
-        self.assertEqual(self.dll.mt5bridge_initialize(None), 0)
-        self.addCleanup(self.dll.mt5bridge_shutdown)
-        src = rt.Mt5TickSourceRequest(b"PAIR", 0, 0)
-        req = rt.Mt5SubscriptionRequest(c.pointer(src), 1, 25, 1, 16, 0, 0, (0, 0))
-        handles = [rt.Mt5SubscriptionHandle(), rt.Mt5SubscriptionHandle()]
-        for h in handles:
-            self.assertEqual(self.dll.mt5bridge_subscribe_ticks(c.byref(req), c.byref(h)), 0)
-            self.addCleanup(self.dll.mt5bridge_unsubscribe, h)
+        handles = self.subscribe_pair(fake)
 
         def age(h):
             d = rt.Mt5SubscriptionDiagnostics()
@@ -80,6 +146,8 @@ class ClockTests(unittest.TestCase):
                 self.assertGreaterEqual(age(h), 0)
 
         late = rt.Mt5SubscriptionHandle()
+        src = rt.Mt5TickSourceRequest(b"PAIR", 0, 0)
+        req = rt.Mt5SubscriptionRequest(c.pointer(src), 1, 25, 1, 16, 0, 0, (0, 0))
         self.assertEqual(self.dll.mt5bridge_subscribe_ticks(c.byref(req), c.byref(late)), 0)
         self.addCleanup(self.dll.mt5bridge_unsubscribe, late)
         self.assertGreaterEqual(self.dll.mt5bridge_process_events(32, event, None), 0)

@@ -25,6 +25,10 @@ bool is_transient_read_error(int code);
 bool is_partial_read_error(int code);
 /// \brief Connection errors only, not a missing symbol.
 bool is_ipc_error(int code);
+/// \brief Shared terminal resets, including a failed restart after shutdown.
+uint64_t terminal_epoch();
+/// \brief Successful reconnect count, sampled relative to source creation.
+uint32_t terminal_reconnects();
 /// \brief Attempt to reconnect within the current admission.
 bool reinitialize_terminal(PyObject *mt5);
 

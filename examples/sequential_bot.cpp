@@ -15,14 +15,20 @@ void confirm(TradeManager &manager, sdk::CommandId command, sdk::TradeId id,
              sdk::OperationId operation, sdk::LotQuantity quantity, std::uint64_t remaining) {
     // Account replay grows with history. This bounds observation only, never
     // broker admission, quote freshness or the number of dispatches.
-    const auto s = example::await(manager, command, 180s);
+    const auto start = std::chrono::steady_clock::now();
+    const auto s = example::await(manager, command, 600s);
+    const auto waited = std::chrono::steady_clock::now() - start;
     const auto &t = s.trade;
     const std::uint32_t expected = remaining ? MT5_MANAGER_FILLED : MT5_MANAGER_CLOSED;
-    std::cout << "trade=" << static_cast<std::uint64_t>(id)
-              << " operation=" << static_cast<std::uint64_t>(operation)
-              << " command=" << sdk::status_name(s.command.status)
+    // A blocked command can leave a different operation's receipt on screen.
+    std::cout << "command=" << sdk::status_name(s.command.status)
+              << " key=" << static_cast<std::uint64_t>(s.command.trade_id)
+              << ':' << static_cast<std::uint64_t>(s.command.operation_id)
+              << " wait_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(waited).count()
               << " retained=" << sdk::status_name(t.status)
-              << " open=" << t.open_nanolots << " retcode=" << t.retcode << std::endl;
+              << " key=" << static_cast<std::uint64_t>(t.id)
+              << ':' << static_cast<std::uint64_t>(t.operation_id)
+              << " open=" << t.open_nanolots << " retained_retcode=" << t.retcode << std::endl;
     if (s.command.status != expected || t.status != expected ||
         s.command.trade_id != id || s.command.operation_id != operation ||
         t.id != id || t.operation_id != operation || t.needs_reconciliation ||

@@ -27,7 +27,8 @@ if (latest.ready({1000, 250})) { /* signal only, no trading permission */ }
 ```
 
 [Monitor](examples/multisymbol_watch.cpp) · [Pair signal](examples/pair_signal.cpp) ·
-[Ownership and repair](docs/market-data-api.md#one-c17-pump).
+[Ownership and repair](docs/market-data-api.md#one-c17-pump) ·
+[Terminal M1/M5 events](docs/market-data-api.md#terminal-bar-events-c17).
 Run both synthetic examples via `ctest --test-dir build -C Release -R mt5bridge_market_sdk -V`.
 The [terminal check](docs/beta1-qualification.md) found valid history with a
 different clock from the live head. Do not treat this as bot-ready realtime.

@@ -13,6 +13,7 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <system_error>
@@ -447,12 +448,15 @@ ManagedOpeningAllocationCommitStatus map_verifier_commit_status(
     return ManagedOpeningAllocationCommitStatus::invalid_source;
 }
 
+/// \brief Checks one frontier against its journal and the account's durable facts.
+/// \param scan_facts Shared only by entries in a single locked, single-account scan.
 SourceValidation validate_entry_sources(
     const ManagedOpeningAllocationEntry &entry,
     const VerifiedManagedOpeningSourceFact *proof,
     const DurableJournalStore &journal_store,
     const DurableManagedOpeningFactStore &fact_store,
-    std::string &error) {
+    std::string &error,
+    std::optional<ManagedOpeningFactScanResult> *scan_facts = nullptr) {
     if (!entry.valid()) {
         error = "managed opening allocation failed structural validation";
         return SourceValidation::invalid_source;
@@ -482,7 +486,11 @@ SourceValidation validate_entry_sources(
         return SourceValidation::invalid_source;
     }
 
-    const auto facts_result = fact_store.scan(entry.account);
+    std::optional<ManagedOpeningFactScanResult> fresh;
+    auto &snapshot = scan_facts ? *scan_facts : fresh;
+    if (!snapshot)
+        snapshot.emplace(fact_store.scan(entry.account));
+    const auto &facts_result = *snapshot;
     if (facts_result.status == ManagedOpeningFactScanStatus::io_error)
         return SourceValidation::io_error;
     if (facts_result.status != ManagedOpeningFactScanStatus::complete) {
@@ -1445,6 +1453,7 @@ ManagedOpeningAllocationScanResult WindowsFileManagedOpeningAllocationStore::sca
     std::vector<ManagedOpeningAllocationPreparation> preparations;
     std::set<std::string> allocation_identities;
     std::set<std::string> preparation_identities;
+    std::optional<ManagedOpeningFactScanResult> scan_facts;
     try {
         for (const auto &item : std::filesystem::directory_iterator(account_path)) {
             const auto filename = item.path().filename().wstring();
@@ -1525,17 +1534,6 @@ ManagedOpeningAllocationScanResult WindowsFileManagedOpeningAllocationStore::sca
                             "allocation conflicts with pending source frontier identity";
                         return {ManagedOpeningAllocationScanStatus::invalid_record, {}, {}};
                     }
-                const auto validation = validate_entry_sources(
-                    *entry, nullptr, journal_store, fact_store, error);
-                if (validation != SourceValidation::valid) {
-                    last_error_ = error.empty() ? "managed opening allocation source is invalid"
-                                                : error;
-                    return {validation == SourceValidation::io_error
-                                ? ManagedOpeningAllocationScanStatus::io_error
-                                : ManagedOpeningAllocationScanStatus::invalid_record,
-                            {}, {}};
-                }
-                records.push_back(std::move(*entry));
             } else {
                 if (!preparation_identities.insert(allocation_key_bytes(entry->key)).second) {
                     last_error_ = "duplicate managed opening preparation identity";
@@ -1553,18 +1551,23 @@ ManagedOpeningAllocationScanResult WindowsFileManagedOpeningAllocationStore::sca
                             "duplicate pending source frontier identity";
                         return {ManagedOpeningAllocationScanStatus::invalid_record, {}, {}};
                     }
-                const auto validation = validate_entry_sources(
-                    *entry, nullptr, journal_store, fact_store, error);
-                if (validation != SourceValidation::valid) {
-                    last_error_ = error.empty() ? "managed opening preparation source is invalid"
-                                                : error;
-                    return {validation == SourceValidation::io_error
-                                ? ManagedOpeningAllocationScanStatus::io_error
-                                : ManagedOpeningAllocationScanStatus::invalid_record,
-                            {}, {}};
-                }
-                preparations.push_back({std::move(*entry)});
             }
+            const auto validation = validate_entry_sources(
+                *entry, nullptr, journal_store, fact_store, error, &scan_facts);
+            if (validation != SourceValidation::valid) {
+                if (error.empty())
+                    error = allocation ? "managed opening allocation source is invalid"
+                                       : "managed opening preparation source is invalid";
+                last_error_ = error;
+                return {validation == SourceValidation::io_error
+                            ? ManagedOpeningAllocationScanStatus::io_error
+                            : ManagedOpeningAllocationScanStatus::invalid_record,
+                        {}, {}};
+            }
+            if (allocation)
+                records.push_back(std::move(*entry));
+            else
+                preparations.push_back({std::move(*entry)});
         }
     } catch (const std::filesystem::filesystem_error &error) {
         last_error_ = error.what();

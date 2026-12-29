@@ -53,9 +53,11 @@ public:
     }
 
     ManagedOpeningFactScanResult scan(const AccountKey &) const override {
+        ++scans;
         return {scan_status, facts};
     }
 
+    mutable std::size_t scans = 0;
     ManagedOpeningFactScanStatus scan_status = ManagedOpeningFactScanStatus::complete;
     std::vector<ManagedOpeningDealFact> facts;
 };
@@ -688,6 +690,11 @@ void preserves_historical_frontiers_when_a_partial_fill_arrives() {
                 "second opening frontier was not prepared");
         const auto prep_b = store.load_preparation(entry_b.key);
         require(prep_b.found(), "second opening frontier preparation was not recovered");
+        facts.scans = 0;
+        const auto mixed = store.scan(account(), journal, facts);
+        require(mixed.complete() && mixed.records.size() == 1 && mixed.preparations.size() == 1,
+                "mixed scan omitted a frontier");
+        require(facts.scans == 1, "allocation and preparation reread the same account facts");
         require(store.publish(*prep_b.record, journal, facts, lease, verifier,
                               {operation(), OperationKind::open, 3, 88001}) ==
                     ManagedOpeningAllocationCommitStatus::committed,
@@ -716,9 +723,22 @@ void preserves_historical_frontiers_when_a_partial_fill_arrives() {
                     ManagedOpeningAllocationCommitStatus::invalid_source,
                 "historical source rewrite was accepted during replay");
 
+        facts.scans = 0;
         const auto scan = store.scan(account(), journal, facts);
         require(scan.complete() && scan.records.size() == 2,
                 "historical opening frontier was rewritten or rejected");
+        require(facts.scans == 1, "historical allocations reread the same account facts");
+        facts.scan_status = ManagedOpeningFactScanStatus::io_error;
+        const auto failed = store.scan(account(), journal, facts);
+        require(failed.status == ManagedOpeningAllocationScanStatus::io_error &&
+                    failed.records.empty() && failed.preparations.empty() && facts.scans == 2,
+                "previous complete snapshot masked an I/O failure");
+        facts.scan_status = ManagedOpeningFactScanStatus::complete;
+        facts.facts.pop_back();
+        const auto missing = store.scan(account(), journal, facts);
+        require(missing.status == ManagedOpeningAllocationScanStatus::invalid_record &&
+                    missing.records.empty() && missing.preparations.empty() && facts.scans == 3,
+                "fresh scan accepted a missing successor fact or returned a partial result");
     } catch (...) {
         std::filesystem::remove_all(directory);
         throw;

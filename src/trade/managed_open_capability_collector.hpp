@@ -3,7 +3,7 @@
 /// \file managed_open_capability_collector.hpp
 /// \brief Defines private runtime-owned capability collection, not OPEN admission.
 
-#include "managed_execution_policy.hpp"
+#include "dispatch/managed_execution_policy.hpp"
 #include <mt5bridge/dispatch/broker_reversal_reconciliation.hpp>
 #include <mt5bridge/dispatch/file_journal_store.hpp>
 #include <mt5bridge/trade/symbol.h>

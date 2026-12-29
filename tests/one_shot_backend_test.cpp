@@ -1,7 +1,7 @@
 /// \file one_shot_backend_test.cpp
 /// \brief Exercises guarded one-shot backend execution and broker rejection.
 
-#include "one_shot_backend.hpp"
+#include "dispatch/one_shot_backend.hpp"
 
 #include <mt5bridge.hpp>
 

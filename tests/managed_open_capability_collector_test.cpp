@@ -6,8 +6,8 @@
 #endif
 #include <Python.h>
 
-#include "managed_open_capability_collector.hpp"
-#include "python_ref.hpp"
+#include "trade/managed_open_capability_collector.hpp"
+#include "runtime/python_ref.hpp"
 #include <mt5bridge/abi.h>
 
 #include <chrono>

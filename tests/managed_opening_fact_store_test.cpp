@@ -1,7 +1,7 @@
 /// \file managed_opening_fact_store_test.cpp
 /// \brief Verifies durable OPEN fact decoding, replay, fencing, and recovery.
 
-#include "managed_opening_fact_store.hpp"
+#include "dispatch/managed_opening_fact_store.hpp"
 
 #include <chrono>
 #include <cstdint>

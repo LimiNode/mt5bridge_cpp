@@ -1,8 +1,8 @@
 /// \file managed_trade_owner_test.cpp
 /// \brief Exercises the private managed-trade owner-loop composition seam.
 
-#include "managed_trade_owner.hpp"
-#include "private_trade_manager.hpp"
+#include "dispatch/managed_trade_owner.hpp"
+#include "dispatch/private_trade_manager.hpp"
 
 #include <mt5bridge/dispatch/operation_recovery.hpp>
 #include <mt5bridge.hpp>

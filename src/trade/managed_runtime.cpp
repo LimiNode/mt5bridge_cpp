@@ -9,8 +9,8 @@
 #include "managed_runtime.hpp"
 #include "managed_execution_trace.hpp"
 #include "observation_buffers.hpp"
-#include "python_ref.hpp"
-#include "runtime_entry.hpp"
+#include "runtime/python_ref.hpp"
+#include "runtime/runtime_entry.hpp"
 #include "canonical_managed_request.hpp"
 
 #include <memory>

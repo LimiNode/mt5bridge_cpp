@@ -3,8 +3,8 @@
 /// \file managed_session.hpp
 /// \brief Runtime-owned orchestration of a single, isolated managed trade.
 
-#include "private_trade_manager.hpp"
-#include "managed_ownership.hpp"
+#include "dispatch/private_trade_manager.hpp"
+#include "dispatch/managed_ownership.hpp"
 #include "managed_runtime.hpp"
 #include "canonical_managed_request.hpp"
 #include <mt5bridge/trade/manager.h>

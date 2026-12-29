@@ -2,7 +2,7 @@
 /// \brief Joins authentic source to canonical durable intent without dispatching.
 
 #include "canonical_managed_request.hpp"
-#include "managed_quantity.hpp"
+#include "dispatch/managed_quantity.hpp"
 
 namespace mt5bridge::trade {
 namespace {

@@ -4,8 +4,8 @@
 /// \brief Seals managed DEAL or REMOVE requests without opening the dispatch barrier.
 
 #include "managed_open_capability_collector.hpp"
-#include "managed_request_binding.hpp"
-#include "typed_managed_open_validation.hpp"
+#include "dispatch/managed_request_binding.hpp"
+#include "dispatch/typed_managed_open_validation.hpp"
 #include <mt5bridge/dispatch/journal.hpp>
 
 #include <optional>

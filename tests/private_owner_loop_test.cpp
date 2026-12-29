@@ -1,7 +1,7 @@
 /// \file private_owner_loop_test.cpp
 /// \brief Exercises private startup recovery and owner-loop blocking rules.
 
-#include "private_owner_loop.hpp"
+#include "dispatch/private_owner_loop.hpp"
 
 #include <mt5bridge/dispatch/file_journal_store.hpp>
 

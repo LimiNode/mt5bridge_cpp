@@ -1,7 +1,7 @@
 /// \file managed_opening_execution_evidence_test.cpp
 /// \brief Verifies OPEN execution replay and cumulative-frontier semantics.
 
-#include "managed_opening_execution_evidence.hpp"
+#include "dispatch/managed_opening_execution_evidence.hpp"
 
 #include <cstdint>
 #include <iostream>

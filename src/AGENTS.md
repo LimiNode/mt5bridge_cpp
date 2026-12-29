@@ -16,8 +16,9 @@ The source is split by responsibility:
 Public SDK headers live under `include/mt5bridge/` (with the root
 `include/mt5bridge.hpp` umbrella). All source headers are private and remain
 beside their implementation in the responsibility directory; do not add a
-second private include tree. The bridge adapter may include private seams from
-runtime, trade, dispatch, and market through target-local include paths.
+second private include tree. Use sibling names within an owner directory.
+Across owners and from tests use paths relative to the single, target-private
+`src` include root, e.g. `"trade/managed_worker.hpp"`. Never export this root.
 
 The large bridge translation unit is being reduced in responsibility slices;
 new market, trade, or dispatch code must not be added to `src/bridge/`.

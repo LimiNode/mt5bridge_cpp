@@ -1,7 +1,7 @@
 /// \file managed_inout_close_delta_candidate_test.cpp
 /// \brief Exercises the private structural INOUT close candidate producer.
 
-#include "managed_inout_close_delta_candidate.hpp"
+#include "dispatch/managed_inout_close_delta_candidate.hpp"
 
 #include <mt5bridge/reconciliation/engine.hpp>
 

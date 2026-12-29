@@ -1,8 +1,8 @@
 /// \file private_trade_manager_concurrency_test.cpp
 /// \brief Exercises real Windows account capabilities and competing OPEN managers.
 
-#include "private_trade_manager.hpp"
-#include "file_journal_store_test_support.hpp"
+#include "dispatch/private_trade_manager.hpp"
+#include "dispatch/file_journal_store_test_support.hpp"
 
 #include <mt5bridge/dispatch/file_journal_store.hpp>
 

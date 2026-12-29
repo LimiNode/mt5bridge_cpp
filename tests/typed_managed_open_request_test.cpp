@@ -3,10 +3,10 @@
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
-#include "canonical_managed_request.hpp"
-#include "file_store_support.hpp"
-#include "python_ref.hpp"
-#include "private_owner_loop.hpp"
+#include "trade/canonical_managed_request.hpp"
+#include "dispatch/file_store_support.hpp"
+#include "runtime/python_ref.hpp"
+#include "dispatch/private_owner_loop.hpp"
 #include <mt5bridge/abi.h>
 #include <mt5bridge/dispatch/managed_settlement_preparation.hpp>
 

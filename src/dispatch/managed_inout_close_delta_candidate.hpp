@@ -3,7 +3,7 @@
 /// \file dispatch/managed_inout_close_delta_candidate.hpp
 /// \brief Defines the private structural candidate for one managed INOUT close.
 
-#include "managed_trade.hpp"
+#include "trade/managed_trade.hpp"
 
 #include <mt5bridge/dispatch/broker_reversal.hpp>
 #include <mt5bridge/dispatch/broker_reversal_reconciliation.hpp>

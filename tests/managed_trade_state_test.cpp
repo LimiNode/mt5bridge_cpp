@@ -1,7 +1,7 @@
 /// \file managed_trade_state_test.cpp
 /// \brief Exercises the private durable managed-trade logical state machine.
 
-#include "managed_trade.hpp"
+#include "trade/managed_trade.hpp"
 
 #include <cstdlib>
 #include <iostream>

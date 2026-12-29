@@ -1,7 +1,7 @@
 /// \file typed_managed_open_validation_test.cpp
 /// \brief Checks unauthenticated typed OPEN quantities and market policies.
 
-#include "typed_managed_open_validation.hpp"
+#include "dispatch/typed_managed_open_validation.hpp"
 
 #include <algorithm>
 #include <cmath>

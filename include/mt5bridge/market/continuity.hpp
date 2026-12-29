@@ -330,6 +330,10 @@ public:
         const auto connected = [&](Mt5SubscriptionDiagnostics &source) {
             if (!owner.subscription_source_diagnostics(handle_, index_, &source))
                 stop(StreamReason::transport);
+            // A rewrite before the left boundary can already be queued when
+            // both samples see the same counter. Only a new bootstrap can fix it.
+            else if (source.gap_reason == MT5_GAP_SOURCE_INCONSISTENCY)
+                stop(StreamReason::rewrite);
             else if (source.status != MT5_SUBSCRIPTION_READY || source.last_mt5_error)
                 disconnect();
             else

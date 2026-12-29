@@ -113,7 +113,7 @@ typedef struct Mt5SubscriptionDiagnostics {
     int64_t history_lag_ms;      ///< Age of matched head, or negative MT5_HISTORY_* reason.
     uint64_t poll_duration_us;   ///< Duration of the latest poll call.
     uint32_t history_rewrites;   ///< Observable overlap rewrite count.
-    uint32_t gap_reason;         ///< Upstream inconsistency reason; consumer overflow is per member.
+    uint32_t gap_reason;         ///< Undelivered source GAP for this reader; overflow is event-only.
     Mt5SubscriptionStatus status; ///< Current source status.
 } Mt5SubscriptionDiagnostics;
 

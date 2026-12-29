@@ -105,7 +105,6 @@ struct RealtimePageRead {
     std::vector<Mt5Tick> values;
     int error_code = 1;
     bool ok = false;
-    bool partial = false;
     bool fatal = false;
     bool reconnected = false;
 };
@@ -140,7 +139,6 @@ RealtimePageRead read_realtime_page(const std::string &symbol, int64_t from_msc,
     if (!ticks || ticks.get() == Py_None) {
         PyErr_Clear();
         result.error_code = mt5_last_error_code(mt5.get());
-        result.partial = is_transient_read_error(result.error_code);
         if (is_ipc_error(result.error_code) && reinitialize_terminal(mt5.get()))
             result.reconnected = true;
         return result;
@@ -152,7 +150,6 @@ RealtimePageRead read_realtime_page(const std::string &symbol, int64_t from_msc,
         return result;
     }
     result.error_code = mt5_last_error_code(mt5.get());
-    result.partial = is_partial_read_error(result.error_code);
     if (is_ipc_error(result.error_code) && reinitialize_terminal(mt5.get()))
         result.reconnected = true;
     result.ok = true;
@@ -171,6 +168,86 @@ std::optional<Mt5Tick> read_tick_head(const std::string &symbol) {
         return {};
     }
     return mt5bridge::market::python_tick_head(mt5.get(), symbol.c_str());
+}
+
+/// \brief One traversal. Only a complete forward boundary may replace the source cursor.
+struct RealtimePass {
+    std::vector<Mt5Tick> rows;
+    std::vector<Mt5Tick> boundary;
+    int64_t newest_seen = -1;
+    int error = 0;
+    bool complete = false;
+    bool fatal = false;
+    bool reconnected = false;
+    bool exhausted = false;
+};
+
+/// \brief Traverse an inclusive range, subtracting only prior occurrences at the page anchor.
+/// \param boundary Last committed bucket for forward paging; empty for an independent tail read.
+/// \note History arriving during IPC belongs to the next epoch. Neither pass publishes directly.
+RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
+                       int64_t until, uint32_t page_size, std::vector<Mt5Tick> boundary) {
+    RealtimePass pass;
+    pass.boundary = std::move(boundary);
+    for (uint32_t page_no = 0; page_no < 100000u; ++page_no) {
+        const auto count = static_cast<int>(std::min<std::size_t>(
+            page_size + pass.boundary.size(), std::numeric_limits<int>::max()));
+        auto read = read_realtime_page(symbol, from, count, flags);
+        pass.reconnected = pass.reconnected || read.reconnected;
+        pass.error = read.error_code == 1 ? 0 : read.error_code;
+        if (!read.ok || is_transient_read_error(read.error_code)) {
+            pass.fatal = read.fatal;
+            break;
+        }
+        if (read.values.empty()) {
+            pass.complete = true;
+            break;
+        }
+
+        int64_t last = from - 1;
+        for (const auto &tick : read.values) {
+            pass.newest_seen = std::max(pass.newest_seen, tick.time_msc);
+            if (tick.time_msc >= from && tick.time_msc <= until)
+                last = std::max(last, tick.time_msc);
+        }
+        const bool beyond = pass.newest_seen > until;
+        if (last < from) {
+            pass.complete = beyond;
+            break;
+        }
+
+        std::unordered_map<std::string, std::size_t> consumed;
+        for (const auto &tick : pass.boundary)
+            ++consumed[tick_payload_key(tick)];
+        if (last > from)
+            pass.boundary.clear();
+        const auto before = pass.rows.size();
+        for (const auto &tick : read.values) {
+            if (tick.time_msc < from || tick.time_msc > until)
+                continue;
+            if (tick.time_msc == from) {
+                auto it = consumed.find(tick_payload_key(tick));
+                if (it != consumed.end() && it->second) {
+                    --it->second;
+                    continue;
+                }
+            }
+            if (tick.time_msc == last)
+                pass.boundary.push_back(tick);
+            pass.rows.push_back(tick);
+            if (pass.rows.size() >= kRealtimeEpochTickLimit ||
+                pass.boundary.size() > kRealtimeEpochTickLimit) {
+                pass.exhausted = true;
+                return pass;
+            }
+        }
+        if (beyond || pass.rows.size() == before || read.values.size() < static_cast<std::size_t>(count)) {
+            pass.complete = true;
+            break;
+        }
+        from = last;
+    }
+    return pass;
 }
 
 /// \brief One physical poller entry per symbol and effective COPY_TICKS filter.
@@ -230,258 +307,28 @@ void realtime_poller() try {
                 overlap_ms = source->overlap_ms;
             }
 
-            std::vector<Mt5Tick> forward;
-            std::vector<Mt5Tick> reconcile;
-            int error_code = 1;
-            int failure_code = 0;
-            bool partial = false;
-            bool upstream_partial = false;
-            bool budget_exhausted = false;
-            bool fatal = false;
-            bool ok = true;
-            bool reconnected = false;
-            bool reconcile_complete = false;
-            bool forward_complete = false;
-            int64_t furthest_seen_ms = -1;
-            std::vector<Mt5Tick> forward_boundary;
             const auto poll_started = std::chrono::steady_clock::now();
-            const int64_t now_msc = static_cast<int64_t>(std::chrono::duration_cast<
+            const auto now_msc = static_cast<int64_t>(std::chrono::duration_cast<
                 std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-            int64_t page_from = cursor >= 0 ? cursor :
+            const int64_t first = cursor >= 0 ? cursor :
                 (source->initial_from_msc >= 0 ? source->initial_from_msc
-                                               : std::max<int64_t>(0, now_msc - static_cast<int64_t>(interval) * 4));
-            std::unordered_map<std::string, std::size_t> consumed_boundary;
-            for (const auto &tick : boundary_snapshot)
-                ++consumed_boundary[tick_payload_key(tick)];
-            std::size_t consumed_boundary_count = boundary_snapshot.size();
-            std::vector<Mt5Tick> boundary_records = boundary_snapshot;
-            const uint32_t physical_page_size = std::max<uint32_t>(1024u, max_batch);
-            for (uint32_t page_no = 0; page_no < 100000u; ++page_no) {
-                const uint64_t requested = static_cast<uint64_t>(physical_page_size) +
-                    consumed_boundary_count;
-                const int count = static_cast<int>(std::min<uint64_t>(requested,
-                    static_cast<uint64_t>(std::numeric_limits<int>::max())));
-                RealtimePageRead read = read_realtime_page(symbol, page_from, count, flags);
-                error_code = read.error_code;
-                reconnected = reconnected || read.reconnected;
-                if (read.fatal) {
-                    ok = false;
-                    fatal = true;
-                    failure_code = 0;
-                    break;
-                }
-                if (!read.ok) {
-                    failure_code = error_code;
-                    partial = read.partial;
-                    upstream_partial = upstream_partial || partial;
-                    ok = false;
-                    break;
-                }
-                std::vector<Mt5Tick> page = std::move(read.values);
-                if (error_code != 1 && is_transient_read_error(error_code)) {
-                    failure_code = error_code;
-                    upstream_partial = true;
-                }
-                if (read.partial)
-                    partial = true;
-                if (page.empty()) {
-                    forward_complete = true;
-                    break;
-                }
-                // copy_ticks_from() has no upper time bound. Rows newer than
-                // this poll's snapshot must not advance the committed cursor.
-                bool saw_after_snapshot = false;
-                int64_t last_ts = page_from - 1;
-                for (const auto &tick : page) {
-                    furthest_seen_ms = std::max(furthest_seen_ms, tick.time_msc);
-                    if (tick.time_msc > now_msc) {
-                        saw_after_snapshot = true;
-                        continue;
-                    }
-                    if (tick.time_msc >= page_from)
-                        last_ts = std::max(last_ts, tick.time_msc);
-                }
-                // Keep the persistent boundary immutable while this page is
-                // matched. Only the temporary copy is decremented; otherwise
-                // repeated inclusive reads lose the original multiplicities.
-                auto remaining_consumed = consumed_boundary;
-                std::unordered_map<std::string, std::size_t> new_boundary;
-                std::size_t new_boundary_count = 0;
-                std::vector<Mt5Tick> new_boundary_records;
-                for (const auto &tick : page) {
-                    if (tick.time_msc < page_from || tick.time_msc > now_msc)
-                        continue;
-                    if (tick.time_msc == page_from) {
-                        const auto key = tick_payload_key(tick);
-                        auto it = remaining_consumed.find(key);
-                        if (it != remaining_consumed.end() && it->second != 0) {
-                            --it->second;
-                            continue;
-                        }
-                        // Retain only the current timestamp as the next
-                        // boundary. A late insert at the old timestamp is
-                        // delivered but must not be mixed with a newer one.
-                        if (last_ts == page_from) {
-                            ++new_boundary[key];
-                            ++new_boundary_count;
-                            new_boundary_records.push_back(tick);
-                        }
-                    } else if (tick.time_msc == last_ts) {
-                        ++new_boundary[tick_payload_key(tick)];
-                        ++new_boundary_count;
-                        new_boundary_records.push_back(tick);
-                    }
-                    forward.push_back(tick);
-                    if (forward.size() >= kRealtimeEpochTickLimit) {
-                        partial = true;
-                        budget_exhausted = true;
-                        break;
-                    }
-                }
-                if (forward.size() >= kRealtimeEpochTickLimit)
-                    break;
-                if (last_ts < page_from) {
-                    if (saw_after_snapshot)
-                        forward_complete = true;
-                    break;
-                }
-                if (last_ts == page_from && new_boundary_count == 0) {
-                    // The inclusive boundary has been fully consumed; a full
-                    // page with no new payload multiplicity is a successful
-                    // end of traversal, not a partial recovery state.
-                    forward_complete = true;
-                    break;
-                }
-                const bool stayed_on_boundary = last_ts == page_from;
-                if (stayed_on_boundary) {
-                    consumed_boundary_count += new_boundary_count;
-                    for (const auto &entry : new_boundary)
-                        consumed_boundary[entry.first] += entry.second;
-                    boundary_records.insert(boundary_records.end(),
-                        new_boundary_records.begin(), new_boundary_records.end());
-                } else {
-                    page_from = last_ts;
-                    consumed_boundary = std::move(new_boundary);
-                    consumed_boundary_count = new_boundary_count;
-                    boundary_records = std::move(new_boundary_records);
-                }
-                if (saw_after_snapshot || page.size() < static_cast<std::size_t>(count)) {
-                    forward_complete = true;
-                    break;
-                }
-            }
-            forward_boundary = std::move(boundary_records);
+                    : std::max<int64_t>(0, now_msc - static_cast<int64_t>(interval) * 4));
             const int64_t overlap_from = std::max<int64_t>(
                 source->initial_from_msc, std::max(source->ledger.retained_from, now_msc - overlap_ms));
-            int64_t tail_from = overlap_from;
-            std::unordered_map<std::string, std::size_t> tail_boundary;
-            std::size_t tail_boundary_count = 0;
-            for (uint32_t page_no = 0; page_no < 100000u; ++page_no) {
-                const uint64_t requested = static_cast<uint64_t>(physical_page_size) +
-                    tail_boundary_count;
-                const int count = static_cast<int>(std::min<uint64_t>(requested,
-                    static_cast<uint64_t>(std::numeric_limits<int>::max())));
-                RealtimePageRead read = read_realtime_page(symbol, tail_from, count, flags);
-                error_code = read.error_code;
-                reconnected = reconnected || read.reconnected;
-                if (read.fatal) {
-                    ok = false;
-                    fatal = true;
-                    failure_code = 0;
-                    break;
-                }
-                if (!read.ok) {
-                    failure_code = error_code;
-                    partial = read.partial;
-                    upstream_partial = upstream_partial || partial;
-                    ok = false;
-                    break;
-                }
-                std::vector<Mt5Tick> page = std::move(read.values);
-                if (error_code != 1 && is_transient_read_error(error_code)) {
-                    failure_code = error_code;
-                    upstream_partial = true;
-                }
-                if (read.partial)
-                    partial = true;
-                if (page.empty()) {
-                    reconcile_complete = true;
-                    break;
-                }
-                const int64_t last_ts = page.back().time_msc;
-                auto remaining_boundary = tail_boundary;
-                std::unordered_map<std::string, std::size_t> next_boundary;
-                std::size_t next_boundary_count = 0;
-                bool delivered_new_boundary = false;
-                for (const auto &tick : page) {
-                    furthest_seen_ms = std::max(furthest_seen_ms, tick.time_msc);
-                    if (tick.time_msc < overlap_from || tick.time_msc > now_msc)
-                        continue;
-                    if (tick.time_msc < tail_from)
-                        continue;
-                    if (tick.time_msc == tail_from) {
-                        const auto key = tick_payload_key(tick);
-                        auto it = remaining_boundary.find(key);
-                        if (it != remaining_boundary.end() && it->second != 0) {
-                            --it->second;
-                            continue;
-                        }
-                        if (last_ts == tail_from) {
-                            ++next_boundary[key];
-                            ++next_boundary_count;
-                            delivered_new_boundary = true;
-                        }
-                    } else if (tick.time_msc == last_ts) {
-                        ++next_boundary[tick_payload_key(tick)];
-                        ++next_boundary_count;
-                        delivered_new_boundary = true;
-                    }
-                    reconcile.push_back(tick);
-                    if (reconcile.size() >= kRealtimeEpochTickLimit) {
-                        partial = true;
-                        budget_exhausted = true;
-                        break;
-                    }
-                }
-                if (reconcile.size() >= kRealtimeEpochTickLimit)
-                    break;
-                if (last_ts < tail_from) {
-                    partial = true;
-                    upstream_partial = true;
-                    reconcile_complete = false;
-                    break;
-                }
-                if (last_ts == tail_from && !delivered_new_boundary) {
-                    // The inclusive boundary has been completely consumed;
-                    // there is no further page to seek.
-                    reconcile_complete = true;
-                    break;
-                }
-                const bool stayed_on_boundary = last_ts == tail_from;
-                if (stayed_on_boundary) {
-                    tail_boundary_count += next_boundary_count;
-                    for (const auto &entry : next_boundary)
-                        tail_boundary[entry.first] += entry.second;
-                } else {
-                    tail_from = last_ts;
-                    tail_boundary = std::move(next_boundary);
-                    tail_boundary_count = next_boundary_count;
-                }
-                if (page.size() < static_cast<std::size_t>(count) || last_ts > now_msc) {
-                    reconcile_complete = true;
-                    break;
-                }
-            }
-            // No partial page (even one with data) spends publication credit.
-            // The ledger is poller-owned; do the multiset work outside g_mutex.
-            partial = partial || upstream_partial || !ok || !forward_complete || !reconcile_complete;
+            const uint32_t page_size = std::max<uint32_t>(1024u, max_batch);
+            auto forward = read_pass(symbol, flags, first, now_msc, page_size, boundary_snapshot);
+            const auto tail = read_pass(symbol, flags, overlap_from, now_msc, page_size, {});
+            // Only the ledger spends publication credit, and only on a clean pair of reads.
+            const bool partial = !forward.complete || !tail.complete;
+            const bool reconnected = forward.reconnected || tail.reconnected;
+            const bool budget_exhausted = forward.exhausted || tail.exhausted;
             const auto head = partial ? std::optional<Mt5Tick>{} : read_tick_head(symbol);
             const auto after = mt5bridge::market::ClockSample::now();
             mt5bridge::market::RealtimeLedger::Update update;
             if (budget_exhausted) {
                 update.gap(cursor < 0 ? source->initial_from_msc : std::min(cursor, overlap_from), now_msc);
             } else if (!partial) {
-                update = source->ledger.merge(cursor, boundary_snapshot, forward, reconcile,
+                update = source->ledger.merge(cursor, boundary_snapshot, forward.rows, tail.rows,
                     overlap_from, now_msc, std::max(source->initial_from_msc,
                     now_msc - kRealtimeMaxOverlapMs), kRealtimeEpochTickLimit);
             }
@@ -495,7 +342,7 @@ void realtime_poller() try {
             if (current == g_realtime_sources.end() || current->second.get() != source.get())
                 continue;
             source->diagnostics.poll_duration_us = duration_us;
-            source->diagnostics.last_mt5_error = failure_code != 0 ? failure_code : (error_code == 1 ? 0 : error_code);
+            source->diagnostics.last_mt5_error = tail.error ? tail.error : forward.error;
             if (reconnected)
                 ++source->diagnostics.reconnects;
             const bool rewrite = update.gap_from >= 0;
@@ -509,8 +356,8 @@ void realtime_poller() try {
             }
             const auto &fresh = update.fresh;
             source->clock.observe(fresh.empty() ? nullptr : &fresh.back(), head,
-                                  furthest_seen_ms, after);
-            if (fatal || update.saturated || budget_exhausted) {
+                                  std::max(forward.newest_seen, tail.newest_seen), after);
+            if (forward.fatal || tail.fatal || update.saturated || budget_exhausted) {
                 source->status = MT5_SUBSCRIPTION_FAILED;
                 source->diagnostics.status = source->status;
                 source->retry_at = std::chrono::steady_clock::time_point{};
@@ -536,7 +383,7 @@ void realtime_poller() try {
                     source->clock.lag(after) > source->overlap_ms;
                 if (grow_overlap)
                     source->overlap_ms = std::min<int64_t>(kRealtimeMaxOverlapMs, source->overlap_ms * 2);
-                else if (!reconcile.empty() && source->overlap_ms > kRealtimeMinOverlapMs)
+                else if (!tail.rows.empty() && source->overlap_ms > kRealtimeMinOverlapMs)
                     source->overlap_ms = std::max<int64_t>(kRealtimeMinOverlapMs, source->overlap_ms / 2);
                 for (std::size_t offset = 0; offset < fresh.size();) {
                     const std::size_t count = std::min<std::size_t>(source->max_batch, fresh.size() - offset);
@@ -549,13 +396,13 @@ void realtime_poller() try {
                     offset += count;
                 }
             }
-            if (!forward_boundary.empty()) {
-                // forward_boundary is maintained as a single-timestamp
+            if (!forward.boundary.empty()) {
+                // forward.boundary is maintained as a single-timestamp
                 // payload multiset.  Late inserts from an older timestamp
                 // may be delivered in the same page, but they must never
                 // become part of the new cursor or make it move backwards.
-                source->cursor_time_msc = forward_boundary.front().time_msc;
-                source->cursor_boundary = std::move(forward_boundary);
+                source->cursor_time_msc = forward.boundary.front().time_msc;
+                source->cursor_boundary = std::move(forward.boundary);
             }
         }
     }

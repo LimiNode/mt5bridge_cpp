@@ -20,8 +20,10 @@ second private include tree. Use sibling names within an owner directory.
 Across owners and from tests use paths relative to the single, target-private
 `src` include root, e.g. `"trade/managed_worker.hpp"`. Never export this root.
 
-The large bridge translation unit is being reduced in responsibility slices;
-new market, trade, or dispatch code must not be added to `src/bridge/`.
+The market C adapters live with history or subscriptions. Share array conversion
+in `market/python_market.cpp` and the single interpreter admission in
+`runtime/call_admission.hpp`. The bridge adapter orchestrates lifecycle and
+legacy control-plane entry; keep new domain behavior in its owning directory.
 
 Keep `g_mutex` for lifecycle/state transitions and use the separate
 `g_python_mutex` for serialized interpreter calls. Python/MT5 operations must

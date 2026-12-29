@@ -81,7 +81,7 @@ consume the client or journal target.
 
 ## Public and private source layout
 
-Source layout mirrors the component boundary:
+Principal entry points (not an exhaustive directory listing):
 
 ```text
 include/
@@ -92,20 +92,23 @@ include/
     ├── market.h
     ├── market.hpp
     ├── market/{common,ticks,rates,realtime}.h
+    ├── market/{feed,bars,continuity}.hpp
     ├── trade.h
     ├── trade.hpp
-    ├── trade/{common,account,symbol,order_check,orders,positions,deals}.h
+    ├── trade/{common,account,symbol,order_check,orders,positions,deals,manager}.h
+    ├── trade/{manager,manager_types}.hpp
     ├── reconciliation.hpp
     ├── reconciliation/{graph,engine,coordinator,worker,
     │                  environment_consistency}.hpp
     ├── dispatch.hpp
-    └── dispatch/{journal,file_journal_store,broker_reversal,
+    └── dispatch/{journal,operation_journal,admission,file_journal_store,broker_reversal,
                   broker_reversal_reconciliation,operation_worker}.hpp
 
 src/
-├── bridge/mt5_bridge.cpp
-├── runtime/{runtime_lane.*,python_ref.hpp}
-├── trade/python_dispatch_transport.*
+├── bridge/{mt5_bridge,manager_api}.cpp
+├── runtime/{call_admission.*,runtime_lane.*,python_ref.hpp}
+├── market/{python_market,history,subscriptions}.cpp
+├── trade/{managed_session,managed_worker,python_dispatch_transport}.cpp
 └── dispatch/{file_journal_store,file_broker_allocation_store,
               file_managed_ownership_basis_store,
               file_managed_deal_settlement_store,one_shot_backend}.*
@@ -125,7 +128,16 @@ the DLL. The private logical managed-trade state lives in
 CPython-backed components share the narrow private
 `src/runtime/python_ref.hpp` ownership wrapper instead of defining local
 reference-counting helpers.
-Neither private seam is part of the consumer SDK.
+None of these private seams is part of the consumer SDK.
+
+The market C entry points live with the history buffers or the subscription
+registry. Both use the same runtime gate and thread-local error channel as
+the bridge. The poller alone advances publication credits. Both inclusive
+passes use the same bounded page walk; only the forward pass seeds its walk
+with the prior cursor bucket and can commit a new cursor. A partial pair
+cannot publish. On shutdown the lifecycle owner closes admission, detaches
+the poller under the mutex, joins outside it and drains active calls before
+Python teardown. No additional event queue or interpreter was introduced.
 
 Everything below `include/mt5bridge*` is consumer-facing SDK/API. The source
 under `src/` is implementation owned by native targets and must not be

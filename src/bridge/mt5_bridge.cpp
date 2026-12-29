@@ -10,6 +10,8 @@
 #include "runtime_entry.hpp"
 #include "manager_api.hpp"
 #include "market/realtime_ledger.hpp"
+#include "market/quote_clock.hpp"
+#include "market/python_tick_head.hpp"
 #include "python_ref.hpp"
 #include "python_fields.hpp"
 #include "runtime_lane.hpp"
@@ -99,6 +101,7 @@ struct RealtimeSource {
     int64_t cursor_time_msc = -1;
     int64_t overlap_ms = 1000;
     mt5bridge::market::RealtimeLedger ledger;
+    mt5bridge::market::QuoteClock clock;
     Mt5SubscriptionDiagnostics diagnostics{};
     uint32_t consecutive_failures = 0;
     std::chrono::steady_clock::time_point retry_at{};
@@ -108,6 +111,13 @@ struct RealtimeSource {
     uint64_t inconsistency_epoch = 0;
     int64_t recovery_from_msc = -1;
     int64_t recovery_to_msc = -1;
+
+    /// \brief Compute age at the actual diagnostic read, including between polls.
+    Mt5SubscriptionDiagnostics health() const {
+        auto result = diagnostics;
+        result.history_lag_ms = clock.lag();
+        return result;
+    }
 };
 /// \struct RealtimeSubscription
 /// \brief Logical subscriber cursor over a shared source ring.
@@ -1778,6 +1788,20 @@ RealtimePageRead read_realtime_page(const std::string &symbol, int64_t from_msc,
     return result;
 }
 
+/// \brief One separate market-data admission, not a cursor or a substitute history row.
+std::optional<Mt5Tick> read_tick_head(const std::string &symbol) {
+    RuntimeCallAdmission call;
+    if (!call)
+        return {};
+    GilScope gil(true);
+    PyRef mt5(PyImport_ImportModule("MetaTrader5"));
+    if (!mt5) {
+        PyErr_Clear();
+        return {};
+    }
+    return mt5bridge::market::python_tick_head(mt5.get(), symbol.c_str());
+}
+
 /// \brief Progressively warms a deep tick-history request before pagination.
 /// \param request Symbol and inclusive historical range.
 /// \param flags Effective COPY_TICKS_* filter.
@@ -2201,6 +2225,7 @@ void realtime_poller() try {
             bool reconnected = false;
             bool reconcile_complete = false;
             bool forward_complete = false;
+            int64_t furthest_seen_ms = -1;
             std::vector<Mt5Tick> forward_boundary;
             const auto poll_started = std::chrono::steady_clock::now();
             const int64_t now_msc = static_cast<int64_t>(std::chrono::duration_cast<
@@ -2251,6 +2276,7 @@ void realtime_poller() try {
                 bool saw_after_snapshot = false;
                 int64_t last_ts = page_from - 1;
                 for (const auto &tick : page) {
+                    furthest_seen_ms = std::max(furthest_seen_ms, tick.time_msc);
                     if (tick.time_msc > now_msc) {
                         saw_after_snapshot = true;
                         continue;
@@ -2371,6 +2397,7 @@ void realtime_poller() try {
                 std::size_t next_boundary_count = 0;
                 bool delivered_new_boundary = false;
                 for (const auto &tick : page) {
+                    furthest_seen_ms = std::max(furthest_seen_ms, tick.time_msc);
                     if (tick.time_msc < overlap_from || tick.time_msc > now_msc)
                         continue;
                     if (tick.time_msc < tail_from)
@@ -2431,6 +2458,8 @@ void realtime_poller() try {
             // No partial page (even one with data) spends publication credit.
             // The ledger is poller-owned; do the multiset work outside g_mutex.
             partial = partial || upstream_partial || !ok || !forward_complete || !reconcile_complete;
+            const auto head = partial ? std::optional<Mt5Tick>{} : read_tick_head(symbol);
+            const auto after = mt5bridge::market::ClockSample::now();
             mt5bridge::market::RealtimeLedger::Update update;
             if (budget_exhausted) {
                 update.gap(cursor < 0 ? source->initial_from_msc : std::min(cursor, overlap_from), now_msc);
@@ -2461,6 +2490,9 @@ void realtime_poller() try {
                     ? std::min(source->recovery_from_msc, update.gap_from) : update.gap_from;
                 source->recovery_to_msc = std::max(source->recovery_to_msc, update.gap_to);
             }
+            const auto &fresh = update.fresh;
+            source->clock.observe(fresh.empty() ? nullptr : &fresh.back(), head,
+                                  furthest_seen_ms, after);
             if (fatal || update.saturated || budget_exhausted) {
                 source->status = MT5_SUBSCRIPTION_FAILED;
                 source->diagnostics.status = source->status;
@@ -2482,17 +2514,9 @@ void realtime_poller() try {
             source->retry_at = std::chrono::steady_clock::time_point{};
             source->status = MT5_SUBSCRIPTION_READY;
             source->diagnostics.status = source->status;
-            const auto &fresh = update.fresh;
-            const auto observed = !reconcile.empty() ? reconcile.back().time_msc :
-                (!fresh.empty() ? fresh.back().time_msc : -1);
-            if (observed >= 0) {
-                const int64_t observed_at = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count());
-                source->diagnostics.history_lag_ms = std::max<int64_t>(0, observed_at - observed);
-            }
             if (!fresh.empty()) {
                 const bool grow_overlap = reconnected || rewrite ||
-                    source->diagnostics.history_lag_ms > source->overlap_ms;
+                    source->clock.lag(after) > source->overlap_ms;
                 if (grow_overlap)
                     source->overlap_ms = std::min<int64_t>(kRealtimeMaxOverlapMs, source->overlap_ms * 2);
                 else if (!reconcile.empty() && source->overlap_ms > kRealtimeMinOverlapMs)
@@ -4053,7 +4077,7 @@ MT5BRIDGE_EXPORT int mt5bridge_subscription_diagnostics(
         set_error("subscription has no sources");
         return -1;
     }
-    *diagnostics = it->second.members.front().source->diagnostics;
+    *diagnostics = it->second.members.front().source->health();
     return 0;
 } catch (...) {
     set_current_exception_error();
@@ -4069,7 +4093,7 @@ MT5BRIDGE_EXPORT int mt5bridge_subscription_source_diagnostics(
     const auto it = g_realtime_subscriptions.find(handle.id);
     if (it == g_realtime_subscriptions.end()) { set_error("unknown subscription handle"); return -1; }
     if (source_index >= it->second.members.size()) { set_error("source index out of range"); return -1; }
-    *diagnostics = it->second.members[source_index].source->diagnostics;
+    *diagnostics = it->second.members[source_index].source->health();
     return 0;
 } catch (...) {
     set_current_exception_error();

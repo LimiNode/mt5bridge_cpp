@@ -6,6 +6,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include <mt5bridge.hpp>
 
@@ -54,8 +55,8 @@ int main(int argc, char **argv) {
         bridge.load();
         bridge.initialize();
 
-        std::cout << "terminal_info="
-                  << bridge.eval(R"({"method":"terminal_info"})") << '\n';
+        std::cout << "terminal_metadata_available="
+                  << !bridge.eval(R"({"method":"terminal_info"})").empty() << '\n';
 
         const auto now = std::chrono::system_clock::now();
         const auto now_msc = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -105,7 +106,33 @@ int main(int argc, char **argv) {
                   << " to_msc=" << actual_to_msc << '\n';
         require_complete("rates", rates.size(), rate_diagnostics);
 
+        // A nonempty historical window can be hours behind Market Watch.
+        // The smoke is deliberately inconclusive on quiet sessions.
+        auto subscription = bridge.subscribe_ticks(symbol);
+        Mt5SubscriptionDiagnostics health{};
+        bool received = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            bridge.process_events(32, [](const Mt5SubscriptionEvent *event, void *context) {
+                if (event->type == MT5_SUBSCRIPTION_TICK_BATCH && event->count)
+                    *static_cast<bool *>(context) = true;
+                return 0;
+            }, &received);
+            if (!bridge.subscription_diagnostics(subscription.handle(), &health))
+                throw std::runtime_error("subscription unavailable");
+            if (health.history_lag_ms == MT5_HISTORY_CLOCK_UNCERTAIN)
+                break;
+            if (received && health.status == MT5_SUBSCRIPTION_READY && health.history_lag_ms >= 0)
+                break;
+        } while (std::chrono::steady_clock::now() < deadline);
+        std::cout << "history_available=1 received=" << received
+                  << " status=" << health.status << " history_lag_ms=" << health.history_lag_ms << '\n';
+        subscription.reset();
         bridge.shutdown();
+        if (!received || health.status != MT5_SUBSCRIPTION_READY || health.history_lag_ms < 0 ||
+            health.history_lag_ms > 2000)
+            throw std::runtime_error("current source head not proved; history only");
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "live smoke failed: " << error.what() << '\n';

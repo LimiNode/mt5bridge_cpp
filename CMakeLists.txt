@@ -128,6 +128,14 @@ target_link_libraries(mt5bridge_typed_managed_open_validation PRIVATE mt5bridge:
 if(BUILD_TESTING)
     target_compile_definitions(mt5bridge_journal PRIVATE MT5BRIDGE_LEASE_TEST_HOOKS)
     target_compile_definitions(mt5bridge_managed_trade_owner PRIVATE MT5BRIDGE_LEASE_TEST_HOOKS)
+    add_executable(mt5bridge_quote_clock_test tests/quote_clock_test.cpp)
+    target_link_libraries(mt5bridge_quote_clock_test PRIVATE mt5bridge::client)
+    target_include_directories(mt5bridge_quote_clock_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    if(MSVC)
+        target_compile_options(mt5bridge_quote_clock_test PRIVATE /W4 /WX /permissive-)
+    endif()
+    add_test(NAME mt5bridge_quote_clock COMMAND mt5bridge_quote_clock_test)
+
     add_executable(mt5bridge_reconciliation_graph_test tests/reconciliation_graph_test.cpp)
     target_link_libraries(mt5bridge_reconciliation_graph_test PRIVATE mt5bridge::client)
     add_test(NAME mt5bridge_reconciliation_graph
@@ -659,7 +667,8 @@ if(MT5BRIDGE_BUILD_RUNTIME)
             NAME mt5bridge_fake_runtime
             COMMAND ${CMAKE_COMMAND} -E env
                     "MT5BRIDGE_DLL=$<TARGET_FILE:mt5_bridge>"
-                    "${Python3_EXECUTABLE}" -m unittest tests.test_fake_mt5_runtime tests.test_realtime_overlap -v
+                    "${Python3_EXECUTABLE}" -m unittest tests.test_fake_mt5_runtime
+                    tests.test_realtime_overlap tests.test_realtime_clock -v
         )
         set_tests_properties(mt5bridge_fake_runtime PROPERTIES
             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"

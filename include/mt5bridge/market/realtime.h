@@ -97,13 +97,20 @@ typedef struct Mt5SubscriptionEvent {
     const Mt5SnapshotView *snapshot; ///< Snapshot payload, or NULL for non-snapshot events.
 } Mt5SubscriptionEvent;
 
+/// \brief No realtime tick since source creation; not proof of a closed market.
+#define MT5_HISTORY_NO_TICK ((int64_t)-1)
+/// \brief Source rows beyond IPC completion or a detected wall clock discontinuity.
+#define MT5_HISTORY_CLOCK_UNCERTAIN ((int64_t)-2)
+/// \brief Data delivered but the latest payload could not be corroborated.
+#define MT5_HISTORY_HEAD_UNVERIFIED ((int64_t)-3)
+
 /// \struct Mt5SubscriptionDiagnostics
 /// \brief Latest source health and reconciliation counters.
 typedef struct Mt5SubscriptionDiagnostics {
     int32_t last_mt5_error;      ///< Last MT5 error observed by the source.
     uint32_t reconnects;         ///< Successful terminal reconnects.
     uint32_t consecutive_failures; ///< Consecutive failed polls.
-    int64_t history_lag_ms;      ///< Age of the newest observed tick.
+    int64_t history_lag_ms;      ///< Age of matched head, or negative MT5_HISTORY_* reason.
     uint64_t poll_duration_us;   ///< Duration of the latest poll call.
     uint32_t history_rewrites;   ///< Observable overlap rewrite count.
     uint32_t gap_reason;         ///< Upstream inconsistency reason; consumer overflow is per member.

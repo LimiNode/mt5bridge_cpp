@@ -217,6 +217,30 @@ Until snapshot delivery is implemented, non-zero `stale_after_ms` is rejected
 instead of silently ignored.
 Shutdown signals and joins the poller before MetaTrader or CPython teardown.
 
+## Is this a current quote?
+
+`READY` means a clean history traversal, **not** market readiness. Check the
+signed `history_lag_ms` in fresh per-source diagnostics. ABI 8 retains the
+same POD size. Never cast this value to unsigned or compare only to an upper
+age bound. Rebuild consumers that assumed zero for empty history.
+
+* `MT5_HISTORY_NO_TICK` (-1): no delivered row for this physical source.
+* `MT5_HISTORY_CLOCK_UNCERTAIN` (-2): a source timestamp exceeded even the
+  IPC completion time, or UTC stepped relative to monotonic time. Recreate
+  the physical source after resolving a local clock step. There is no
+  server offset correction. A tick inside IPC waits for the next horizon.
+* `MT5_HISTORY_HEAD_UNVERIFIED` (-3): no valid `symbol_info_tick`, an
+  unmatched payload (including a filtered stream), or a newer unseen row.
+* Otherwise, age of the latest matched full payload, reevaluated on every
+  diagnostic call even outside the overlap. Still require recent local
+  delivery, no unrepaired GAP and a running source. Check known prices; no
+  time measurement grants session or trading permission.
+
+A timestamp behind subscription start can equally mean silence or an old
+clock. Never infer a weekend or closed market from that alone. The terminal
+hint is read separately, never used to publish data or advance pagination.
+See [qualification](beta1-qualification.md) for a real split-clock example.
+
 ## NumPy-to-POD benchmark
 
 `tests/benchmark_numpy_to_pod.py` exercises the public DLL ABI with a

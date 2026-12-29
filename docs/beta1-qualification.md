@@ -40,3 +40,39 @@ printed as JSON arrays in source-index order.
 No duplicates in either run. All missing ticks in the deliberately stalled
 consumers were accounted for by GAP counts. Synchronous terminal calls still
 delay unrelated sources; there is no per-symbol thread or parallel Python.
+
+## A2 — read-only terminal check (base bceb9dc)
+
+Only on a running, already connected DEMO instance with visible symbols.
+Use a trusted production DLL and matching isolated CPython environment:
+
+```powershell
+venv/Scripts/python.exe -I -B tests/inspect_demo_market.py --terminal 'E:/Program Files/MetaTrader 5/terminal64.exe' --dll build_beta1_prod/bin/Release/mt5_bridge.dll EURUSD AUDCAD AUDJPY
+```
+
+The probe logs UTC ns and monotonic ns around calls, clips widened Python
+ranges to the original milliseconds and compares all fields, not just bid.
+Windows UTC+03:00, last Windows Time phase offset +1.579 ms (not an
+independent reference clock), terminal 6416, CPython 3.11.9, MetaTrader5
+5.0.6180. Baseline 391aa82d reported READY and 123/120/88 ms lag despite
+source timestamps about two hours ahead of the host. A2 measurement:
+
+| Symbol | Head ms | Head minus host ms | Last callback ms | Rows in 6 s | Lag |
+|---|---:|---:|---:|---:|---:|
+| EURUSD | 1798547574241 | +7199897 | 1798540380490 | 6 | -2 |
+| AUDCAD | 1798547574251 | +7199489 | 1798540381535 | 24 | -2 |
+| AUDJPY | 1798547575147 | +7199969 | 1798540381536 | 16 | -2 |
+
+For each captured head: zero hits in the 10-second host window and exactly
+one in the source window in Python from/range and DLL history. The head changed
+during the last two probes. Each sampled final callback matched once in all
+three rereads, but **not** the terminal head. M1 and M5 opened at matching raw
+seconds in both time domains. All 12 comparisons agreed on previous bars;
+11/12 agreed on the still-forming tail (AUDJPY M5 changed between calls).
+Use neither host-window data nor empirical offset correction as trading
+authority. Realtime bot readiness on this terminal is **not established**.
+
+90-day observation window (89 days back, one day ahead): both readers returned
+zero orders, one non-trading deal and no BUY/SELL executions. Consequently
+ticket/position setup, completion and execution clocks remain **untested**.
+No new deal, journal, selection, login or account change was requested.

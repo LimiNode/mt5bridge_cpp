@@ -4,6 +4,7 @@
 #include "file_store_support.hpp"
 
 #include <mt5bridge/dispatch/broker_reversal.hpp>
+#include <mt5bridge/dispatch/managed_deal_settlement.hpp>
 
 #include <algorithm>
 #include <iomanip>
@@ -19,6 +20,44 @@
 #endif
 
 namespace mt5bridge::file_store_support {
+
+void append_provenance(std::vector<std::uint8_t> &bytes,
+                       const BrokerReversalProvenance &provenance) {
+    append_u64(bytes, provenance.graph_instance_id);
+    append_u64(bytes, provenance.pre_graph_revision);
+    append_u64(bytes, provenance.post_graph_revision);
+    append_u64(bytes, provenance.pre_positions_revision);
+    append_u64(bytes, provenance.post_positions_revision);
+    append_u64(bytes, provenance.history_deals_revision);
+    append_u64(bytes, provenance.evidence_digest);
+}
+
+bool read_provenance(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
+                     BrokerReversalProvenance &provenance) {
+    return read_u64(bytes, offset, provenance.graph_instance_id) &&
+           read_u64(bytes, offset, provenance.pre_graph_revision) &&
+           read_u64(bytes, offset, provenance.post_graph_revision) &&
+           read_u64(bytes, offset, provenance.pre_positions_revision) &&
+           read_u64(bytes, offset, provenance.post_positions_revision) &&
+           read_u64(bytes, offset, provenance.history_deals_revision) &&
+           read_u64(bytes, offset, provenance.evidence_digest);
+}
+
+void append_provenance(std::vector<std::uint8_t> &bytes,
+                       const ManagedSettlementProvenance &provenance) {
+    append_u64(bytes, provenance.graph_instance_id);
+    append_u64(bytes, provenance.graph_revision);
+    append_u64(bytes, provenance.history_deals_revision);
+    append_u64(bytes, provenance.evidence_digest);
+}
+
+bool read_provenance(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
+                     ManagedSettlementProvenance &provenance) {
+    return read_u64(bytes, offset, provenance.graph_instance_id) &&
+           read_u64(bytes, offset, provenance.graph_revision) &&
+           read_u64(bytes, offset, provenance.history_deals_revision) &&
+           read_u64(bytes, offset, provenance.evidence_digest);
+}
 
 std::uint64_t fnv1a(const std::string &value) {
     std::uint64_t result = 1469598103934665603ULL;

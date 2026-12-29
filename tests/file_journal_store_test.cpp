@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -87,6 +88,28 @@ void append_u32(std::vector<std::uint8_t> &bytes, std::uint32_t value) {
 void append_u64(std::vector<std::uint8_t> &bytes, std::uint64_t value) {
     for (unsigned shift = 0; shift != 64; shift += 8)
         bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+
+/// \brief Different field values make reordering visible; exercise nonzero starting offsets.
+template<class Provenance>
+void provenance_fixture(const Provenance &original, std::initializer_list<std::uint64_t> fields) {
+    std::vector<std::uint8_t> expected{0xAC};
+    for (const auto value : fields)
+        append_u64(expected, value);
+    std::vector<std::uint8_t> bytes{0xAC};
+    mt5bridge::file_store_support::append_provenance(bytes, original);
+    require(bytes == expected, "provenance wire encoding changed");
+    Provenance decoded{};
+    std::size_t offset = 1;
+    require(mt5bridge::file_store_support::read_provenance(expected, offset, decoded) &&
+                decoded == original && offset == expected.size(),
+            "provenance wire decoding changed");
+    while (bytes.size() > 1) {
+        bytes.pop_back();
+        offset = 1;
+        require(!mt5bridge::file_store_support::read_provenance(bytes, offset, decoded),
+                "truncated provenance was accepted");
+    }
 }
 
 std::uint32_t read_u32(const std::vector<std::uint8_t> &bytes, std::size_t offset) {
@@ -533,6 +556,10 @@ int main() {
         mt5bridge::WindowsFileJournalStore store(directory);
         require(store.ready(), "file journal store did not open its directory");
         broker_volume_fixture();
+        provenance_fixture(mt5bridge::ManagedSettlementProvenance{11, 33, 22, 44},
+                           {11, 33, 22, 44});
+        provenance_fixture(mt5bridge::BrokerReversalProvenance{11, 55, 66, 22, 33, 44, 77},
+                           {11, 55, 66, 22, 33, 44, 77});
         check_request_encoding_compatibility(encoding_compatibility_directory);
 
         const auto legacy_v1_key = key(70, 71);

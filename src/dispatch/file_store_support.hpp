@@ -9,9 +9,26 @@
 #include <string>
 #include <vector>
 
-namespace mt5bridge { struct BrokerVolume; }
+namespace mt5bridge {
+struct BrokerVolume;
+struct BrokerReversalProvenance;
+struct ManagedSettlementProvenance;
+}
 
 namespace mt5bridge::file_store_support {
+
+/// \brief Append the historical seven-field reversal tuple in wire order.
+void append_provenance(std::vector<std::uint8_t> &bytes,
+                       const BrokerReversalProvenance &provenance);
+/// \brief Read the historical seven-field reversal tuple in wire order.
+bool read_provenance(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
+                     BrokerReversalProvenance &provenance);
+/// \brief Append the historical four-field settlement tuple in wire order.
+void append_provenance(std::vector<std::uint8_t> &bytes,
+                       const ManagedSettlementProvenance &provenance);
+/// \brief Read the historical four-field settlement tuple in wire order.
+bool read_provenance(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
+                     ManagedSettlementProvenance &provenance);
 
 constexpr std::size_t kMaxStringBytes = 1U << 20;
 constexpr std::size_t kMaxPayloadBytes = 16U << 20;

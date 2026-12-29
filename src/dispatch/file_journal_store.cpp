@@ -665,13 +665,7 @@ std::optional<std::vector<std::uint8_t>> serialize_broker_reversal_body(
     append_broker_volume(body, record.deal_volume);
     append_broker_volume(body, record.broker_close_leg);
     append_broker_volume(body, record.broker_reverse_open_leg);
-    append_u64(body, record.provenance.graph_instance_id);
-    append_u64(body, record.provenance.pre_graph_revision);
-    append_u64(body, record.provenance.post_graph_revision);
-    append_u64(body, record.provenance.pre_positions_revision);
-    append_u64(body, record.provenance.post_positions_revision);
-    append_u64(body, record.provenance.history_deals_revision);
-    append_u64(body, record.provenance.evidence_digest);
+    append_provenance(body, record.provenance);
     return body.size() <= kMaxBrokerReversalBodyBytes
                ? std::optional<std::vector<std::uint8_t>>(std::move(body))
                : std::nullopt;
@@ -739,13 +733,7 @@ std::optional<BrokerReversalRecord> deserialize_broker_reversal(
         !read_broker_volume(body, body_offset, record.deal_volume) ||
         !read_broker_volume(body, body_offset, record.broker_close_leg) ||
         !read_broker_volume(body, body_offset, record.broker_reverse_open_leg) ||
-        !read_u64(body, body_offset, record.provenance.graph_instance_id) ||
-        !read_u64(body, body_offset, record.provenance.pre_graph_revision) ||
-        !read_u64(body, body_offset, record.provenance.post_graph_revision) ||
-        !read_u64(body, body_offset, record.provenance.pre_positions_revision) ||
-        !read_u64(body, body_offset, record.provenance.post_positions_revision) ||
-        !read_u64(body, body_offset, record.provenance.history_deals_revision) ||
-        !read_u64(body, body_offset, record.provenance.evidence_digest) ||
+        !read_provenance(body, body_offset, record.provenance) ||
         body_offset != body.size())
         return std::nullopt;
     record.margin_mode = static_cast<BrokerMarginMode>(margin_mode);

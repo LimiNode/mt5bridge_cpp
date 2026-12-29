@@ -70,44 +70,6 @@ bool valid_managed_settlement_transition(const OperationRecord &base,
            late_partial_settlement;
 }
 
-void append_managed_provenance(std::vector<std::uint8_t> &bytes,
-                               const ManagedSettlementProvenance &value) {
-    append_u64(bytes, value.graph_instance_id);
-    append_u64(bytes, value.graph_revision);
-    append_u64(bytes, value.history_deals_revision);
-    append_u64(bytes, value.evidence_digest);
-}
-
-bool read_managed_provenance(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
-                             ManagedSettlementProvenance &value) {
-    return read_u64(bytes, offset, value.graph_instance_id) &&
-           read_u64(bytes, offset, value.graph_revision) &&
-           read_u64(bytes, offset, value.history_deals_revision) &&
-           read_u64(bytes, offset, value.evidence_digest);
-}
-
-void append_broker_provenance(std::vector<std::uint8_t> &bytes,
-                              const BrokerReversalProvenance &value) {
-    append_u64(bytes, value.graph_instance_id);
-    append_u64(bytes, value.pre_graph_revision);
-    append_u64(bytes, value.post_graph_revision);
-    append_u64(bytes, value.pre_positions_revision);
-    append_u64(bytes, value.post_positions_revision);
-    append_u64(bytes, value.history_deals_revision);
-    append_u64(bytes, value.evidence_digest);
-}
-
-bool read_broker_provenance(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
-                            BrokerReversalProvenance &value) {
-    return read_u64(bytes, offset, value.graph_instance_id) &&
-           read_u64(bytes, offset, value.pre_graph_revision) &&
-           read_u64(bytes, offset, value.post_graph_revision) &&
-           read_u64(bytes, offset, value.pre_positions_revision) &&
-           read_u64(bytes, offset, value.post_positions_revision) &&
-           read_u64(bytes, offset, value.history_deals_revision) &&
-           read_u64(bytes, offset, value.evidence_digest);
-}
-
 bool append_baseline(std::vector<std::uint8_t> &bytes,
                      const ReconciliationBaseline &baseline) {
     if (!baseline.valid() || !append_string(bytes, baseline.account().server))
@@ -326,7 +288,7 @@ bool append_fact(std::vector<std::uint8_t> &bytes, const ManagedDealSettlement &
     append_u64(bytes, fact.key.deal_ticket);
     append_u64(bytes, fact.source_operation_revision);
     append_u64(bytes, fact.managed_logical_units);
-    append_managed_provenance(bytes, fact.provenance);
+    append_provenance(bytes, fact.provenance);
     return true;
 }
 
@@ -341,7 +303,7 @@ bool read_fact(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
            read_u64(bytes, offset, fact.key.deal_ticket) &&
            read_u64(bytes, offset, fact.source_operation_revision) &&
            read_u64(bytes, offset, fact.managed_logical_units) &&
-           read_managed_provenance(bytes, offset, fact.provenance) && fact.valid();
+           read_provenance(bytes, offset, fact.provenance) && fact.valid();
 }
 
 bool append_frontier(std::vector<std::uint8_t> &bytes,
@@ -357,7 +319,7 @@ bool append_frontier(std::vector<std::uint8_t> &bytes,
     append_u64(bytes, frontier.operation_key.operation_id);
     append_u64(bytes, frontier.operation_revision);
     append_u64(bytes, frontier.settled_volume);
-    append_managed_provenance(bytes, frontier.provenance);
+    append_provenance(bytes, frontier.provenance);
     append_u32(bytes, static_cast<std::uint32_t>(frontier.entries.size()));
     for (const auto &entry : frontier.entries) {
         append_u64(bytes, entry.deal_ticket);
@@ -378,7 +340,7 @@ bool read_frontier(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
         !read_u64(bytes, offset, frontier.operation_key.operation_id) ||
         !read_u64(bytes, offset, frontier.operation_revision) ||
         !read_u64(bytes, offset, frontier.settled_volume) ||
-        !read_managed_provenance(bytes, offset, frontier.provenance) ||
+        !read_provenance(bytes, offset, frontier.provenance) ||
         !read_u32(bytes, offset, count) || count == 0 || count > kMaxEntries)
         return false;
     frontier.entries.reserve(count);
@@ -407,7 +369,7 @@ bool append_staged(std::vector<std::uint8_t> &bytes,
     append_u64(bytes, staged.basis_key.operation_key.account.login);
     append_u64(bytes, staged.basis_key.operation_key.trade_id);
     append_u64(bytes, staged.basis_key.operation_key.operation_id);
-    append_broker_provenance(bytes, staged.broker_provenance);
+    append_provenance(bytes, staged.broker_provenance);
     append_u64(bytes, staged.base_operation_revision);
     append_u64(bytes, staged.target_operation_revision);
     append_u64(bytes, staged.close_intent_digest);
@@ -425,7 +387,7 @@ bool read_staged(const std::vector<std::uint8_t> &bytes, std::size_t &offset,
            read_u64(bytes, offset, staged.basis_key.operation_key.account.login) &&
            read_u64(bytes, offset, staged.basis_key.operation_key.trade_id) &&
            read_u64(bytes, offset, staged.basis_key.operation_key.operation_id) &&
-           read_broker_provenance(bytes, offset, staged.broker_provenance) &&
+           read_provenance(bytes, offset, staged.broker_provenance) &&
            read_u64(bytes, offset, staged.base_operation_revision) &&
            read_u64(bytes, offset, staged.target_operation_revision) &&
            read_u64(bytes, offset, staged.close_intent_digest) && staged.valid();

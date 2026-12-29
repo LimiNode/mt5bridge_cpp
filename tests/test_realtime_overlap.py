@@ -1,0 +1,132 @@
+"""Exercise inclusive live pagination across several complete two-read epochs."""
+import ctypes as c
+import sys
+import time
+import unittest
+
+from tests import test_fake_mt5_runtime as rt
+
+
+class OverlapTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        rt.FakeMt5RuntimeTests.setUpClass()
+        cls.dll = rt.FakeMt5RuntimeTests.module
+        cls.callback = rt.FakeMt5RuntimeTests.event_callback_type
+
+    def observe(self, timestamps, reads, *, errors=None, capacities=(32,), slow_read=None):
+        """A letter is a whole payload; repeating one means identical occurrences."""
+        fake = rt.fake_module([])
+        polls = []
+
+        def fetch(symbol, when, count, flags):
+            lower = round(when.timestamp() * 1000)
+            polls.append(lower)
+            n = len(polls)
+            if n == slow_read:
+                time.sleep(1.05)  # Make the next overlap start beyond the last delivery.
+            image = ("", "") + reads
+            pick = [ord(ch) - ord("A") for ch in image[min(n, len(image)) - 1]]
+            rows = rt.page(polls[0], len(timestamps))
+            rows["time_msc"] = [polls[0] + offset for offset in timestamps]
+            rows["time"] = rows["time_msc"] // 1000
+            rows = rows[pick]
+            fake.last = ((errors or {}).get(n, 1), "fixture")
+            return rows[rows["time_msc"] >= lower][:count].copy()
+
+        fake.copy_ticks_from = fetch
+        sys.modules["MetaTrader5"] = fake
+        self.addCleanup(sys.modules.pop, "MetaTrader5", None)
+        self.assertEqual(self.dll.mt5bridge_initialize(None), 0)
+        self.addCleanup(self.dll.mt5bridge_shutdown)
+        src = rt.Mt5TickSourceRequest(b"PAIR", 0, 0)
+        consumers = {}
+        for capacity in capacities:
+            req = rt.Mt5SubscriptionRequest(c.pointer(src), 1, 25, 1, capacity, 0, 0, (0, 0))
+            handle = rt.Mt5SubscriptionHandle()
+            self.assertEqual(self.dll.mt5bridge_subscribe_ticks(c.byref(req), c.byref(handle)), 0)
+            self.addCleanup(self.dll.mt5bridge_unsubscribe, handle)
+            consumers[handle.id] = ([], [])
+
+        @self.callback
+        def collect(event, user):
+            data = event.contents
+            seen, gaps = consumers[data.handle.id]
+            if data.type == rt.MT5_SUBSCRIPTION_GAP:
+                gaps.append((data.gap_reason, data.recovery_from_msc - polls[0],
+                             data.recovery_to_msc - polls[0], data.dropped))
+            if data.type == rt.MT5_SUBSCRIPTION_TICK_BATCH:
+                ticks = c.cast(data.ticks, c.POINTER(rt.Mt5Tick))
+                seen.extend((ticks[j].time_msc - polls[0], ticks[j].volume)
+                            for j in range(data.count))
+            return 0
+
+        required = len(reads) + 10
+        deadline = time.monotonic() + 5
+        while len(polls) < required and time.monotonic() < deadline:
+            time.sleep(.005)
+            if len(capacities) == 1:
+                self.assertGreaterEqual(self.dll.mt5bridge_process_events(64, collect, None), 0)
+        self.assertGreaterEqual(len(polls), required)
+        self.assertGreaterEqual(self.dll.mt5bridge_process_events(64, collect, None), 0)
+        return list(consumers.values())
+
+    def check_stable(self, times, reads, expected, **kwargs):
+        (seen, gaps), = self.observe(times, reads, **kwargs)
+        self.assertEqual(gaps, [])
+        self.assertEqual(seen, [(times[i], i) for i in expected])
+
+    def test_later(self):
+        self.check_stable([0, 1], ("A", "AB"), [0, 1])
+
+    def test_same_time(self):
+        self.check_stable([0, 0], ("A", "AB"), [0, 1])
+
+    def test_identical(self):
+        self.check_stable([0], ("A", "AA"), [0, 0])
+
+    def test_stable_control(self):
+        self.check_stable([0, 1], ("AB", "AB"), [0, 1])
+
+    def test_skip_middle_control(self):
+        self.check_stable([0, 1, 2], ("A", "AB", "AC", "ABC"), [0, 1, 2])
+
+    def test_interleaved_rows_in_one_epoch(self):
+        self.check_stable([0, 1, 2], ("AC", "ABC"), [0, 1, 2])
+
+    def test_row_removed_during_same_epoch(self):
+        (seen, gaps), = self.observe([0, 1], ("AB", "A"))
+        self.assertEqual(seen, [(0, 0), (1, 1)])
+        self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 1, 1, 0)])
+
+    def test_empty_forward(self):
+        self.check_stable([0, 1], ("", "AB"), [0, 1])
+
+    def test_boundary_rotation(self):
+        self.check_stable([0, 0], ("AA", "AAB", "BAA", "ABAA", "BAAA"), [0, 0, 1, 0])
+
+    def test_delayed_forward_after_tail_expired(self):
+        self.check_stable([0, 1], ("A", "AB", "AB"), [0, 1], slow_read=4)
+
+    def test_partial_never_spends_credit(self):
+        for code in (4403, -10005):
+            with self.subTest(code=code):
+                self.check_stable([0, 1, 2], ("A", "AB", "ABC", "ABC", "ABC"),
+                                  [0, 1, 2], errors={6: code})
+            self.doCleanups()
+
+    def test_late_insert_then_delete_then_restore(self):
+        (seen, gaps), = self.observe([0, 1, 2], ("AC", "AC", "ABC", "ABC", "AC", "AC",
+                                              "AC", "AC", "ABC", "ABC"))
+        self.assertEqual(seen, [(0, 0), (2, 2), (1, 1)])
+        self.assertEqual(len(gaps), 3)
+        for reason, start, end, _ in gaps:
+            self.assertEqual(reason, rt.MT5_GAP_SOURCE_INCONSISTENCY)
+            self.assertLessEqual(start, 1)
+            self.assertGreaterEqual(end, 1)
+
+    def test_shared_ring_respects_individual_backlogs(self):
+        large, small = self.observe([0, 1, 2], ("A", "ABC"), capacities=(32, 1))
+        self.assertEqual(large, ([(0, 0), (1, 1), (2, 2)], []))
+        self.assertEqual(small[0], [(2, 2)])
+        self.assertEqual([(r, lost) for r, _, _, lost in small[1]], [(1, 2)])

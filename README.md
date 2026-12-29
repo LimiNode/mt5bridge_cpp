@@ -340,7 +340,8 @@ embedded runtime cannot discover it automatically.
 - The legacy JSON `open_market_buy` convenience method is disabled in ABI 8;
   managed sends use the journal barrier and one-shot internal backend.
 - Realtime consumers use `mt5bridge_subscribe_ticks()` and host-driven
-  `mt5bridge_process_events()`; overflow is reported as an explicit GAP event.
+  `mt5bridge_process_events()`. Overlap and forward reads share full-payload
+  occurrence counts; a history rewrite or subscriber overflow emits a GAP.
 - Only 64‑bit Windows builds are supported.
 - The CPython-backed runtime currently supports and is tested with Python 3.11.x.
 - The C++ client resolves the DLL to an absolute path and restricts dependency

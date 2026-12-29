@@ -9,6 +9,7 @@
 #include "observation_buffers.hpp"
 #include "runtime_entry.hpp"
 #include "manager_api.hpp"
+#include "market/realtime_ledger.hpp"
 #include "python_ref.hpp"
 #include "python_fields.hpp"
 #include "runtime_lane.hpp"
@@ -57,6 +58,7 @@ using mt5bridge::runtime::RuntimeCallLane;
 using mt5bridge::runtime::RuntimeLane;
 using mt5bridge::runtime::PyRef;
 using mt5bridge::runtime::trade_field;
+using mt5bridge::market::tick_payload_key;
 
 std::mutex g_mutex;
 // Serializes calls into the embedded interpreter without extending the state mutex
@@ -96,17 +98,13 @@ struct RealtimeSource {
     uint64_t next_sequence = 1;
     int64_t cursor_time_msc = -1;
     int64_t overlap_ms = 1000;
-    std::vector<Mt5Tick> overlap_snapshot;
+    mt5bridge::market::RealtimeLedger ledger;
     Mt5SubscriptionDiagnostics diagnostics{};
     uint32_t consecutive_failures = 0;
     std::chrono::steady_clock::time_point retry_at{};
     Mt5SubscriptionStatus status = MT5_SUBSCRIPTION_STARTING;
     std::deque<RealtimeBatch> ring;
-    bool observed_valid = false;
-    int64_t observed_cursor_time_msc = -1;
     std::vector<Mt5Tick> cursor_boundary;
-    std::vector<Mt5Tick> observed_boundary;
-    bool recovery_from_committed = false;
     uint64_t inconsistency_epoch = 0;
     int64_t recovery_from_msc = -1;
     int64_t recovery_to_msc = -1;
@@ -2133,14 +2131,12 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
     return true;
 }
 
-/// \brief Polls all active physical realtime sources while the runtime is alive.
+/// \brief One physical poller entry per symbol and effective COPY_TICKS filter.
 std::string realtime_source_key(const char *symbol, uint32_t flags) {
     return std::string(symbol) + "\n" + std::to_string(flags);
 }
 
-std::string tick_payload_key(const Mt5Tick &tick) {
-    return std::string(reinterpret_cast<const char *>(&tick), sizeof(tick));
-}
+/// \brief Polls all active physical realtime sources while the runtime is alive.
 
 void realtime_poller() try {
     for (;;) {
@@ -2178,9 +2174,8 @@ void realtime_poller() try {
         for (const auto &source : sources) {
             const auto now = std::chrono::steady_clock::now();
             std::string symbol;
-            uint32_t flags = 0, interval = 250, max_batch = 1024, capacity = 64;
+            uint32_t flags = 0, interval = 250, max_batch = 1024;
             int64_t cursor = -1, overlap_ms = 1000;
-            std::vector<Mt5Tick> old_overlap;
             std::vector<Mt5Tick> boundary_snapshot;
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
@@ -2188,11 +2183,10 @@ void realtime_poller() try {
                     continue;
                 source->next_poll = now + std::chrono::milliseconds(source->interval_ms);
                 symbol = source->symbol; flags = source->flags; interval = source->interval_ms;
-                max_batch = source->max_batch; capacity = source->capacity;
-                const bool use_observed = source->observed_valid && !source->recovery_from_committed;
-                cursor = use_observed ? source->observed_cursor_time_msc : source->cursor_time_msc;
-                boundary_snapshot = use_observed ? source->observed_boundary : source->cursor_boundary;
-                overlap_ms = source->overlap_ms; old_overlap = source->overlap_snapshot;
+                max_batch = source->max_batch;
+                cursor = source->cursor_time_msc;
+                boundary_snapshot = source->cursor_boundary;
+                overlap_ms = source->overlap_ms;
             }
 
             std::vector<Mt5Tick> forward;
@@ -2335,7 +2329,7 @@ void realtime_poller() try {
             }
             forward_boundary = std::move(boundary_records);
             const int64_t overlap_from = std::max<int64_t>(
-                source->initial_from_msc, std::max<int64_t>(0, now_msc - overlap_ms));
+                source->initial_from_msc, std::max(source->ledger.retained_from, now_msc - overlap_ms));
             int64_t tail_from = overlap_from;
             std::unordered_map<std::string, std::size_t> tail_boundary;
             std::size_t tail_boundary_count = 0;
@@ -2434,6 +2428,17 @@ void realtime_poller() try {
                     break;
                 }
             }
+            // No partial page (even one with data) spends publication credit.
+            // The ledger is poller-owned; do the multiset work outside g_mutex.
+            partial = partial || upstream_partial || !ok || !forward_complete || !reconcile_complete;
+            mt5bridge::market::RealtimeLedger::Update update;
+            if (budget_exhausted) {
+                update.gap(cursor < 0 ? source->initial_from_msc : std::min(cursor, overlap_from), now_msc);
+            } else if (!partial) {
+                update = source->ledger.merge(cursor, boundary_snapshot, forward, reconcile,
+                    overlap_from, now_msc, std::max(source->initial_from_msc,
+                    now_msc - kRealtimeMaxOverlapMs), kRealtimeEpochTickLimit);
+            }
             const auto duration_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - poll_started).count());
 
@@ -2447,115 +2452,38 @@ void realtime_poller() try {
             source->diagnostics.last_mt5_error = failure_code != 0 ? failure_code : (error_code == 1 ? 0 : error_code);
             if (reconnected)
                 ++source->diagnostics.reconnects;
-            if (fatal) {
+            const bool rewrite = update.gap_from >= 0;
+            if (rewrite) {
+                ++source->diagnostics.history_rewrites;
+                source->diagnostics.gap_reason = MT5_GAP_SOURCE_INCONSISTENCY;
+                ++source->inconsistency_epoch;
+                source->recovery_from_msc = source->recovery_from_msc >= 0
+                    ? std::min(source->recovery_from_msc, update.gap_from) : update.gap_from;
+                source->recovery_to_msc = std::max(source->recovery_to_msc, update.gap_to);
+            }
+            if (fatal || update.saturated || budget_exhausted) {
                 source->status = MT5_SUBSCRIPTION_FAILED;
-                source->diagnostics.status = MT5_SUBSCRIPTION_FAILED;
+                source->diagnostics.status = source->status;
                 source->retry_at = std::chrono::steady_clock::time_point{};
                 continue;
             }
-            if (!ok && forward.empty() && reconcile.empty()) {
+            if (partial) {
                 ++source->consecutive_failures;
                 source->diagnostics.consecutive_failures = source->consecutive_failures;
                 source->status = MT5_SUBSCRIPTION_RECONNECTING;
                 source->diagnostics.status = source->status;
                 const uint32_t shift = std::min<uint32_t>(source->consecutive_failures, 5u);
-                source->retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min<uint32_t>(5000u, 100u << shift));
+                source->retry_at = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::min<uint32_t>(5000u, 100u << shift));
                 continue;
             }
-            if (!ok || !forward_complete)
-                partial = true;
-            const bool requires_committed_replay =
-                upstream_partial || (!forward_complete && !budget_exhausted);
-            if (requires_committed_replay)
-                source->recovery_from_committed = true;
-            if (partial) {
-                if (!budget_exhausted)
-                    ++source->consecutive_failures;
-                source->diagnostics.consecutive_failures = source->consecutive_failures;
-                source->status = MT5_SUBSCRIPTION_RECONNECTING;
-                source->diagnostics.status = source->status;
-                if (budget_exhausted)
-                    source->retry_at = std::chrono::steady_clock::now();
-                else {
-                    const uint32_t shift = std::min<uint32_t>(source->consecutive_failures, 5u);
-                    source->retry_at = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(std::min<uint32_t>(5000u, 100u << shift));
-                }
-            } else {
-                source->consecutive_failures = 0;
-                source->diagnostics.consecutive_failures = 0;
-                source->retry_at = std::chrono::steady_clock::time_point{};
-                source->status = MT5_SUBSCRIPTION_READY;
-                source->diagnostics.status = source->status;
-                source->recovery_from_committed = false;
-            }
-
-            std::unordered_map<std::string, std::size_t> previous;
-            const int64_t current_now_msc = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count());
-            const int64_t current_overlap_from = std::max<int64_t>(
-                source->initial_from_msc, std::max<int64_t>(0, current_now_msc - overlap_ms));
-            for (const auto &tick : old_overlap)
-                if (tick.time_msc >= current_overlap_from)
-                    ++previous[tick_payload_key(tick)];
-            // The committed boundary is a delivery fact, even when MT5 has
-            // not returned a complete overlap snapshot for this epoch. Include
-            // it in reconciliation so a multiplicity increase (A×2 -> A×3)
-            // contributes only the genuinely new occurrence.
-            std::unordered_map<std::string, std::size_t> boundary_counts;
-            for (const auto &tick : source->cursor_boundary)
-                if (tick.time_msc >= current_overlap_from)
-                    ++boundary_counts[tick_payload_key(tick)];
-            for (const auto &entry : boundary_counts)
-                previous[entry.first] = std::max(previous[entry.first], entry.second);
-            std::unordered_map<std::string, std::size_t> forward_keys;
-            for (const auto &tick : forward) ++forward_keys[tick_payload_key(tick)];
-            std::vector<Mt5Tick> fresh;
-            // Forward traversal starts at the committed timestamp and payload
-            // boundary, so its records are already distinct from committed
-            // delivery.  Do
-            // not deduplicate against the overlap snapshot here: that snapshot
-            // contains observed records, including ticks from an earlier partial
-            // epoch that may never have reached a consumer.  A committed replay
-            // must deliver those records again rather than silently losing them.
-            fresh = std::move(forward);
-            bool rewrite = false;
-            for (const auto &tick : reconcile) {
-                const auto key = tick_payload_key(tick);
-                auto it = previous.find(key);
-                if (it != previous.end() && it->second != 0) { --it->second; continue; }
-                auto fit = forward_keys.find(key);
-                if (fit != forward_keys.end() && fit->second != 0) { --fit->second; continue; }
-                if (cursor >= 0 && tick.time_msc <= cursor) {
-                    rewrite = true;
-                    // Preserve late inserts for consumers in an explicit recovery batch.
-                    fresh.push_back(tick);
-                } else {
-                    fresh.push_back(tick);
-                }
-            }
-            if (reconcile_complete)
-                for (const auto &entry : previous)
-                    if (entry.second != 0) rewrite = true;
-            // Reconciliation may discover additional provisional records.  Do
-            // not publish any of them when the epoch must replay from commit.
-            if (requires_committed_replay)
-                fresh.clear();
-            if (rewrite) {
-                ++source->diagnostics.history_rewrites;
-                source->diagnostics.gap_reason = MT5_GAP_SOURCE_INCONSISTENCY;
-                ++source->inconsistency_epoch;
-                const int64_t rewrite_from = cursor >= 0 ? std::max<int64_t>(0, cursor - overlap_ms) : 0;
-                const int64_t rewrite_to = cursor;
-                source->recovery_from_msc = source->recovery_from_msc >= 0
-                    ? std::min(source->recovery_from_msc, rewrite_from) : rewrite_from;
-                source->recovery_to_msc = std::max(source->recovery_to_msc, rewrite_to);
-            }
-            if (reconcile_complete)
-                source->overlap_snapshot = std::move(reconcile);
-            // Do not publish provisional upstream data.  The next clean replay
-            // starts from the committed cursor and delivers each tick once.
-            const auto observed = !source->overlap_snapshot.empty() ? source->overlap_snapshot.back().time_msc :
+            source->consecutive_failures = 0;
+            source->diagnostics.consecutive_failures = 0;
+            source->retry_at = std::chrono::steady_clock::time_point{};
+            source->status = MT5_SUBSCRIPTION_READY;
+            source->diagnostics.status = source->status;
+            const auto &fresh = update.fresh;
+            const auto observed = !reconcile.empty() ? reconcile.back().time_msc :
                 (!fresh.empty() ? fresh.back().time_msc : -1);
             if (observed >= 0) {
                 const int64_t observed_at = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2563,14 +2491,14 @@ void realtime_poller() try {
                 source->diagnostics.history_lag_ms = std::max<int64_t>(0, observed_at - observed);
             }
             if (!fresh.empty()) {
-                const bool grow_overlap = partial || reconnected || rewrite ||
+                const bool grow_overlap = reconnected || rewrite ||
                     source->diagnostics.history_lag_ms > source->overlap_ms;
                 if (grow_overlap)
                     source->overlap_ms = std::min<int64_t>(kRealtimeMaxOverlapMs, source->overlap_ms * 2);
-                else if (!source->overlap_snapshot.empty() && source->overlap_ms > kRealtimeMinOverlapMs)
+                else if (!reconcile.empty() && source->overlap_ms > kRealtimeMinOverlapMs)
                     source->overlap_ms = std::max<int64_t>(kRealtimeMinOverlapMs, source->overlap_ms / 2);
                 for (std::size_t offset = 0; offset < fresh.size();) {
-                    const std::size_t count = std::min<std::size_t>(max_batch, fresh.size() - offset);
+                    const std::size_t count = std::min<std::size_t>(source->max_batch, fresh.size() - offset);
                     RealtimeBatch batch;
                     batch.sequence = source->next_sequence++;
                     batch.ticks.insert(batch.ticks.end(), fresh.begin() + offset,
@@ -2585,14 +2513,8 @@ void realtime_poller() try {
                 // payload multiset.  Late inserts from an older timestamp
                 // may be delivered in the same page, but they must never
                 // become part of the new cursor or make it move backwards.
-                const int64_t boundary_time = forward_boundary.front().time_msc;
-                source->observed_cursor_time_msc = boundary_time;
-                source->observed_boundary = forward_boundary;
-                source->observed_valid = true;
-                if (!partial && forward_complete) {
-                    source->cursor_time_msc = boundary_time;
-                    source->cursor_boundary = forward_boundary;
-                }
+                source->cursor_time_msc = forward_boundary.front().time_msc;
+                source->cursor_boundary = std::move(forward_boundary);
             }
         }
     }
@@ -4052,7 +3974,8 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
                     }
                     if (source->ring.empty())
                         continue;
-                    const uint64_t oldest = source->ring.front().sequence;
+                    const uint64_t oldest = source->next_sequence -
+                        std::min<std::size_t>(member.capacity, source->ring.size());
                     if (member.next_sequence < oldest) {
                         event.type = MT5_SUBSCRIPTION_GAP;
                         event.status = source->status;

@@ -108,6 +108,37 @@ class OverlapTests(unittest.TestCase):
     def test_delayed_forward_after_tail_expired(self):
         self.check_stable([0, 1], ("A", "AB", "AB"), [0, 1], slow_read=4)
 
+    def test_inclusive_forward_crosses_a_rewritten_boundary(self):
+        # A pause in the first tail moves the next tail beyond A. Only
+        # the inclusive forward pass can witness its loss while crossing to B.
+        for before, after in (("A", "B"), ("AA", "AB"), ("AC", "AAB")):
+            with self.subTest(before=before, after=after):
+                both = self.observe([0, 1, 0], (before, before, after, after, before + "B"),
+                                    slow_read=4, capacities=(32, 16))
+                expected = [(0, ord(ch) - ord("A")) for ch in before]
+                if after == "AAB":
+                    expected.append((0, 0))  # Replacement is a new occurrence.
+                for seen, gaps in both:
+                    self.assertEqual(seen, expected + [(1, 1)])
+                    self.assertEqual(len(gaps), 1)
+                    reason, left, right, lost = gaps[0]
+                    self.assertEqual((reason, left, lost), (rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, 0))
+                    self.assertGreaterEqual(right, 0)
+            self.doCleanups()
+
+    def test_forward_growth_and_rotation_after_tail_expired(self):
+        self.check_stable([0, 0, 1], ("AAB", "AAB", "BAAAC"), [0, 0, 1, 0, 2], slow_read=4)
+
+    def test_expanding_tail_does_not_repeat_forward_loss(self):
+        (seen, gaps), = self.observe([0, 1], ("AA", "AA", "AB"), slow_read=4)
+        self.assertEqual(seen, [(0, 0), (0, 0), (1, 1)])
+        self.assertEqual(len(gaps), 1)
+
+    def test_tail_failure_cannot_erase_a_clean_forward_contradiction(self):
+        (seen, gaps), = self.observe([0, 1], ("A", "A", "B", "B", "AB"), errors={6: 4403})
+        self.assertEqual(seen, [(0, 0), (1, 1)])
+        self.assertEqual([gap[:2] for gap in gaps], [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0)])
+
     def test_late_forward_insertion_after_tail_expired(self):
         # A is the forward cursor, but the tail has already delivered C.
         # The next forward pass alone can see B after the pause.
@@ -122,6 +153,22 @@ class OverlapTests(unittest.TestCase):
     def test_full_tail_page_while_forward_still_empty(self):
         image = "A" * 1025
         self.check_stable([0], ("", image), [0] * 1025, batch=128)
+
+    def test_intra_pass_shrink_on_second_page(self):
+        # A full first page alone proves no loss. The second page crosses
+        # that bucket after returning one fewer A. Restoration in the same
+        # epoch coalesces, but a later epoch reports a distinct insertion.
+        full = "A" * 1024
+        shrunk = full[1:] + "B"
+        for prefix, final, changes in (((), full + "B", 1), (("",), shrunk, 1),
+                                       (("",), full + "B", 2)):
+            with self.subTest(tail=bool(prefix), restored=final != shrunk):
+                (seen, gaps), = self.observe(
+                    [0, 1], prefix + (full, shrunk, final), batch=128)
+                self.assertEqual(seen, [(0, 0)] * 1024 + [(1, 1)])
+                self.assertEqual([gap[:2] for gap in gaps],
+                                 [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0)] * changes)
+            self.doCleanups()
 
     def test_partial_never_spends_credit(self):
         for code in (4403, -10005):

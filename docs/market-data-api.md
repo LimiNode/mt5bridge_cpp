@@ -167,7 +167,12 @@ long catch-up epoch cannot monopolize the runtime lane. The forward and tail
 passes share one `now_msc` snapshot captured at epoch start.
 A successful epoch publishes the **maximum**, not the sum, of the two counts
 for each complete payload, minus occurrences already published. The forward
-count includes the inclusive boundary already consumed by pagination. A tick
+count includes the inclusive boundary already consumed by pagination for
+**publication only**. A page crossing that timestamp must account for the
+old payloads and their multiplicities even when the tail has moved on. A
+shortfall raises a source GAP for the affected readers, without erasing
+publication credit. A full page ending within a tie does not prove a loss;
+the next inclusive page can reorder the bucket. A tick
 seen only in the tail is delivered immediately but cannot move the forward
 cursor. Credits survive deletion/reinsertion and are pruned only behind both
 the forward cursor and the widest possible tail (60 s, at most one million
@@ -178,6 +183,7 @@ pass after the tail has expired. Changes outside **both** reads are not
 detectable by this mechanism. New equal-time occurrences
 extend the frontier. A 4403/IPC page or unfinished traversal publishes nothing
 and changes neither credit nor cursor: replay starts at the last clean boundary.
+A contradiction already seen on a clean page still requires repair.
 Each poll captures a `now_msc` snapshot before entering MT5 IPC. Because
 `copy_ticks_from()` has no upper time bound, a response may contain rows that
 arrived after that snapshot. Such rows are ignored for the current epoch and

@@ -36,6 +36,9 @@ class RealtimeLedger {
     int64_t newest_published_ = -1;
 
 public:
+    /// \brief Unmatched payloads when an inclusive page passes its anchor.
+    using Shortfall = std::unordered_map<std::string, std::size_t>;
+
     /// \brief Earliest safe anchor after pruning; a backward clock adjustment
     /// must not resurrect old publications through an expanded tail.
     int64_t retained_from = 0;
@@ -55,13 +58,16 @@ public:
     };
 
     /// \brief Publish max(forward, tail) minus the already published multiplicity.
-    /// \param boundary Occurrences already subtracted by inclusive forward paging.
+    /// \param boundary Publication credits already subtracted by inclusive forward paging.
+    /// \param forward_missing Credits absent on the page crossing a forward bucket.
+    /// \param tail_missing Same check for a multi-page overlap.
     /// \param keep_from Lower bound of the widest possible next tail.
     /// \note On saturation the source must stop; forgetting outstanding credits
     /// would turn the next inclusive read into a fresh publication.
     Update merge(int64_t cursor, const std::vector<Mt5Tick> &boundary,
                  const std::vector<Mt5Tick> &forward, const std::vector<Mt5Tick> &tail,
-                 int64_t tail_from, int64_t until, int64_t keep_from, std::size_t limit) {
+                 int64_t tail_from, int64_t until, int64_t keep_from, std::size_t limit,
+                 const Shortfall &forward_missing = {}, const Shortfall &tail_missing = {}) {
         Update result;
         retained_from = std::max(retained_from, keep_from);
         for (auto it = counts_.begin(); it != counts_.end();) {
@@ -99,6 +105,20 @@ public:
             result.gap(cursor < 0 ? retained_from : std::min(cursor, tail_from), until);
             return result;
         }
+        // Credits prevent a replay, but are not evidence of presence. Record
+        // the smaller image so a widening tail won't repeat the same GAP.
+        for (const auto &loss : forward_missing) {
+            auto &c = counts_.at(loss.first);
+            c.forward -= loss.second;
+            if (c.forward < c.visible || c.added_on_forward)
+                result.gap(c.time, std::max(c.time, newest_published_));
+            c.visible = c.forward;
+        }
+        for (const auto &loss : tail_missing) {
+            auto &c = counts_.at(loss.first);
+            c.tail -= loss.second;
+            result.gap(c.time, std::max(c.time, newest_published_));
+        }
         // A newly published forward row can disappear even before this
         // epoch's second read. Retain its credit but report the contradiction.
         for (auto &row : counts_) {
@@ -108,12 +128,13 @@ public:
                     (c.tail > c.visible && c.time < newest_published_))
                     result.gap(c.time, std::max(c.time, newest_published_));
                 c.visible = c.tail;
-            } else if (c.added_on_forward) {
+            } else if (c.added_on_forward ||
+                       (!forward.empty() && c.time >= cursor && c.time < forward.back().time_msc)) {
                 // A slow forward cursor can discover an insertion behind a
                 // tail-only publication after the overlap has moved past both.
                 // Seed the next comparison if the recovery window grows.
-                if (c.time < newest_published_)
-                    result.gap(c.time, newest_published_);
+                if (c.forward < c.visible || (c.forward > c.visible && c.time < newest_published_))
+                    result.gap(c.time, std::max(c.time, newest_published_));
                 c.visible = c.forward;
             }
             c.forward = c.tail = 0;

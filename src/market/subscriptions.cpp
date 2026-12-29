@@ -206,6 +206,7 @@ struct RealtimePass {
     std::vector<Mt5Tick> rows;
     std::vector<Mt5Tick> boundary;
     int64_t newest_seen = -1;
+    RealtimeLedger::Shortfall missing;
     int error = 0;
     bool complete = false;
     bool fatal = false;
@@ -240,14 +241,13 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
                 last = std::max(last, tick.time_msc);
         }
         const bool beyond = pass.newest_seen > until;
-        if (last < from) {
-            pass.complete = beyond;
+        if (last < from && !beyond)
             break;
-        }
 
-        std::unordered_map<std::string, std::size_t> consumed;
+        RealtimeLedger::Shortfall consumed;
         for (const auto &tick : pass.boundary)
             ++consumed[tick_payload_key(tick)];
+        auto unmatched = pass.boundary.size();
         if (last > from)
             pass.boundary.clear();
         const auto before = pass.rows.size();
@@ -258,6 +258,7 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
                 auto it = consumed.find(tick_payload_key(tick));
                 if (it != consumed.end() && it->second) {
                     --it->second;
+                    --unmatched;
                     continue;
                 }
             }
@@ -269,6 +270,13 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
                 pass.exhausted = true;
                 return pass;
             }
+        }
+        // A full page may stop inside a reordered bucket. Only a later
+        // timestamp proves that the inclusive read crossed the whole bucket.
+        if (unmatched && pass.newest_seen > from && from <= until) {
+            for (const auto &entry : consumed)
+                if (entry.second)
+                    pass.missing.emplace(entry);
         }
         if (beyond || pass.rows.size() == before || read.values.size() < static_cast<std::size_t>(count)) {
             pass.complete = true;
@@ -356,10 +364,15 @@ void realtime_poller() try {
             mt5bridge::market::RealtimeLedger::Update update;
             if (budget_exhausted) {
                 update.gap(cursor < 0 ? source->initial_from_msc : std::min(cursor, overlap_from), now_msc);
+            } else if (partial && (!forward.missing.empty() || !tail.missing.empty())) {
+                // A later failure withholds the epoch, not a contradiction
+                // already witnessed on a clean page. Recheck the whole pass.
+                update.gap(std::min(first, overlap_from), now_msc);
             } else if (!partial) {
                 update = source->ledger.merge(cursor, boundary_snapshot, forward.rows, tail.rows,
                     overlap_from, now_msc, std::max(source->initial_from_msc,
-                    now_msc - kRealtimeMaxOverlapMs), kRealtimeEpochTickLimit);
+                    now_msc - kRealtimeMaxOverlapMs), kRealtimeEpochTickLimit,
+                    forward.missing, tail.missing);
             }
             const auto duration_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - poll_started).count());

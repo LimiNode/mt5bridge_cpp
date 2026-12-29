@@ -14,7 +14,7 @@ class OverlapTests(unittest.TestCase):
         cls.dll = rt.FakeMt5RuntimeTests.module
         cls.callback = rt.FakeMt5RuntimeTests.event_callback_type
 
-    def observe(self, timestamps, reads, *, errors=None, capacities=(32,), slow_read=None):
+    def observe(self, timestamps, reads, *, errors=None, capacities=(32,), slow_read=None, batch=1):
         """A letter is a whole payload; repeating one means identical occurrences."""
         fake = rt.fake_module([])
         polls = []
@@ -42,7 +42,7 @@ class OverlapTests(unittest.TestCase):
         src = rt.Mt5TickSourceRequest(b"PAIR", 0, 0)
         consumers = {}
         for capacity in capacities:
-            req = rt.Mt5SubscriptionRequest(c.pointer(src), 1, 25, 1, capacity, 0, 0, (0, 0))
+            req = rt.Mt5SubscriptionRequest(c.pointer(src), 1, 25, batch, capacity, 0, 0, (0, 0))
             handle = rt.Mt5SubscriptionHandle()
             self.assertEqual(self.dll.mt5bridge_subscribe_ticks(c.byref(req), c.byref(handle)), 0)
             self.addCleanup(self.dll.mt5bridge_unsubscribe, handle)
@@ -107,6 +107,14 @@ class OverlapTests(unittest.TestCase):
 
     def test_delayed_forward_after_tail_expired(self):
         self.check_stable([0, 1], ("A", "AB", "AB"), [0, 1], slow_read=4)
+
+    def test_full_page_of_identical_occurrences_then_new_bucket(self):
+        image = "A" * 1030 + "B"
+        self.check_stable([0, 1], (image,), [0] * 1030 + [1], batch=128)
+
+    def test_full_tail_page_while_forward_still_empty(self):
+        image = "A" * 1025
+        self.check_stable([0], ("", image), [0] * 1025, batch=128)
 
     def test_partial_never_spends_credit(self):
         for code in (4403, -10005):

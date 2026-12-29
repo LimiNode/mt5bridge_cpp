@@ -4,3 +4,4 @@
 /// \brief Provides the public market-data domain umbrella.
 
 #include "market.h"
+#include "market/feed.hpp"

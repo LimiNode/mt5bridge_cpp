@@ -12,6 +12,26 @@ C++17 bridge embedding CPython to call the MetaTrader5 Python API from native ap
 4. Run `build\bin\Release\usage_example.exe` (Visual Studio) or the
    generator-specific `build\bin\usage_example.exe` to confirm the setup.
 
+## Multiple symbols with the installed C++17 SDK
+
+Link `mt5bridge::client` from `find_package(mt5bridge CONFIG REQUIRED)`.
+Use the **matching** DLL and headers. On the initialized Client owner thread:
+
+```cpp
+mt5bridge::market::Feed feed(client);
+const auto group = feed.watch({"EURUSD", "EURJPY"});
+// Once per host iteration, not inside a callback:
+feed.pump();
+const auto latest = feed.latest(group);
+if (latest.ready({1000, 250})) { /* signal only, no trading permission */ }
+```
+
+[Monitor](examples/multisymbol_watch.cpp) · [Pair signal](examples/pair_signal.cpp) ·
+[Ownership and repair](docs/market-data-api.md#one-c17-pump).
+Run both synthetic examples via `ctest --test-dir build -C Release -R mt5bridge_market_sdk -V`.
+The [terminal check](docs/beta1-qualification.md) found valid history with a
+different clock from the live head. Do not treat this as bot-ready realtime.
+
 ## Build
 
 ### MSVC

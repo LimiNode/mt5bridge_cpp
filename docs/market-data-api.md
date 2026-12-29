@@ -217,6 +217,45 @@ Until snapshot delivery is implemented, non-zero `stale_after_ms` is rejected
 instead of silently ignored.
 Shutdown signals and joins the poller before MetaTrader or CPython teardown.
 
+## One C++17 pump
+
+Use `<mt5bridge/market.hpp>` or the public umbrella with a matching DLL.
+The subscription protocol and signed lag evidence are a package contract:
+the ABI number alone does not distinguish an older DLL with zero-for-empty
+diagnostics. See the [standalone CMake consumer](../tests/installed_market/CMakeLists.txt).
+
+* One `mt5bridge::market::Feed` claims the initialized Client's process-wide
+  queue. Do not mix independent C ABI consumers. C++ rejects an existing
+  low-level subscription, a second Feed, competing raw reads and recursion.
+  Keep all market operations (including disposal) on the Client owner thread.
+* `watch({"A", "B"}, options)` owns names, returns a generation-qualified
+  group handle and maps index 0 to A, 1 to B. `pump(128, callback)` runs on
+  that thread. It updates the group before the optional handler, which may
+  unwatch the group or shut down the Client. Copy borrowed tick data before
+  returning. The handler is borrowed only for this call. Throwing stops the
+  pump and rethrows on the host side after consuming the event; no exception
+  crosses C. Destroy the Feed outside callbacks. Recreate it after reinitialization.
+* `latest(group)` copies one local publication, not a simultaneous broker
+  image. `ready({1000,250,{0,1}})` requires a drained pump, comparable heads,
+  valid bid/ask, source and local ages at most 1 s, and source-time spread
+  at most 250 ms on members 0 and 1. Omit indexes for all. Different prices
+  at a tied latest timestamp block signals pending a newer tick. Re-sample
+  each iteration: a previously copied snapshot cannot see later invalidation.
+* `at_or_before(group, utc_ms)` selects each last retained tick no later
+  than T (default 256 per member, up to 1M total per group); it never looks
+  forward or declares realtime readiness. Missing history stays empty.
+  Revisions count local events and explicit refresh/repair actions.
+* A GAP latches a revision even if STATUS returns READY. Freeze the strategy,
+  buffer live events and query the overlapping range inclusively. For
+  overflow use the last saved boundary or bootstrap again if absent; for a
+  rewrite include the GAP interval. Verify the complete multiset before
+  `acknowledge_repair(group,index,revision)`; that call only records the
+  application's acknowledgement. A newer GAP requires a new repair.
+* Only `refresh_account(group)` requests permissions and account-wide
+  positions and active orders. Each has a separate observation time and
+  error. Check `known_fields` on capabilities. Direction, execution, inventory
+  and price quality do not establish trading authority or session state.
+
 ## Is this a current quote?
 
 `READY` means a clean history traversal, **not** market readiness. Check the

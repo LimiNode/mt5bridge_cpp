@@ -12,6 +12,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -25,6 +26,8 @@
 /// \namespace mt5bridge
 /// \brief Contains the lightweight C++ consumer API.
 namespace mt5bridge {
+
+namespace market { class Feed; }
 
 /// \struct RateQueryResult
 /// \brief Owns a best-effort rate result together with completeness evidence.
@@ -54,6 +57,16 @@ public:
         std::atomic<bool> alive{true};
         int (*unsubscribe)(Mt5SubscriptionHandle) = nullptr;
         std::thread::id owner_thread{};
+        const market::Feed *feed = nullptr;
+        bool pumping = false;
+        std::vector<Mt5SubscriptionHandle> handles;
+
+        /// \brief Explicit unsubscribe and RAII reset can refer to the same handle.
+        void forget(Mt5SubscriptionHandle h) {
+            handles.erase(std::remove_if(handles.begin(), handles.end(), [h](auto entry) {
+                return h.id == entry.id && h.generation == entry.generation;
+            }), handles.end());
+        }
     };
     /// \class Subscription
     /// \brief Move-only RAII owner of a realtime tick subscription.
@@ -80,7 +93,10 @@ public:
                 // The DLL function pointer is valid only while Client is loaded.
                 // Cross-thread reset leaves cancellation to Client::unload().
                 if (state->owner_thread == std::this_thread::get_id()) {
-                    try { if (state->alive && state->unsubscribe) state->unsubscribe(handle_); } catch (...) {}
+                    try {
+                        if (state->alive && state->unsubscribe && state->unsubscribe(handle_) == 0)
+                            state->forget(handle_);
+                    } catch (...) {}
                 }
                 state_.reset();
             }
@@ -606,11 +622,7 @@ public:
 
     /// \brief Creates a host-driven realtime tick subscription.
     Subscription subscribe_ticks(const Mt5SubscriptionRequest &request) {
-        check_loaded();
-        Mt5SubscriptionHandle handle{};
-        if (subscribe_ticks_(&request, &handle) != 0)
-            throw std::runtime_error(error_message());
-        return Subscription(subscription_state_, handle);
+        return subscribe_for(request, nullptr);
     }
 
     /// \brief Convenience overload for one symbol while retaining the group ABI.
@@ -626,26 +638,24 @@ public:
 
     /// \brief Removes a subscription by handle.
     void unsubscribe(Mt5SubscriptionHandle handle) {
-        check_loaded();
+        require_market_owner(nullptr);
         if (unsubscribe_(handle) != 0)
             throw std::runtime_error(error_message());
+        subscription_state_->forget(handle);
     }
 
     /// \brief Removes all realtime subscriptions.
     void unsubscribe_all() {
-        check_loaded();
+        require_market_owner(nullptr);
         if (unsubscribe_all_() != 0)
             throw std::runtime_error(error_message());
+        subscription_state_->handles.clear();
     }
 
     /// \brief Delivers queued realtime events on the calling thread.
     int process_events(std::size_t max_events, Mt5SubscriptionEventCallback callback,
                        void *user_data) {
-        check_loaded();
-        const int status = process_events_(max_events, callback, user_data);
-        if (status < 0)
-            throw std::runtime_error(error_message());
-        return status;
+        return pump_for(max_events, callback, user_data, nullptr);
     }
 
     /// \brief Copies health diagnostics for a realtime subscription.
@@ -663,6 +673,42 @@ public:
     }
 
 private:
+    friend class market::Feed;
+
+    /// \brief There is a single process-wide event queue. Do not mix independent readers.
+    void require_market_owner(const market::Feed *feed) const {
+        if (active_client_ != this || !initialized_ || owner_thread_ != std::this_thread::get_id())
+            throw std::logic_error("market subscriptions require the initialized Client owner thread");
+        if (subscription_state_->feed != feed)
+            throw std::logic_error("another market pump owns this Client");
+    }
+
+    /// \brief Keep subscriptions visible to the reader claim even after a Client move.
+    Subscription subscribe_for(const Mt5SubscriptionRequest &request, const market::Feed *feed) {
+        require_market_owner(feed);
+        Mt5SubscriptionHandle handle{};
+        if (subscribe_ticks_(&request, &handle) != 0)
+            throw std::runtime_error(error_message());
+        Subscription owner(subscription_state_, handle);
+        subscription_state_->handles.push_back(handle);
+        return owner;
+    }
+
+    /// \brief Hold the original runtime generation across reentrant shutdown.
+    int pump_for(std::size_t limit, Mt5SubscriptionEventCallback callback, void *user_data,
+                 const market::Feed *feed) {
+        require_market_owner(feed);
+        auto state = subscription_state_;
+        if (state->pumping)
+            throw std::logic_error("recursive market event pump");
+        state->pumping = true;
+        const int status = process_events_(limit, callback, user_data);
+        state->pumping = false;
+        if (status < 0)
+            throw std::runtime_error(error_message());
+        return status;
+    }
+
     /// \brief Copies and releases one typed DLL-owned snapshot buffer.
     /// \param request Plain-C request passed to the query function.
     /// \param query DLL query function that allocates the buffer.

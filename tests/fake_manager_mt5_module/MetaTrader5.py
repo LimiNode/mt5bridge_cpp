@@ -14,6 +14,7 @@ _scenario = os.environ.get("MT5BRIDGE_FAKE_SCENARIO", "ok")
 _mode = int(os.environ.get("MT5BRIDGE_FAKE_MODE", 2))
 _ticks = 0
 _probes = 0
+_deal_reads = 0
 FAKE_SESSION_ONLY = True
 _book = (json.loads(_file.read_text(encoding="utf-8")) if _file.exists() else
          dict(requests=[], positions=[], orders=[], history=[], deals=[]))
@@ -42,12 +43,19 @@ def shutdown():
 
 def configure(name):
     """Change one observed fact after journal preparation."""
-    global _scenario
+    global _scenario, _book
     _scenario = name
+    if name in ("vanish-cancel", "vanish-expire"):
+        _first_execution()
+    elif name == "restore-fill":
+        _book = json.loads((_root / "complete.json").read_text(encoding="utf-8"))
+        _save()
 
 
 def account_info():
     global _probes
+    if _scenario == "transport-account" and _ticks == 2:
+        _probes += 1
     delayed = {"slow-admission": (2, 1.2), "slow-transport": (5, 2.2), "aging-quote": (5, 0.75),
                "blocked-remove": (2, 1.2)}
     if _scenario in delayed and _ticks == (4 if _scenario == "blocked-remove" else 2):
@@ -56,7 +64,8 @@ def account_info():
         if _probes == probe:
             (_root / "delayed").touch()
             time.sleep(delay)
-    return dict(server="Manager-Demo", login=111 if _scenario == "account" else 424242,
+    changed = _scenario == "account" or (_scenario == "transport-account" and _probes == 5)
+    return dict(server="Manager-Demo", login=111 if changed else 424242,
                 currency="USD", balance=1000.0, equity=1000.0,
                 margin_mode=0 if _scenario == "netting" else 2,
                 trade_mode=2 if _scenario == "real" else 1 if _scenario == "contest" else 0,
@@ -140,7 +149,11 @@ def orders_total():
 def _history(rows, field, start, end):
     """MT5 receives UTC datetime bounds; the bridge applies the finer millisecond cut."""
     first, last = round(start.timestamp() * 1000), round(end.timestamp() * 1000)
-    return [row for row in rows if first <= row[field] <= last]
+    result = [row for row in rows if first <= row[field] <= last]
+    if _scenario in ("vanish-cancel", "vanish-expire"):
+        with (_root / "polls.jsonl").open("a", encoding="ascii") as log:
+            print(json.dumps([field, first, last, [r["ticket"] for r in result]]), file=log)
+    return result
 
 
 def history_orders_get(start, end):
@@ -155,7 +168,28 @@ def history_orders_get(start, end):
 
 
 def history_deals_get(start, end):
+    global _deal_reads
+    _deal_reads += 1
     rows = _history(_book["deals"], "time_msc", start, end)
+    if _scenario == "late-zero":
+        # Inject a single historical execution at the chosen account read.
+        event = json.loads((_root / "late.json").read_text())
+        if _deal_reads == event["read"]:
+            rows.extend(_history([event["deal"]], "time_msc", start, end))
+    if _scenario in ("late-zero", "retry-marker"):
+        with (_root / "reads.jsonl").open("a", encoding="ascii") as log:
+            print(json.dumps([row["ticket"] for row in rows]), file=log)
+    if _scenario == "catch-up" and rows and not _book["history"]:
+        # A sees the deal first. The next read in this process sees the rest.
+        _book["positions"], _book["history"] = complete_fill
+        _save()
+    if _scenario in ("vanish-cancel", "vanish-expire") and any(
+            row["order"] == pending["ticket"] for row in rows):
+        # A ends with the new deal. Preserve all earlier trades in image B.
+        deal = _book["deals"].pop()
+        _book["history"].append(dict(pending, state=2 if _scenario == "vanish-cancel" else 6,
+                                      time_done_msc=deal["time_msc"]))
+        _save()
     if _scenario == "entry-missing":
         return [{key: value for key, value in row.items() if key != "entry"}
                 for row in rows]
@@ -228,14 +262,37 @@ def _late_fill(amount):
     _save()
 
 
+def _first_execution():
+    """Deliver the last submitted OPEN's fill, keeping all previous order/deal history."""
+    global pending, complete_fill
+    pending, = _book["orders"]
+    _book["orders"].clear()
+    _fill(_book["requests"][-1], pending["ticket"], pending["ticket"] + 1)
+    _book["history"][-1]["time_setup_msc"] = pending["time_setup_msc"]
+    if _scenario in ("vanish-cancel", "vanish-expire"):
+        (_root / "complete.json").write_text(json.dumps(_book), encoding="utf-8")
+    if _scenario != "first-execution":
+        complete_fill = _book["positions"], _book["history"]
+        _book["positions"], _book["history"] = [], _book["history"][:-1]
+    _save()
+
+
+if _scenario in ("first-execution", "catch-up", "vanish-cancel", "vanish-expire") and _book["orders"]:
+    _first_execution()
+
+
 if _scenario == "late-return" and _book["orders"]:
     _late_fill(0.01)
 
 
 def order_send(request):
     """Count even malformed requests and failures; no retry is invisible to the audit."""
+    if os.environ.get("MT5BRIDGE_TRACE_EXECUTION"):
+        os.write(2, b"fake order_send entered\n")
     _book["requests"].append(dict(request))
     _save()
+    if os.environ.get("MT5BRIDGE_TRACE_EXECUTION"):
+        os.write(2, b"fake request saved\n")
     with (_root / "calls.txt").open("a", encoding="ascii") as stream:
         stream.write(f"{len(_book['requests'])}\n")
         stream.flush()
@@ -285,7 +342,8 @@ def order_send(request):
     retcode = {"reject": 10006, "requote": 10004, "closed": 10018,
                "closed-with-deal": 10018}.get(_scenario, 10009)
     if retcode == 10009:
-        returning = _scenario in ("return-partial", "refused-remove", "uncertain-remove", "blocked-remove")
+        returning = _scenario in ("return-partial", "refused-remove", "uncertain-remove",
+                                  "blocked-remove", "placed-partial")
         fill = dict(request, volume=0.01) if returning or _scenario == "ioc-close" else request
         _fill(fill, order, deal)
         if _scenario in ("split", "first"):
@@ -317,6 +375,29 @@ def order_send(request):
     else:
         order = 0
         deal = deal if _scenario == "closed-with-deal" else 0
+    if _scenario.startswith("placed"):
+        retcode, deal = 10008, 0
+        if _scenario in ("placed", "placed-reused"):
+            row = _book["history"].pop()
+            _book["positions"].clear()
+            _book["deals"].pop()
+            if _scenario == "placed-reused":
+                # The only matching history belongs to an earlier cancelled order.
+                order = _book["history"][0]["ticket"]
+            else:
+                _book["orders"].append(dict(row, state=1, position_id=0, time_done_msc=0,
+                                            volume_current=request["volume"]))
+        elif _scenario == "placed-timeout":
+            retcode = 10012
+        elif _scenario == "placed-echo":
+            request = dict(request, symbol="GBPUSD")
+        elif _scenario == "placed-split":
+            first = _book["deals"][-1]
+            first["volume"] = 0.01
+            _book["deals"].insert(0, dict(first, ticket=order + 2, volume=0.02))
+        elif _scenario == "placed-done":
+            retcode = 10009
+        _save()
     if _scenario == "wrong-echo":
         request = dict(request, price=1.111)
     if _scenario == "bool-ticket":
@@ -331,7 +412,14 @@ def order_send(request):
                     type_time=0, expiration=0, comment="", position=0, position_by=0)
         echo.update(request)
         request = namedtuple("TradeRequest", echo)(**echo)
-    result = dict(retcode=retcode, order=order, deal=deal, retcode_external=0,
+    result = dict(retcode=retcode, order=order, deal=deal,
+                  retcode_external=int(_scenario == "placed-external"),
                   request_id=71, volume=_book["requests"][-1]["volume"], price=1.2, bid=1.19,
                   ask=1.2, comment="fake", request=request)
+    if _scenario == "placed-volume":
+        result["volume"] = 0.015
+    elif _scenario == "placed-overfill":
+        result["volume"] = 0.04
+    elif _scenario == "placed":
+        result["volume"] = 0.0
     return namedtuple("OrderSendResult", result)(**result) if _scenario == "named" else result

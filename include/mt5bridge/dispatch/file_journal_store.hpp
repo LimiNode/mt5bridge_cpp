@@ -14,6 +14,8 @@
 
 namespace mt5bridge {
 
+namespace trade { class ManagedSession; }
+
 /// \class WindowsFileJournalStore
 /// \brief Persists operation records as atomically replaced files on Windows.
 ///
@@ -64,6 +66,12 @@ public:
     const std::filesystem::path &directory() const { return directory_; }
 
 private:
+    friend class trade::ManagedSession;
+    /// \brief Only the fenced session may append an order-first observation.
+    StoreCommitStatus commit_record(const OperationRecord &record,
+                                    std::optional<std::uint64_t> expected_revision,
+                                    bool publishing_observation);
+
     std::filesystem::path directory_;
     bool ready_ = false;
     mutable std::string last_error_;

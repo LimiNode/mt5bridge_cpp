@@ -57,8 +57,8 @@ void expect_error(Mt5ManagerCall code, Action action, const char *reason = "") {
 }
 
 /// \brief A complete OPEN under the same policy as the public example.
-std::uint64_t open_one(TradeManager &manager) {
-    return manager.open(7, "EURUSD", TradeSide::buy, 30000000,
+std::uint64_t open_one(TradeManager &manager, unsigned trade = 7) {
+    return manager.open(trade, "EURUSD", TradeSide::buy, 30000000,
                         {ExecutionMode::market, FillingPolicy::ioc, {}});
 }
 
@@ -140,6 +140,119 @@ void closed_market(TradeManager &manager, bool rejected, bool restart) {
     const auto s = manager.snapshot();
     require(s.command_trade_id == 7 && s.command_operation_id == 1 &&
             s.command_status == s.status, "duplicate command outcome lost");
+}
+
+/// \brief The order remains a receipt identity; only history can supply a deal.
+void order_first(TradeManager &manager, bool filled, unsigned trade = 7) {
+    const unsigned order = trade == 7 ? 7010 : 7020;
+    const auto check = [&] {
+        const auto s = manager.snapshot();
+        require(s.trade_id == trade && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
+                s.barrier_reached && s.order_ticket == order && s.retcode == 10008,
+                "lost original order-only receipt");
+        if (filled) {
+            require(s.status == MT5_MANAGER_FILLED && s.certainty == MT5_MANAGER_CONFIRMED &&
+                    !s.needs_reconciliation && s.trade_state == MT5_MANAGER_HOLDING &&
+                    s.deal_ticket == order + 1 && s.position_identifier == order && s.position_ticket &&
+                    s.open_nanolots == 30000000 && s.executed_nanolots == 30000000 &&
+                    !s.pending_nanolots, "observed execution did not settle");
+        } else {
+            require(s.status == MT5_MANAGER_RECONCILING && s.certainty == MT5_MANAGER_UNCERTAIN &&
+                    s.needs_reconciliation && s.trade_state == MT5_MANAGER_OPENING &&
+                    !s.deal_ticket && !s.position_ticket && !s.position_identifier &&
+                    !s.open_nanolots && !s.executed_nanolots && s.pending_nanolots == 30000000,
+                    "order-only receipt was treated as execution");
+        }
+    };
+    if (filled) {
+        until([&] { return manager.snapshot().status == MT5_MANAGER_FILLED; });
+        check();
+    }
+    await(manager, open_one(manager, trade));
+    check();
+}
+
+/// \brief Startup observes the deal; refresh sees terminal history without that deal.
+void vanished_deal(TradeManager &manager, unsigned retained) {
+    const auto pending = [&] {
+        const auto s = manager.snapshot();
+        std::cout << "trade " << s.trade_id << " state=" << s.status << '/' << s.trade_state
+                  << '/' << s.certainty << " observe=" << s.needs_reconciliation
+                  << " pending=" << s.pending_nanolots << " executed=" << s.executed_nanolots
+                  << " open=" << s.open_nanolots << " command=" << s.command_trade_id << ':'
+                  << s.command_operation_id << '/' << s.command_status << '\n';
+        require(s.status == MT5_MANAGER_RECONCILING && s.trade_state == MT5_MANAGER_OPENING &&
+                s.certainty == MT5_MANAGER_UNCERTAIN && s.needs_reconciliation &&
+                s.trade_id == retained && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
+                s.barrier_reached && s.order_ticket == (retained == 7 ? 7010u : 7020u) && s.retcode == 10008 &&
+                s.requested_nanolots == 30000000 && s.pending_nanolots == 30000000 &&
+                !s.executed_nanolots && !s.open_nanolots && !s.position_ticket &&
+                !s.position_identifier && !s.deal_ticket, "disappearing execution lost");
+        return s;
+    };
+    pending();
+    await(manager, manager.refresh());
+    pending();
+    await(manager, open_one(manager, retained));
+    require(pending().command_status == MT5_MANAGER_RECONCILING, "duplicate was resolved");
+    const auto blocked = [&](std::uint64_t id, unsigned action, unsigned trade, unsigned operation) {
+        await(manager, id);
+        const auto s = pending();
+        require(s.command_complete && s.command_status == MT5_MANAGER_BLOCKED &&
+                s.command_trade_id == trade && s.command_operation_id == operation &&
+                s.command_action == action, "blocked command replaced the retained OPEN");
+    };
+    const DealPolicy policy{ExecutionMode::market, FillingPolicy::ioc, {}};
+    blocked(manager.close(retained, 2, 10000000, policy), MT5_MANAGER_CLOSE, retained, 2);
+    blocked(manager.cancel(retained, 2), MT5_MANAGER_CANCEL, retained, 2);
+    blocked(manager.open(retained + 1, "EURUSD", TradeSide::buy, 10000000, policy),
+            MT5_MANAGER_OPEN, retained + 1, 1);
+}
+
+/// \brief Remove a pre-read obstruction after startup. Do not send even a refresh.
+void retry_marker(TradeManager &manager, const std::filesystem::path &root) {
+    const auto waiting = manager.snapshot();
+    require(waiting.status == MT5_MANAGER_RECONCILING && waiting.trade_id == 8 &&
+            waiting.pending_nanolots == 30000000 && waiting.needs_reconciliation &&
+            !std::filesystem::exists(root / "reads.jsonl"), "read past a failed marker");
+    std::string name;
+    std::ifstream(root / "obstruction") >> name;
+    require(name.rfind("op-", 0) == 0 && std::filesystem::path(name).filename() == name &&
+            std::filesystem::path(name).extension() == ".tmp" &&
+            std::filesystem::is_directory(root / "journal" / name) &&
+            std::filesystem::remove(root / "journal" / name), "missing test obstruction");
+    until([&] { return manager.snapshot().status != MT5_MANAGER_RECONCILING; });
+    const auto done = manager.snapshot();
+    require(!done.command_id && done.revision > waiting.revision && done.trade_id == 8 &&
+            done.status == MT5_MANAGER_CANCELLED && done.certainty == MT5_MANAGER_CONFIRMED &&
+            done.order_ticket == 7020 && done.retcode == 10008 && done.barrier_reached &&
+            !done.executed_nanolots && !done.open_nanolots && !done.pending_nanolots &&
+            !done.needs_reconciliation, "worker did not resume observation");
+}
+
+/// \brief A later contradictory deal must supersede a retained FLAT projection.
+void disputed_zero(TradeManager &manager) {
+    const auto check = [&] {
+        const auto s = manager.snapshot();
+        require(s.status == MT5_MANAGER_CONFLICT && s.trade_state == MT5_MANAGER_UNRESOLVED &&
+                s.certainty == MT5_MANAGER_UNCERTAIN && s.needs_reconciliation &&
+                s.trade_id == 8 && s.operation_id == 1 && s.action == MT5_MANAGER_OPEN &&
+                s.order_ticket == 7020 && s.retcode == 10008 && s.barrier_reached &&
+                s.requested_nanolots == 30000000 && !s.pending_nanolots && !s.open_nanolots &&
+                !s.executed_nanolots && !s.position_ticket && !s.position_identifier && !s.deal_ticket,
+                "late execution lost or promoted to ownership");
+    };
+    check();
+    await(manager, manager.refresh());
+    check();
+    await(manager, open_one(manager, 8));
+    check();
+    await(manager, manager.close(8, 2, 10000000, {ExecutionMode::market, FillingPolicy::ioc, {}}));
+    check();
+    await(manager, manager.cancel(8, 2));
+    check();
+    await(manager, open_one(manager, 9));
+    check();
 }
 
 /// \brief The local command outcome must not borrow a different operation's broker status.
@@ -327,6 +440,18 @@ int wmain(int argc, wchar_t **argv) try {
         auto manager = client.start_trade_manager(options);
         closed_market(manager, action == L"rejected" || action == L"restart-rejected",
                       action.find(L"restart-") == 0);
+    } else if (action == L"placed" || action == L"placed-next" || action == L"first-execution") {
+        auto manager = client.start_trade_manager(options);
+        order_first(manager, action == L"first-execution", action == L"placed-next" ? 8 : 7);
+    } else if (action == L"vanished" || action == L"vanished-next") {
+        auto manager = client.start_trade_manager(options);
+        vanished_deal(manager, action == L"vanished-next" ? 8 : 7);
+    } else if (action == L"retry-marker" || action == L"late-zero") {
+        auto manager = client.start_trade_manager(options);
+        if (action == L"retry-marker")
+            retry_marker(manager, root);
+        else
+            disputed_zero(manager);
     } else if (action == L"events") {
         events(client, options);
     } else if (action == L"stop-race") {

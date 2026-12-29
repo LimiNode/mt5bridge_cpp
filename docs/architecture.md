@@ -435,8 +435,8 @@ worker process.
    deterministic rejection or provenance-backed ambiguity may be applied,
    while a confirmed order-presence observation leaves managed state unchanged
    until executed-volume evidence exists. For an `OPEN` slice, the bounded
-   history-deal settlement path uses exactly one result-derived broker deal
-   binding, attributes all fresh entry deals by their `DEAL_ORDER`, and commits
+   history-deal settlement path uses exactly one broker deal anchor,
+   attributes all fresh entry deals by their `DEAL_ORDER`, and commits
    either `partially_filled` or `filled` only for an exact, non-overfilled
    aggregate; exit deals, missing fields, fractional logical totals, anomalous
    overfills, and unproven rows remain unresolved. It converts
@@ -448,6 +448,68 @@ worker process.
    proven; active-order absence alone cannot erase a late OPEN fill. The
    bounded restart slice persists requested/settled volume and reconstructs
    OPEN, CLOSE, and CANCEL exposure fail-closed from durable records.
+   The usual anchor comes from the immutable result. Journal v11 is specific
+   to an accepted nanolot OPEN with an order-only receipt. It stores just
+   the order as a result binding and appends a separate observation state
+   (waiting, execution, cancelled or expired). Only the owning session can
+   update waiting and resolve it once, under the writer lease and revision CAS. It checks
+   a complete current account sample and anchors the earliest deal by
+   (time, ticket), position, exact quantity and original order setup, or
+   records explicit terminal zero-fill history. The effective deal binding
+   is constructed only for observation. Settlement still requires a fresh
+   reconciliation and B3 publication. No receipt bytes, result revision,
+   predicate windows or dispatch rights are rewritten.
+
+   V12 extends the v11 body only when an order-first read is in progress
+   or there are observed deals. Its checksummed suffix is two little-endian
+   u32s (read marker and count) followed by at most 4096 entries sorted
+   by unique deal ticket (u64 ticket, position identifier and nanolots,
+   i64 time in ms). The account, operation, order, side, symbol, volume
+   grid and lower time bound come from the immutable record. The set can
+   grow but cannot be replaced. It vetoes zero and incomplete or changed
+   execution images; it is **not** settlement, a B3 source or a send permit.
+   The extra version prevents an older reader from silently losing this
+   veto. Unextended records and v1–v11 decoding retain their prior formats.
+
+   Recovery finds the waiting receipt before replaying any other TradeId.
+   The reader arms its marker durably before the first account history read,
+   including replay of old cancellations and closed positions. Such reads can
+   only add witnesses (even from overlapping windows); the waiting operation
+   must still resolve against its own complete sample. Historical queries
+   cover both original intervals so the first graph revision containing an
+   execution can meet B3 coverage even after a crash before settlement.
+   The durable descriptors are unchanged. Unchanged polls do not
+   rewrite the waiting receipt. The same uninterrupted reader can clear it
+   on clean shutdown or resolve the order. A failed initial CAS prevents
+   the read. A crash or failed write after the read leaves either the
+   marker or the new observation on disk. A successor cannot infer which
+   deals were read but not saved: it must refuse zero and require complete
+   positive evidence reproducing every durable witness. A previously
+   unwitnessed v11 record cannot reconstruct lost observations retroactively.
+   An attributable entry in the queried interval vetoes zero even when its
+   timestamp is ahead of the observer. Time, order consistency, coverage and
+   ownership checks still apply to positive settlement.
+
+   V13 uses the same suffix **only** for a terminal zero with either a read
+   marker or execution witnesses. V12 forbids that combination. The version
+   separates the two contracts and makes older readers fail closed. A clean
+   cancellation/expiry is still v11. Neither the terminal state nor its setup
+   and completion times can change. A witnessed dispute cannot be cleared.
+
+   Before replay, index terminal zeros by order under the account lease.
+   The session wraps the runtime provider so this check also covers both
+   pre-dispatch samples, CLOSE/REMOVE and nested reconciliation. Arm one
+   terminal record (lowest order ticket) by revision CAS before reading.
+   This is a fence for the account, not evidence against that order.
+   Screen the bracketed native batch before graph admission. On a match
+   persist witnesses on the actual receipt before releasing any separate
+   fence. Otherwise only this reader may release its exact armed revision;
+   idle waiting polls with empty deal history share a fence. A crash or
+   publication failure leaves at least the fence or a specific dispute.
+   Both block intent and dispatch. Recovery prefers a specific witness,
+   never infers ownership and never reopens a terminal operation.
+   Public journal CAS cannot install, replace or erase this evidence. See the
+   [V1 guide](managed-trade-manager.md#open-accepted-before-its-first-deal).
    `DEAL_ENTRY_INOUT` remains fail-closed in managed settlement, but its
    broker-level decomposition can now be captured in a proof-gated broker
    allocation envelope. Both broker legs remain explicitly unallocated;

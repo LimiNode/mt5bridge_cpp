@@ -124,7 +124,10 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     std::vector<std::uint64_t> bound_deal_tickets;
     std::optional<ObservationWindow> declared_window;
     std::set<std::uint64_t> distinct_bound_tickets;
-    bool has_result_derived_binding = false;
+    if (record.order_first && !managed)
+        return invalid_evidence();
+    const auto correlations = record.observation_bindings();
+    bool has_bound_anchor = false;
     for (const auto &predicate : descriptor.predicates) {
         if (predicate.kind != ReconciliationPredicateKind::history_deal_present)
             continue;
@@ -138,14 +141,13 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
 
         std::uint64_t ticket = predicate.ticket;
         if (ticket == 0) {
-            has_result_derived_binding = true;
+            has_bound_anchor = true;
             const auto binding = std::find_if(
-                record.reconciliation_bindings.begin(),
-                record.reconciliation_bindings.end(),
+                correlations.begin(), correlations.end(),
                 [&predicate](const auto &candidate) {
                     return candidate.correlation_id == predicate.correlation_id;
                 });
-            if (binding == record.reconciliation_bindings.end() || !binding->valid())
+            if (binding == correlations.end() || !binding->valid())
                 return invalid_evidence();
             ticket = binding->broker_ticket;
         }
@@ -153,8 +155,7 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
             return invalid_evidence();
         bound_deal_tickets.push_back(ticket);
     }
-    // The opening source must be anchored by a result-derived history deal.
-    if (!has_result_derived_binding || bound_deal_tickets.empty() || !declared_window)
+    if (!has_bound_anchor || bound_deal_tickets.empty() || !declared_window)
         return invalid_evidence();
     if (descriptor.baseline.history_deals_revision() == 0 ||
         (same_graph_instance &&
@@ -188,7 +189,9 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
             deal->entry != static_cast<std::uint32_t>(BrokerDealEntry::in) ||
             deal->position_id != request.position_identifier ||
             deal->time_msc < declared_window->from_msc ||
-            deal->time_msc > declared_window->to_msc ||
+            (!record.order_first && deal->time_msc > declared_window->to_msc) ||
+            (record.order_first && (deal->time_msc != record.order_first->time_msc ||
+                                    deal->position_id != record.order_first->position)) ||
             !latest_complete_sample_contains(graph, *deal) ||
             (same_graph_instance &&
              graph.history_deal_evidence_revision(ticket) <=
@@ -213,9 +216,9 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     if (order_ticket == 0 || !direction)
         return invalid_evidence();
 
-    const bool returning = managed && descriptor.predicates.front().kind ==
-        ReconciliationPredicateKind::broker_order_present;
-    if (returning && (record.reconciliation_bindings.front().correlation_id != 1 ||
+    const bool extended = managed && (record.order_first || descriptor.predicates.front().kind ==
+        ReconciliationPredicateKind::broker_order_present);
+    if (managed && (record.reconciliation_bindings.front().correlation_id != 1 ||
                       record.reconciliation_bindings.front().broker_ticket != order_ticket))
         return invalid_evidence();
     const auto authoritative_deals = graph.deals_for_order(order_ticket);
@@ -223,13 +226,13 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
         return invalid_evidence();
     std::map<std::uint64_t, const Mt5DealSnapshot *> deals_by_ticket;
     for (const auto &deal : authoritative_deals) {
-        const auto required = opening_fact_window(*declared_window, returning, deal.time_msc);
+        const auto required = opening_fact_window(*declared_window, extended, deal.time_msc);
         if ((deal.known_fields & kRequiredDealFields) != kRequiredDealFields ||
             deal.entry != static_cast<std::uint32_t>(BrokerDealEntry::in) ||
             deal.position_id != request.position_identifier ||
             deal.time_msc < declared_window->from_msc ||
-            (!returning && deal.time_msc > declared_window->to_msc) ||
-            (returning && graph.history_deal_evidence_revision(deal.ticket) !=
+            (!extended && deal.time_msc > declared_window->to_msc) ||
+            (extended && graph.history_deal_evidence_revision(deal.ticket) !=
                               graph.domain_revision(ObservationDomain::history_deals)) ||
             direction_for_type(deal.type) != direction ||
             !latest_complete_sample_contains(graph, deal) ||
@@ -255,7 +258,7 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     }
     for (const auto &deal : graph.deals_for_position(request.position_identifier)) {
         if (deal.time_msc < declared_window->from_msc ||
-            (!returning && deal.time_msc > declared_window->to_msc))
+            (!extended && deal.time_msc > declared_window->to_msc))
             continue;
         if (deal.order_ticket != order_ticket)
             return invalid_evidence();
@@ -281,7 +284,9 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
             !same_window(
                 {fact.admission_receipt().history_window_from_msc,
                  fact.admission_receipt().history_window_to_msc},
-                opening_fact_window(*declared_window, returning, fact.deal_time_msc())) ||
+                opening_fact_window(*declared_window, extended, fact.deal_time_msc())) ||
+            (record.order_first && fact.deal_ticket() == record.order_first->deal &&
+             fact.quantity().managed_logical_units() != record.order_first->nanolots) ||
             !fact_tickets.insert(fact.deal_ticket()).second)
             return invalid_evidence();
         const auto deal_it = deals_by_ticket.find(fact.deal_ticket());
@@ -361,6 +366,14 @@ ManagedOpeningSourceVerificationResult ManagedOpeningSourceVerifier::verify_lock
     digest.add_u64(record.result_source_revision);
     digest.add_bytes(record.request_payload);
     digest.add_bytes(record.result_payload);
+    if (record.order_first) {
+        digest.add_text("order-first-v11");
+        digest.add_u64(record.order_first->deal);
+        digest.add_u64(record.order_first->position);
+        digest.add_u64(record.order_first->nanolots);
+        digest.add_u64(static_cast<std::uint64_t>(record.order_first->setup_msc));
+        digest.add_u64(static_cast<std::uint64_t>(record.order_first->time_msc));
+    }
     digest.add_u64(descriptor.baseline.graph_instance_id());
     digest.add_u64(descriptor.baseline.graph_revision());
     digest.add_u64(descriptor.baseline.history_deals_revision());

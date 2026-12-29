@@ -72,6 +72,8 @@ public:
     /// \param record Durable operation record.
     /// \return Safe owner-loop action for the record.
     static OperationRecoveryAction classify(const OperationRecord &record) {
+        if (record.order_first && record.order_first->disputed_zero())
+            return OperationRecoveryAction::reconcile_only;
         if (record.remainder_final || record.operation_state == OperationState::filled ||
             record.operation_state == OperationState::cancelled ||
             record.operation_state == OperationState::expired ||

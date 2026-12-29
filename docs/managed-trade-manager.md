@@ -55,7 +55,8 @@ same journal and reconcile; never issue a replacement command on this basis.
   it shows the **greatest TradeId**, not the latest wall-clock event.
   Supply increasing IDs to make these orders coincide.
   Reuse of the same operation never issues a new broker call. A new trade
-  requires a confirmed exit or a rejected opening without any exposure.
+  requires a confirmed exit, a rejected opening, or proven cancellation
+  or expiry of the entire unfilled opening order.
 - All V1 volumes are unsigned integer nanolots: 10,000,000 = 0.01 lots.
   Do not convert a binary floating-point user input by truncation. An
   incompatible lot grid is refused, not rounded. A requested partial
@@ -86,8 +87,64 @@ same journal and reconcile; never issue a replacement command on this basis.
   including after restart, must cover the original interval and the later
   history through the current observation. Only executions of that same
   order and position count. A missing earlier fill or a contradictory
-  terminal order blocks progress. A result containing an order but no
-  deal does not establish this binding.
+  terminal order blocks progress.
+
+### OPEN accepted before its first deal
+
+A complete, matching OPEN response with `PLACED` (10008) or `DONE` (10009),
+zero external code, a nonzero order and no deal allows **observation only**.
+The snapshot retains the retcode and order. While waiting it reports
+RECONCILING, OPENING, the requested amount pending and no execution or
+ownership. Do not retry. CLOSE and CANCEL before a proved fill are not
+supported. A different OPEN cannot bypass this wait.
+
+The worker checks the same account and order against complete active orders,
+positions, order history and deal history. Order setup must be in the original
+interval. The first execution can arrive days later, or several fills can
+arrive before the first poll. After settlement, `deal_ticket` identifies the
+earliest observed execution (ticket breaks a time tie); quantities cover all
+verified fills. The original retcode does not change. A proved partial RETURN
+can then be cancelled under the normal remainder rules.
+
+Disappearance is not cancellation. A terminal historical CANCELLED or
+EXPIRED order with the full initial volume left, no executions and no
+conflicting inventory proves zero exposure only if no matching execution
+was previously observed and no earlier read was interrupted. V1 reports
+CANCELLED / FLAT for either proved outcome.
+
+The order and position reads can lag the deal history. Account history
+also includes other trades. Recovery identifies the waiting OPEN before
+rechecking previous cancellations and closed positions, regardless of
+TradeId order. An attributable entry deal in any such accepted sample
+is remembered across polls and restarts, **not** counted as a fill.
+Even an overlapping interval can veto zero; only the waiting OPEN's own
+complete observation can prove an outcome. That image must reproduce every ticket, position,
+time and exact quantity. Neither a different ticket for the same amount
+nor a later empty history resolves the discrepancy. A crash or write
+failure during observation can leave the manager unable to prove zero
+even if no deal was seen. Keep the same journal and obtain a complete
+positive execution proof; do not retry in another directory. Until the
+discrepancy is resolved V1 remains RECONCILING / OPENING / UNCERTAIN,
+with the full amount pending and no authority to exit or replace the OPEN.
+
+A matching deal **inside the requested interval** but ahead of the observation
+clock also vetoes zero. It does not grant ownership. A fresh, complete sample
+after clock catch-up must still prove the same executions. Do not shift broker
+timestamps or increase freshness limits. A failed pre-read marker write for
+a waiting OPEN is retried by the worker through full historical replay; it
+does not require a new command and cannot repeat submission.
+
+An execution contradicting a **previously proved** cancellation or expiry
+blocks the account, even if discovered while checking another trade. V1 retains
+the historical receipt and reports CONFLICT / UNRESOLVED / UNCERTAIN with
+needs_reconciliation=1. Zero displayed volume in this state is **not** a
+statement that the account is flat. An interrupted historical read can leave
+the same blocker even without a saved deal. Stop trading, preserve the entire
+shared journal, and reconcile orders, deals and positions with the broker
+using the original account and order tickets. An interrupted account-wide
+read identifies the guard receipt, not necessarily the affected trade.
+Neither refresh nor restart can clear this conflict. There is no automatic
+repair or manual override in V1; do not delete, edit or rotate the journal.
 
 A successful submission returns a session-local command ID, not a durable
 acknowledgement. At most one command is in progress. BUSY accepts nothing.

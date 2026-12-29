@@ -268,7 +268,15 @@ private:
         if (!record)
             return {};
         auto request = request_from_descriptor(record->reconciliation_descriptor,
-                                                record->reconciliation_bindings, graph);
+                                                record->observation_bindings(), graph);
+        if (record->order_first && record->deal_anchor() && request.predicates.size() == 2 &&
+            collection.history_orders_window && collection.history_deals_window) {
+            // Only observation-derived anchors may first appear after the original window.
+            request.predicates[0].history_window->to_msc = (std::max)(
+                request.predicates[0].history_window->to_msc, collection.history_orders_window->to_msc);
+            request.predicates[1].history_window->to_msc = (std::max)(
+                request.predicates[1].history_window->to_msc, collection.history_deals_window->to_msc);
+        }
         // A bound RETURN order can leave the active book long after its first fill.
         // Extend only this cycle's completion predicate, never the descriptor or deal anchor.
         if (record->result_source_revision && record->reconciliation_bindings.size() == 2 &&

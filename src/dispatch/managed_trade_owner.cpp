@@ -67,10 +67,10 @@ bool final_partial(const OperationRecord &record, const OperationReconciliationC
     if (!binding || binding->quantity_domain != ManagedQuantityDomain::nanolots ||
         (binding->filling != 1 && binding->filling != 2) ||
         executed == 0 || executed >= binding->logical_volume ||
-        record.reconciliation_bindings.size() != 2)
+        !record.deal_anchor())
         return false;
     const auto &batch = cycle.observation->refresh.sample->batch();
-    const auto anchor = record.reconciliation_bindings.back().broker_ticket;
+    const auto anchor = record.deal_anchor();
     for (const auto &deal : batch.history_deals) {
         if (deal.ticket == anchor)
             return managed_order_evidence(record, batch, deal.position_id, executed) ==
@@ -1384,7 +1384,7 @@ ManagedTradeOwner::history_deal_attribution_context(
 
         std::size_t matching_bindings = 0;
         std::uint64_t ticket = 0;
-        for (const auto &binding : record.reconciliation_bindings) {
+        for (const auto &binding : record.observation_bindings()) {
             if (binding.correlation_id != predicate.correlation_id)
                 continue;
             ++matching_bindings;
@@ -1426,6 +1426,8 @@ ManagedTradeOwner::history_deal_attribution_context(
             return std::nullopt;
         bound_order_ticket = resolved;
     }
+    if (record.order_first)
+        requested_window->to_msc = sample.batch().history_deals_window->to_msc;
     const auto deals = worker.graph().history_deals();
     for (const auto anchor : anchor_tickets) {
         const auto found = std::find_if(
@@ -1460,8 +1462,8 @@ ManagedTradeOwner::history_deal_attribution_context(
         }
     }
 
-    // The result deal must be present in the original window. Only subsequent
-    // deals of this RETURN order may use the complete, freshly sampled tail.
+    // A result-bound anchor stays in its original window. Later RETURN fills
+    // may use the sampled tail; an order-first anchor already uses that tail.
     if (record.reconciliation_descriptor->predicates.front().kind ==
             ReconciliationPredicateKind::broker_order_present && bound_order_ticket)
         requested_window->to_msc = sample.batch().history_deals_window->to_msc;

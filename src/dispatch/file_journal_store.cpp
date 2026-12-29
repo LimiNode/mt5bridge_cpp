@@ -44,7 +44,13 @@ constexpr std::uint32_t kTerminalRemainderVersion = 8;
 /// \brief Exit consumption records carry the exact cumulative broker ticket set.
 constexpr std::uint32_t kExitDealVersion = 9;
 /// \brief Typed REMOVE has its own discriminator; no synthetic exit deals.
-constexpr std::uint32_t kFormatVersion = 10;
+constexpr std::uint32_t kRemoveVersion = 10;
+/// \brief Typed OPEN with a receipt-bound order and separate observation state.
+constexpr std::uint32_t kOrderFirstVersion = 11;
+/// \brief V11 plus a read-in-progress marker and bounded immutable OPEN deal witnesses.
+constexpr std::uint32_t kOpeningWitnessVersion = 12;
+/// \brief Same suffix on a terminal zero: never let a v12 reader treat it as clean.
+constexpr std::uint32_t kDisputedZeroVersion = 13;
 constexpr std::array<char, 8> kEpochMagic{{'M', 'T', '5', 'E', 'P', 'C', '0', '1'}};
 constexpr std::uint32_t kEpochFormatVersion = 1;
 constexpr std::uint32_t kMaxReconciliationPredicates = 1U << 20;
@@ -121,6 +127,7 @@ bool same_result_source_tuple(const OperationRecord &left,
            same_reconciliation_descriptor(left.reconciliation_descriptor,
                                           right.reconciliation_descriptor) &&
            left.reconciliation_bindings == right.reconciliation_bindings &&
+           left.order_first.has_value() == right.order_first.has_value() &&
            left.result_source_revision == right.result_source_revision &&
            left.fencing_token == right.fencing_token;
 }
@@ -130,6 +137,28 @@ bool typed_state_cas_compatible(const OperationRecord &previous,
                                 const OperationRecord &next) {
     if (previous.request_encoding == RequestPayloadEncoding::opaque)
         return true;
+    if (next.order_first && previous.order_first &&
+        !(*previous.order_first == *next.order_first)) {
+        if (previous.order_first->terminal_empty()) {
+            const auto &prior = *previous.order_first;
+            const auto &proof = *next.order_first;
+            if (prior.kind != proof.kind || prior.setup_msc != proof.setup_msc ||
+                prior.time_msc != proof.time_msc || !prior.witnesses.empty())
+                return false;
+        } else if (previous.order_first->kind != OpeningObservationKind::waiting ||
+            next.order_first->disputed_zero() ||
+            !next.order_first->retains(*previous.order_first) ||
+            previous.operation_state != OperationState::reconciling ||
+            previous.journal_state != JournalState::reconciling ||
+            next.settled_volume || (next.operation_state != OperationState::reconciling &&
+                                    !next.order_first->terminal_empty()))
+            return false;
+    }
+    if (!previous.order_first && next.order_first &&
+        (previous.operation_state != OperationState::submitting ||
+         next.operation_state != OperationState::submitting ||
+         next.order_first->kind != OpeningObservationKind::waiting))
+        return false;
     for (const auto &exit : previous.exit_deals) {
         const auto found = std::lower_bound(next.exit_deals.begin(), next.exit_deals.end(), exit.ticket,
             [](const ManagedExitDeal &deal, std::uint64_t ticket) { return deal.ticket < ticket; });
@@ -167,6 +196,7 @@ bool typed_state_cas_compatible(const OperationRecord &previous,
          next.result_payload.empty()))
         return false;
     if (next.journal_state == JournalState::result_persisted &&
+        !next.order_first &&
         next.operation_state != OperationState::rejected &&
         next.reconciliation_descriptor &&
         descriptor_requires_result_bindings(*next.reconciliation_descriptor) &&
@@ -399,6 +429,25 @@ std::optional<std::vector<std::uint8_t>> serialize_body(const OperationRecord &r
             append_u64(body, static_cast<std::uint64_t>(deal.time_msc));
         }
     }
+    if (record.order_first) {
+        const auto &proof = *record.order_first;
+        append_u32(body, static_cast<std::uint32_t>(proof.kind));
+        append_u64(body, proof.deal);
+        append_u64(body, proof.position);
+        append_u64(body, proof.nanolots);
+        append_u64(body, static_cast<std::uint64_t>(proof.setup_msc));
+        append_u64(body, static_cast<std::uint64_t>(proof.time_msc));
+        if (proof.observing || !proof.witnesses.empty()) {
+            append_u32(body, proof.observing ? 1U : 0U);
+            append_u32(body, static_cast<std::uint32_t>(proof.witnesses.size()));
+            for (const auto &seen : proof.witnesses) {
+                append_u64(body, seen.ticket);
+                append_u64(body, seen.position);
+                append_u64(body, seen.nanolots);
+                append_u64(body, static_cast<std::uint64_t>(seen.time_msc));
+            }
+        }
+    }
     return body;
 }
 
@@ -411,12 +460,17 @@ std::optional<std::vector<std::uint8_t>> serialize_record(const OperationRecord 
     result.reserve(kMagic.size() + sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t) +
                    body->size());
     result.insert(result.end(), kMagic.begin(), kMagic.end());
-    append_u32(result, record.request_encoding == RequestPayloadEncoding::opaque
+    const bool witnessed = record.order_first &&
+        (record.order_first->observing || !record.order_first->witnesses.empty());
+    append_u32(result, record.order_first && record.order_first->disputed_zero() ? kDisputedZeroVersion :
+                      witnessed ? kOpeningWitnessVersion :
+                      record.order_first ? kOrderFirstVersion :
+                      record.request_encoding == RequestPayloadEncoding::opaque
                           ? kRequestEncodingFormatVersion :
                       record.request_encoding == RequestPayloadEncoding::typed_managed_open
                           ? kTerminalRemainderVersion :
                       record.request_encoding == RequestPayloadEncoding::typed_managed_close
-                          ? kExitDealVersion : kFormatVersion);
+                          ? kExitDealVersion : kRemoveVersion);
     append_u64(result, static_cast<std::uint64_t>(body->size()));
     append_u64(result, checksum(*body));
     result.insert(result.end(), body->begin(), body->end());
@@ -434,7 +488,8 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
     std::uint64_t expected_checksum = 0;
     if (!read_u32(bytes, offset, version) || !read_u64(bytes, offset, body_size) ||
         !read_u64(bytes, offset, expected_checksum) ||
-        (version != kFormatVersion && version != kExitDealVersion &&
+        (version != kDisputedZeroVersion && version != kOpeningWitnessVersion && version != kOrderFirstVersion &&
+         version != kRemoveVersion && version != kExitDealVersion &&
          version != kTerminalRemainderVersion &&
          version != kRequestEncodingFormatVersion &&
          version != kResultSourceAnchorFormatVersion &&
@@ -509,7 +564,7 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
         static_cast<std::uint32_t>(RequestPayloadEncoding::typed_managed_close);
     const bool cancel = request_encoding ==
         static_cast<std::uint32_t>(RequestPayloadEncoding::typed_managed_cancel);
-    if (close != (version == kExitDealVersion) || cancel != (version == kFormatVersion))
+    if (close != (version == kExitDealVersion) || cancel != (version == kRemoveVersion))
         return std::nullopt;
     if (close) {
         std::uint32_t count = 0;
@@ -525,6 +580,41 @@ std::optional<OperationRecord> deserialize_record(const std::vector<std::uint8_t
                 return std::nullopt;
             deal.time_msc = static_cast<std::int64_t>(time);
             record.exit_deals.push_back(deal);
+        }
+    }
+    if (version >= kOrderFirstVersion) {
+        auto &proof = record.order_first.emplace();
+        std::uint32_t kind = 0;
+        std::uint64_t setup = 0;
+        std::uint64_t time = 0;
+        if (!read_u32(body, body_offset, kind) ||
+            !read_u64(body, body_offset, proof.deal) ||
+            !read_u64(body, body_offset, proof.position) ||
+            !read_u64(body, body_offset, proof.nanolots) ||
+            !read_u64(body, body_offset, setup) || setup > INT64_MAX ||
+            !read_u64(body, body_offset, time) || time > INT64_MAX)
+            return std::nullopt;
+        proof.kind = static_cast<OpeningObservationKind>(kind);
+        proof.setup_msc = static_cast<std::int64_t>(setup);
+        proof.time_msc = static_cast<std::int64_t>(time);
+        if (version >= kOpeningWitnessVersion) {
+            if (proof.terminal_empty() != (version == kDisputedZeroVersion))
+                return std::nullopt;
+            std::uint32_t reading = 0, count = 0;
+            if (!read_u32(body, body_offset, reading) || reading > 1 ||
+                !read_u32(body, body_offset, count) || (!reading && !count) || count > kMaxOpeningWitnesses ||
+                body.size() - body_offset != count * 4U * sizeof(std::uint64_t))
+                return std::nullopt;
+            proof.observing = reading != 0;
+            proof.witnesses.resize(count);
+            for (auto &seen : proof.witnesses) {
+                if (!read_u64(body, body_offset, seen.ticket) ||
+                    !read_u64(body, body_offset, seen.position) ||
+                    !read_u64(body, body_offset, seen.nanolots) ||
+                    !read_u64(body, body_offset, time) || time > INT64_MAX)
+                    return std::nullopt;
+                seen.time_msc = static_cast<std::int64_t>(time);
+            }
         }
     }
     if (body_offset != body.size())
@@ -1022,6 +1112,12 @@ bool WindowsSingleWriterLease::with_fencing_capability(
 
 StoreCommitStatus WindowsFileJournalStore::commit(
     const OperationRecord &record, std::optional<std::uint64_t> expected_revision) {
+    return commit_record(record, expected_revision, false);
+}
+
+StoreCommitStatus WindowsFileJournalStore::commit_record(
+    const OperationRecord &record, std::optional<std::uint64_t> expected_revision,
+    bool publishing_observation) {
 #if defined(_WIN32)
     last_error_.clear();
     if (!ready_ || !record.valid() || !dispatch::typed_managed_open_record_valid(record)) {
@@ -1074,6 +1170,10 @@ StoreCommitStatus WindowsFileJournalStore::commit(
         return StoreCommitStatus::conflict;
     }
     if (status == ReadStatus::valid && existing) {
+        const bool observation_changed = existing->order_first && record.order_first &&
+            !(*existing->order_first == *record.order_first);
+        if (observation_changed != publishing_observation)
+            return StoreCommitStatus::conflict;
         if (!dispatch::typed_managed_open_payload_cas_compatible(*existing, record) ||
             !typed_state_cas_compatible(*existing, record) ||
             !typed_descriptor_cas_compatible(*existing, record)) {

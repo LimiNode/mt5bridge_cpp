@@ -93,8 +93,11 @@ OneShotExecutionResult OneShotDispatchBackend::execute(
         current_record && current_record->reconciliation_descriptor &&
         descriptor_requires_result_bindings(*current_record->reconciliation_descriptor);
     const bool has_bindings = !call.reconciliation_bindings.empty();
+    const bool order_first = call.disposition == BrokerResultDisposition::accepted &&
+        current_record && current_record->request_encoding == RequestPayloadEncoding::typed_managed_open &&
+        call.reconciliation_bindings.size() == 1;
     const auto persisted = journal.persist_result_with_bindings(
-        key, std::move(call.raw_result), std::move(call.reconciliation_bindings));
+        key, std::move(call.raw_result), std::move(call.reconciliation_bindings), order_first);
     if (!persisted.accepted())
         return {(requires_bindings || has_bindings)
                     ? OneShotExecutionStatus::reconciliation_binding_failed

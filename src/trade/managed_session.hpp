@@ -9,6 +9,7 @@
 #include <mt5bridge/trade/manager.h>
 
 #include <functional>
+#include <map>
 #include <memory>
 
 #if defined(MT5BRIDGE_INTERNAL_TESTING)
@@ -28,6 +29,8 @@ class ManagedRuntime final : public ObservationProvider, public CurrentAccountPr
     ManagedRuntime();
     /// \brief Revalidates the historical receipt without touching the terminal.
     std::optional<std::uint32_t> receipt_code(const OperationRecord &record) const;
+    /// \brief Identifies the observation account in the session's runtime generation.
+    AccountKey observation_account() const;
     /// \brief Collects a complete native batch, bracketing the reads with account probes.
     ObservationBatch collect(const ObservationCollectionRequest &request) override;
     /// \brief Runs the barrier and one-shot backend in one critical lane and GIL scope.
@@ -83,7 +86,7 @@ struct SessionSnapshot {
 
 /// \brief Single-owner synchronous core. Only a fresh explicit command can dispatch.
 /// \note Recovery and observation can never call the transport.
-class ManagedSession final {
+class ManagedSession final : private ObservationProvider {
 public:
     /// \brief Acquires the account lease in the stable shared journal directory.
     MT5BRIDGE_SESSION_API ManagedSession(std::filesystem::path directory, AccountKey account);
@@ -117,6 +120,8 @@ public:
 
     /// \brief Test history clock only; never used by quote or capability freshness checks.
     std::optional<std::int64_t> history_now_msc;
+    /// \brief Test-only boundary after the broker read, before the fenced write.
+    std::function<void(WindowsSingleWriterLease &)> after_order_read;
 #endif
 
 private:
@@ -127,6 +132,13 @@ private:
     /// \brief Current UTC timestamp for history collection.
     std::int64_t history_now() const;
 
+    /// \brief Veto late executions at the provider boundary, including nested reconciliation reads.
+    ObservationBatch collect(const ObservationCollectionRequest &request) override;
+    /// \brief Close this reader's clean interval by exact revision CAS, never an inherited one.
+    bool release_zero_guard();
+    /// \brief Retain the disputed receipt even when another TradeId requested the read.
+    void dispute_zero(const OperationRecord &record);
+
     /// \brief Creates the existing native manager for this operation's history scope.
     bool bind(const managed_trade::ManagedTradeState &state, ObservationWindow window);
     /// \brief Shared factory and unique publication path for OPEN and CLOSE commands.
@@ -134,13 +146,21 @@ private:
                             std::optional<dispatch::ManagedPositionTarget> close,
                             std::optional<dispatch::ManagedRemainderTarget> cancel = std::nullopt);
     /// \brief Reconstructs one chronological trade chain without issuing a permit.
-    SessionSnapshot restore_trade(const std::vector<OperationRecord> &records);
+    SessionSnapshot restore_trade(const std::vector<OperationRecord> &records,
+                                  const OperationRecord *pending = nullptr);
     /// \brief Returns a validated earlier outcome without rolling back the active snapshot.
     SessionSnapshot duplicate(const OperationRecord &prior) const;
     /// \brief Observes RETURN deals even when its REMOVE is unresolved or refused.
     bool reconcile_return_parent();
     /// \brief Reconciles only the bound operation, never re-enters recovery.
     SessionSnapshot observe_current();
+    /// \brief Guard the waiting receipt before any account read that could see its first deal.
+    bool guard_order_first(const OperationRecord &record);
+    /// \brief Persist witnesses before handing an accepted account batch to its original consumer.
+    std::optional<ObservationSample> read_history(ObservationCollectionRequest collection,
+        const OperationRecord *pending, dispatch::OpeningRead purpose = dispatch::OpeningRead::witnesses_only);
+    /// \brief Replace only the observation state of the exact version read by this session.
+    bool publish_observation(OperationRecord record, OpeningObservation next);
     /// \brief Rechecks the exact stored tuple and gathers a fresh graph proof.
     SessionSnapshot submit(const OperationRecord &prepared);
     /// \brief Mirrors committed facts without synthesizing sends or broker fills.
@@ -157,6 +177,11 @@ private:
     runtime::OneShotDispatchBackend backend_;
     std::unique_ptr<dispatch::PrivateTradeManager> manager_;
     std::vector<OperationRecord> chain_;
+    std::map<std::uint64_t, OperationKey> zeros_; ///< Clean terminal OPEN receipts by broker order.
+    std::optional<OperationRecord> zero_guard_; ///< Exact armed revision owned by this uninterrupted reader.
+    std::optional<SessionSnapshot> dispute_; ///< An incomplete read or a durable contradiction.
+    std::optional<OperationKey> observing_; ///< Only this uninterrupted reader can prove zero.
+    bool incomplete_read_ = false; ///< Never clear a read marker after a failed publication.
     SessionSnapshot snapshot_;
 };
 

@@ -8,9 +8,11 @@
 
 #include "python_dispatch_transport.hpp"
 #include "managed_open_capability_collector.hpp"
+#include "managed_execution_trace.hpp"
 #include "python_ref.hpp"
 #include "typed_managed_open_binding.hpp"
 #include "managed_opening_quantity_contract.hpp"
+#include "managed_quantity.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -102,7 +104,7 @@ bool read_uint32(PyObject *object, const char *name, std::uint32_t *value) {
 /// \param object Borrowed Python result object.
 /// \param name Field name to read.
 /// \return True when the field is a finite Python float or integer.
-bool read_double(PyObject *object, const char *name) {
+bool read_double(PyObject *object, const char *name, double *value = nullptr) {
     PyRef item(field(object, name));
     if (!item || item.get() == Py_None ||
         (!PyFloat_CheckExact(item.get()) && !PyLong_CheckExact(item.get()))) {
@@ -114,6 +116,8 @@ bool read_double(PyObject *object, const char *name) {
         PyErr_Clear();
         return false;
     }
+    if (value)
+        *value = converted;
     return true;
 }
 
@@ -329,22 +333,38 @@ struct ValidatedResultFields {
     std::uint32_t retcode = 0;
     std::uint64_t order = 0;
     std::uint64_t deal = 0;
+    std::int32_t external = 0;
+    double volume = 0;
 };
 
 bool validate_result(PyObject *result, ValidatedResultFields *fields, PyObject *expected) {
-    std::int32_t ignored_external = 0;
     std::uint32_t ignored_request_id = 0;
     if (!read_uint32(result, "retcode", &fields->retcode) ||
-        !read_int32(result, "retcode_external", &ignored_external) ||
+        !read_int32(result, "retcode_external", &fields->external) ||
         !read_uint32(result, "request_id", &ignored_request_id) ||
         !read_uint64(result, "order", &fields->order) ||
         !read_uint64(result, "deal", &fields->deal) ||
-        !read_double(result, "volume") || !read_double(result, "price") ||
+        !read_double(result, "volume", &fields->volume) || !read_double(result, "price") ||
         !read_double(result, "bid") || !read_double(result, "ask") ||
         !read_text(result, "comment") || !validate_request_echo(result, expected) ||
         (expected && deterministic_rejection(fields->retcode) && fields->deal))
         return false;
     return true;
+}
+
+/// \brief PLACED or DONE acknowledges this typed OPEN, not any execution quantity.
+bool accepted_order_only(const OperationRecord &record, const ValidatedResultFields &fields) {
+    if (record.request_encoding != RequestPayloadEncoding::typed_managed_open ||
+        !fields.order || fields.deal || fields.external ||
+        (fields.retcode != 10008 && fields.retcode != 10009))
+        return false;
+    const auto intent = dispatch::decode_typed_managed_open_binding(record.request_payload);
+    if (!intent || intent->quantity_domain != dispatch::ManagedQuantityDomain::nanolots)
+        return false;
+    if (fields.volume == 0)
+        return true;
+    const auto volume = dispatch::exact_observed_quantity(fields.volume, intent->broker_volume);
+    return volume && volume->managed_logical_units() <= intent->logical_volume;
 }
 
 /// \brief Extracts result-derived broker identities for unknown predicates.
@@ -355,6 +375,8 @@ std::vector<ReconciliationBinding> extract_bindings(
     const OperationRecord &record, const ValidatedResultFields &fields) {
     if (!record.reconciliation_descriptor || !record.reconciliation_descriptor->valid())
         return {};
+    if (accepted_order_only(record, fields))
+        return {{1, fields.order}};
 
     std::vector<ReconciliationBinding> bindings;
     bindings.reserve(record.reconciliation_descriptor->predicates.size());
@@ -558,6 +580,7 @@ std::optional<std::uint32_t> decode_managed_receipt(const OperationRecord &recor
     ValidatedResultFields fields;
     if (record.request_encoding == RequestPayloadEncoding::opaque || !expected || !result ||
         !validate_result(result.get(), &fields, expected.get()) ||
+        record.order_first.has_value() != accepted_order_only(record, fields) ||
         (record.operation_state == OperationState::rejected && !deterministic_rejection(fields.retcode)) ||
         extract_bindings(record, fields) != record.reconciliation_bindings) {
         PyErr_Clear();
@@ -590,43 +613,61 @@ BackendCallResult Mt5PythonDispatchTransport::submit_once(const OperationRecord 
 
 BackendCallResult Mt5PythonDispatchTransport::submit_checked(
     const OperationRecord &record, const trade::ManagedOpenCapabilitySnapshot *source) {
+    const auto fail = []([[maybe_unused]] const char *reason) {
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+        trade::execution_trace.transport = reason;
+#endif
+        return transport_failure();
+    };
     try {
         PyRef request(decode_dispatch_request(record));
         if (!request)
-            return transport_failure();
+            return fail("request_decode");
 
         PyRef order_send(PyObject_GetAttrString(reinterpret_cast<PyObject *>(mt5_), "order_send"));
         if (!order_send || !PyCallable_Check(order_send.get()))
-            return transport_failure();
+            return fail("order_send_lookup");
 
         const bool typed = record.request_encoding != RequestPayloadEncoding::opaque;
         PyRef expected(typed ? PyDict_Copy(request.get()) : nullptr);
         if (typed && !expected)
-            return transport_failure();
+            return fail("request_copy");
         const auto current = account_probe_.current_account();
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+        auto &trace = trade::execution_trace;
+        ++trace.probes;
+        if (current && *current == record.key.account)
+            ++trace.matched;
+        trace.transport = "account_mismatch";
+        if (source)
+            trace.send = source->diagnostic_ages_ms();
+#endif
         if (!current || *current != record.key.account)
             return account_mismatch();
         // The probe itself can block. Expiry here is past the durable barrier.
         if (typed && (!source || !source->within_deadlines()))
-            return transport_failure();
+            return fail(source ? "deadline" : "missing_source");
 
         PyRef result(PyObject_CallFunctionObjArgs(order_send.get(), request.get(), nullptr));
         if (!result || result.get() == Py_None)
-            return transport_failure();
+            return fail(result ? "python_none" : "python_exception");
 
         ValidatedResultFields fields;
         if (!validate_result(result.get(), &fields, expected.get()))
-            return transport_failure();
+            return fail("invalid_result");
         const auto raw = serialize_result(result.get());
         if (!raw || raw->empty())
-            return transport_failure();
-        return {BackendCallStatus::broker_result,
-                deterministic_rejection(fields.retcode)
-                    ? BrokerResultDisposition::rejected
-                    : BrokerResultDisposition::reconciling,
+            return fail("serialization");
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+        trace.transport = "broker_result";
+#endif
+        const auto disposition = deterministic_rejection(fields.retcode)
+            ? BrokerResultDisposition::rejected : accepted_order_only(record, fields)
+            ? BrokerResultDisposition::accepted : BrokerResultDisposition::reconciling;
+        return {BackendCallStatus::broker_result, disposition,
                 fields.retcode, *raw, extract_bindings(record, fields)};
     } catch (...) {
-        return transport_failure();
+        return fail("native_exception");
     }
 }
 

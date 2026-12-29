@@ -4,10 +4,12 @@
 #include "managed_session.hpp"
 #if defined(MT5BRIDGE_INTERNAL_TESTING)
 #include "file_journal_store_test_support.hpp"
+#include "managed_execution_trace.hpp"
 #endif
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -32,7 +34,7 @@ void extend_history(ObservationCollectionRequest &collection, std::int64_t until
     collection.history_orders_window = window;
 }
 
-/// \brief The broker must bind both tickets; symbol, magic or timing alone never suffice.
+/// \brief Require both order and execution; only a validated OPEN can observe the latter later.
 ReconciliationDescriptor make_descriptor(
     const OperationKey &key, const ReconciliationBaseline &baseline,
     ObservationWindow window, const dispatch::TypedManagedOpenBinding &binding) {
@@ -83,10 +85,25 @@ std::optional<ObservationWindow> bound_window(const OperationRecord &record) {
 
 ManagedSession::ManagedSession(std::filesystem::path directory, AccountKey account)
     : account_(std::move(account)), store_(directory), lease_(directory, account_),
-      journal_(store_), ownership_(store_, lease_), coordinator_(runtime_, account_),
+      journal_(store_), ownership_(store_, lease_), coordinator_(*this, account_),
       admission_(journal_, coordinator_.graph(), {}) {}
 
-ManagedSession::~ManagedSession() = default;
+ManagedSession::~ManagedSession() {
+    // One guard per reader, not one write per poll. A crash or failed cleanup
+    // leaves uncertainty on disk instead of authorizing a later zero-fill.
+    try {
+        if (incomplete_read_ || !manager_ || !release_zero_guard() || !observing_)
+            return;
+        const auto record = journal_.find(*observing_);
+        if (record && record->order_first && record->order_first->observing) {
+            auto next = *record->order_first;
+            next.observing = false;
+            publish_observation(*record, std::move(next));
+        }
+    } catch (...) {
+        // Shutdown cannot turn an uncertain read into a clean one.
+    }
+}
 
 std::int64_t ManagedSession::history_now() const {
     using namespace std::chrono;
@@ -125,6 +142,8 @@ bool ManagedSession::bind(const State &state, ObservationWindow window) {
 }
 
 SessionSnapshot ManagedSession::snapshot(SessionStatus status) {
+    if (dispute_)
+        return snapshot_ = *dispute_;
     snapshot_.status = status;
     const auto *state = manager_ ? manager_->state() : nullptr;
     if (state && state->slice.operation_id != 0) {
@@ -163,9 +182,11 @@ SessionSnapshot ManagedSession::snapshot(SessionStatus status) {
                 if (reduction && reduction->close)
                     snapshot_.position_identifier = reduction->close->identifier;
             }
-            if (record->reconciliation_bindings.size() == 2) {
+            if (record->order_first || record->reconciliation_bindings.size() == 2) {
                 snapshot_.order_ticket = record->reconciliation_bindings[0].broker_ticket;
-                snapshot_.deal_ticket = record->reconciliation_bindings[1].broker_ticket;
+                snapshot_.deal_ticket = record->deal_anchor();
+                if (record->order_first && !record->order_first->terminal_empty() && !record->settled_volume)
+                    snapshot_.pending = snapshot_.requested;
                 for (const auto &deal : coordinator_.graph().history_deals()) {
                     if (record->operation_kind == OperationKind::open &&
                         deal.ticket == snapshot_.deal_ticket && deal.order_ticket == snapshot_.order_ticket)
@@ -184,9 +205,12 @@ SessionSnapshot ManagedSession::snapshot(SessionStatus status) {
 }
 
 SessionSnapshot ManagedSession::recover() {
+    if (dispute_ || !release_zero_guard())
+        return snapshot(Status::conflict);
     snapshot_ = {};
     manager_.reset();
     chain_.clear();
+    zeros_.clear();
     if (!store_.ready() || !lease_.ready() || !runtime_.generation_)
         return snapshot(Status::unavailable);
     const auto recovery = journal_.recover_all();
@@ -203,31 +227,72 @@ SessionSnapshot ManagedSession::recover() {
     }
     if (trades.empty())
         return snapshot(Status::idle);
+    // History belongs to the account. Identify the sole active chain before
+    // any earlier trade can read its executions, regardless of TradeId order.
+    std::vector<std::pair<TradeId, Status>> history;
+    const OperationRecord *interrupted = nullptr;
     auto active = trades.end();
     for (auto it = trades.begin(); it != trades.end(); ++it) {
+        const auto &opening = it->second.front();
+        if (opening.order_first && opening.order_first->kind == OpeningObservationKind::waiting &&
+            it->second.size() != 1)
+            return snapshot(Status::conflict);
         const auto &last = it->second.back();
-        if (last.operation_kind == OperationKind::open &&
-            last.operation_state == OperationState::rejected && !last.result_payload.empty()) {
-            // A historical refusal stops blocking only after replay validates its receipt.
-            if (it->second.size() != 1 || restore_trade(it->second).status != Status::rejected)
+        std::optional<Status> expected;
+        if (last.order_first && last.order_first->terminal_empty()) {
+            const auto binding = dispatch::decode_typed_managed_open_binding(last.request_payload);
+            if (it->second.size() != 1 || !binding || binding->source_directory != store_.directory().u8string() ||
+                !bound_window(last) || !runtime_.receipt_code(last) ||
+                !zeros_.emplace(last.reconciliation_bindings.front().broker_ticket, last.key).second)
                 return snapshot(Status::conflict);
-            continue;
-        }
-        const bool refused = last.operation_kind == OperationKind::cancel &&
-                             last.operation_state == OperationState::rejected && it->second.size() >= 2;
-        const auto &exit = refused ? it->second[it->second.size() - 2] : last;
-        if (exit.operation_kind == OperationKind::close && exit.settled_volume) {
-            const auto closed = dispatch::decode_typed_managed_open_binding(exit.request_payload);
-            if (closed && closed->close && closed->close->remaining == exit.settled_volume) {
-                const auto proof = restore_trade(it->second);
-                if (proof.status != (refused ? Status::rejected : Status::closed) || proof.open || proof.pending)
-                    return snapshot(Status::conflict);
-                continue;
+            // A crash can leave the account fence on one trade and the
+            // actual witness on another. Prefer the attributable receipt.
+            if (!last.order_first->witnesses.empty()) {
+                dispute_zero(last);
+                return snapshot(Status::conflict);
             }
+            if (last.order_first->observing)
+                interrupted = &last;
+            expected = Status::cancelled;
+        } else if (last.operation_kind == OperationKind::open &&
+                   last.operation_state == OperationState::rejected && !last.result_payload.empty()) {
+            // A historical refusal stops blocking only after replay validates its receipt.
+            if (it->second.size() != 1)
+                return snapshot(Status::conflict);
+            expected = Status::rejected;
+        } else {
+            const bool refused = last.operation_kind == OperationKind::cancel &&
+                                 last.operation_state == OperationState::rejected && it->second.size() >= 2;
+            const auto &exit = refused ? it->second[it->second.size() - 2] : last;
+            if (exit.operation_kind == OperationKind::close && exit.settled_volume) {
+                const auto closed = dispatch::decode_typed_managed_open_binding(exit.request_payload);
+                if (closed && closed->close && closed->close->remaining == exit.settled_volume)
+                    expected = refused ? Status::rejected : Status::closed;
+            }
+        }
+        if (expected) {
+            history.emplace_back(it->first, *expected);
+            continue;
         }
         if (active != trades.end())
             return snapshot(Status::conflict);
         active = it;
+    }
+    if (interrupted) {
+        dispute_zero(*interrupted);
+        return snapshot(Status::conflict);
+    }
+    const auto *pending = active != trades.end() && active->second.front().order_first
+        ? &active->second.front() : nullptr;
+    for (const auto &[id, expected] : history) {
+        const auto proof = restore_trade(trades.at(id), pending);
+        if (pending && pending->order_first->kind == OpeningObservationKind::waiting &&
+            proof.status == Status::reconciling) {
+            // Report the pending receipt without reconciling past incomplete replay.
+            return restore_trade(active->second, pending);
+        }
+        if (proof.status != expected || proof.open || proof.pending)
+            return snapshot(Status::conflict);
     }
     chain_ = active == trades.end() ? trades.rbegin()->second : active->second;
     if (!reconcile_return_parent())
@@ -268,10 +333,13 @@ bool ManagedSession::reconcile_return_parent() {
     return true;
 }
 
-SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord> &records) {
+SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord> &records,
+                                              const OperationRecord *pending) {
     snapshot_ = {};
     manager_.reset();
     const auto &opening = records.front();
+    const auto *waiting = pending && pending->order_first->kind == OpeningObservationKind::waiting
+        ? &pending->key : nullptr;
     const auto origin = dispatch::decode_typed_managed_open_binding(opening.request_payload);
     State state;
     if (!origin || origin->close || opening.key.operation_id != 1 ||
@@ -341,6 +409,31 @@ SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord>
         scope = bound_window(record);
         if (!scope)
             return snapshot(Status::recovery_failed);
+        if (waiting && record.key == *waiting) {
+            // Projection only: even a lost writer lease must not expose the
+            // preceding trade's flat state in place of this pending OPEN.
+            snapshot_.order_ticket = record.reconciliation_bindings.front().broker_ticket;
+            snapshot_.pending = snapshot_.requested;
+            return snapshot(Status::reconciling);
+        }
+        if (record.order_first && record.order_first->terminal_empty()) {
+            if (records.size() != 1 || !bind(state, *scope))
+                return snapshot(Status::conflict);
+            auto collection = manager_->collection_;
+            extend_history(collection, history_now());
+            snapshot_.order_ticket = record.reconciliation_bindings.front().broker_ticket;
+            try {
+                const auto sample = read_history(collection, pending);
+                if (!sample && waiting)
+                    return snapshot(Status::reconciling);
+                if (sample && dispatch::observe_opening_order(record, sample->batch(), history_now(),
+                        dispatch::OpeningRead::replay_zero) == record.order_first)
+                    return snapshot(Status::cancelled);
+            } catch (const std::exception &) {
+                return snapshot(waiting && incomplete_read_ ? Status::reconciling : Status::conflict);
+            }
+            return snapshot(Status::conflict);
+        }
         if (record.settled_volume) {
             if (!dispatch::ManagedTradeOwner::replay_settlement(state, record))
                 return snapshot(Status::recovery_failed);
@@ -372,11 +465,13 @@ SessionSnapshot ManagedSession::restore_trade(const std::vector<OperationRecord>
         try {
             auto collection = manager_->collection_;
             extend_history(collection, current_window(history_now()).to_msc);
-            const auto fresh = coordinator_.refresh(collection);
-            if (!fresh.sample || !ownership_.inspect(records, fresh.sample->batch(), state.close_obligation.satisfied))
+            const auto sample = read_history(collection, pending);
+            if (!sample && waiting)
+                return snapshot(Status::reconciling);
+            if (!sample || !ownership_.inspect(records, sample->batch(), state.close_obligation.satisfied))
                 return snapshot(Status::conflict);
         } catch (const std::exception &) {
-            return snapshot(Status::conflict);
+            return snapshot(waiting && incomplete_read_ ? Status::reconciling : Status::conflict);
         }
     }
     return snapshot(status);
@@ -464,7 +559,7 @@ SessionSnapshot ManagedSession::cancel(std::uint64_t trade_id, std::uint64_t ope
     const auto binding = dispatch::decode_typed_managed_open_binding(parent.request_payload);
     if (previous.status != Status::partial || !previous.pending || !binding || binding->cancel ||
         binding->filling != 2 || operation_id != previous.operation_id + 1 || operation_id > 128 ||
-        parent.reconciliation_bindings.size() != 2 || parent.remainder_final)
+        !parent.deal_anchor() || parent.remainder_final)
         return snapshot(Status::blocked);
     try {
         // REMOVE must prove the live remainder against the parent's entire history.
@@ -512,7 +607,9 @@ SessionSnapshot ManagedSession::open(
         return previous.trade_id == trade_id ? duplicate(*stored) : snapshot(Status::blocked);
     }
     if (previous.status != Status::idle && previous.status != Status::closed &&
-        !(previous.status == Status::rejected && !previous.open))
+        !(previous.status == Status::rejected && !previous.open) &&
+        !(previous.status == Status::cancelled && previous.operation == OperationKind::open &&
+          !previous.open && !previous.pending))
         return snapshot(Status::blocked);
     State initial;
     const auto window = current_window(history_now());
@@ -620,9 +717,23 @@ SessionSnapshot ManagedSession::submit(const OperationRecord &prepared) {
         admission.current_account = account_;
         admission.environment_proof = consistency.proof;
         dispatch::PrivateTradeManagerResult result;
-        if (!runtime_.with_dispatch(*rebased.record, *fresh.snapshot, lease_, [&] {
-                result = manager_->execute_pending(admission, &*rebased.record);
-            }) || !result.owner)
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+        execution_trace = {};
+#endif
+        const bool dispatched = runtime_.with_dispatch(*rebased.record, *fresh.snapshot, lease_, [&] {
+            result = manager_->execute_pending(admission, &*rebased.record);
+        });
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+        if (WindowsSingleWriterLeaseTestAccess::after_commit) {
+            execution_trace.report();
+            std::fprintf(stderr, "manager=%d owner=%d admission_error=%d backend=%d\n",
+                         static_cast<int>(result.status), result.owner ? static_cast<int>(result.owner->status) : -1,
+                         result.owner && result.owner->status == Step::admission_rejected
+                             ? static_cast<int>(result.owner->admission_status) : -1,
+                         result.owner ? static_cast<int>(result.owner->execution_status) : -1);
+        }
+#endif
+        if (!dispatched || !result.owner)
             return snapshot(Status::blocked);
         snapshot_.retcode = result.owner->retcode;
         const auto &record = result.owner->record;
@@ -639,11 +750,220 @@ SessionSnapshot ManagedSession::submit(const OperationRecord &prepared) {
 }
 
 SessionSnapshot ManagedSession::observe() {
-    if (snapshot_.operation == OperationKind::cancel && snapshot_.pending &&
+    // Historical replay projects a waiting receipt without binding its manager
+    // when the pre-read CAS fails. Retry the full replay on the next worker tick.
+    if (!manager_ && snapshot_.status == Status::reconciling && !incomplete_read_)
+        recover();
+    else if (snapshot_.operation == OperationKind::cancel && snapshot_.pending &&
         (snapshot_.status == Status::blocked || snapshot_.status == Status::rejected ||
          snapshot_.status == Status::reconciling))
         recover();
     return observe_current();
+}
+
+void ManagedSession::dispute_zero(const OperationRecord &record) {
+    incomplete_read_ = true;
+    auto &view = dispute_.emplace();
+    view.status = Status::conflict;
+    view.trade_id = record.key.trade_id;
+    view.operation_id = record.key.operation_id;
+    view.operation = OperationKind::open;
+    view.domain = dispatch::ManagedQuantityDomain::nanolots;
+    view.requested = record.reconciliation_descriptor->requested_volume;
+    view.order_ticket = record.reconciliation_bindings.front().broker_ticket;
+    view.barrier_reached = true;
+    view.retcode = runtime_.receipt_code(record).value_or(0);
+}
+
+bool ManagedSession::release_zero_guard() {
+    if (!zero_guard_)
+        return true;
+    auto clean = *zero_guard_->order_first;
+    clean.observing = false;
+    if (!manager_ || !publish_observation(*zero_guard_, std::move(clean))) {
+        if (!dispute_)
+            dispute_zero(*zero_guard_);
+        return false;
+    }
+    zero_guard_.reset();
+    return true;
+}
+
+ObservationBatch ManagedSession::collect(const ObservationCollectionRequest &request) {
+    if (zeros_.empty())
+        return runtime_.collect(request);
+    // One account-wide read fence, not one write per historical TradeId.
+    // The sole reader may release it only after screening the complete batch.
+    if (dispute_ || !manager_ || !manager_->loop_.ready() || runtime_.observation_account() != account_)
+        throw std::runtime_error("cannot guard historical OPEN observations");
+    if (!zero_guard_) {
+        auto anchor = journal_.find(zeros_.begin()->second);
+        if (!anchor || !anchor->order_first || !anchor->order_first->terminal_empty() ||
+            anchor->order_first->disputed_zero())
+            throw std::runtime_error("invalid historical OPEN receipt");
+        auto guard = *anchor->order_first;
+        guard.observing = true;
+        if (!publish_observation(*anchor, guard))
+            return {}; // No broker read. Reject this sample; waiting replay can retry.
+        ++anchor->revision;
+        anchor->order_first = std::move(guard);
+        zero_guard_ = std::move(anchor);
+    }
+    ObservationBatch batch;
+    try {
+        batch = runtime_.collect(request);
+    } catch (...) {
+        // The provider did not return an account observation.
+        release_zero_guard();
+        throw;
+    }
+    try {
+        for (const auto &deal : batch.history_deals) {
+            const auto prior = zeros_.find(deal.order_ticket);
+            if (prior == zeros_.end())
+                continue;
+            const auto record = journal_.find(prior->second);
+            if (!record || !record->order_first)
+                throw std::runtime_error("missing historical OPEN receipt");
+            const auto veto = dispatch::observe_opening_order(*record, batch, history_now(),
+                                                              dispatch::OpeningRead::witnesses_only);
+            if (!veto)
+                continue;
+            dispute_zero(*record);
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+            if (after_order_read)
+                after_order_read(lease_);
+#endif
+            if (publish_observation(*record, *veto) && record->key != zero_guard_->key)
+                release_zero_guard();
+            throw std::runtime_error("execution contradicts terminal OPEN");
+        }
+        // Idle waiting polls share a fence. Close it before another consumer
+        // or a new execution can advance the active chain.
+        if (!(observing_ && snapshot_.trade_id == observing_->trade_id && batch.history_deals.empty()) &&
+            !release_zero_guard())
+            throw std::runtime_error("incomplete historical OPEN observation");
+        return batch;
+    } catch (...) {
+        if (!dispute_)
+            dispute_zero(*zero_guard_);
+        throw;
+    }
+}
+
+bool ManagedSession::publish_observation(OperationRecord record, OpeningObservation next) {
+    if (!record.order_first || record.key.account != account_ || store_.directory() != lease_.directory() ||
+        record.revision == (std::numeric_limits<std::uint64_t>::max)())
+        return false;
+    bool committed = false;
+    return manager_->loop_.with_dispatch_capability([&] {
+        const auto &key = record.key;
+        // A terminal fence can only veto an existing receipt. A waiting
+        // operation must not settle against another operation's order.
+        const bool terminal = record.order_first->terminal_empty();
+        if (!terminal) {
+            const auto scan = store_.scan();
+            if (scan.status != StoreScanStatus::complete)
+                return;
+            for (const auto &other : scan.records) {
+                if (other.key.account == key.account && other.key != key &&
+                    other.operation_kind != OperationKind::cancel &&
+                    !other.reconciliation_bindings.empty() &&
+                    other.reconciliation_bindings.front() == record.reconciliation_bindings.front())
+                    return;
+            }
+        }
+        const auto prior = record.revision++;
+        if (next.terminal_empty())
+            record.operation_state = next.kind == OpeningObservationKind::expired
+                ? OperationState::expired : OperationState::cancelled;
+        record.order_first = std::move(next);
+        committed = store_.commit_record(record, prior, true) == StoreCommitStatus::committed &&
+                    (terminal ? journal_.recover(key).accepted() : journal_.recover_all().accepted());
+    }) && committed;
+}
+
+bool ManagedSession::guard_order_first(const OperationRecord &record) {
+    if (incomplete_read_ || !record.order_first ||
+        record.order_first->kind != OpeningObservationKind::waiting ||
+        record.key.account != account_ || store_.directory() != lease_.directory() ||
+        !manager_->loop_.ready() || !runtime_.receipt_code(record))
+        return false;
+    const auto binding = dispatch::decode_typed_managed_open_binding(record.request_payload);
+    if (!binding || binding->source_directory != store_.directory().u8string() || !bound_window(record))
+        return false;
+    const auto &key = record.key;
+    if (!record.order_first->observing) {
+        if (runtime_.observation_account() != account_)
+            return false;
+        bool ready = false;
+        if (!manager_->loop_.with_dispatch_capability([&] {
+                if (record.operation_state != OperationState::reconciling &&
+                    !journal_.transition_operation(key, OperationState::reconciling).accepted())
+                    return;
+                ready = record.journal_state == JournalState::reconciling ||
+                        journal_.transition_journal(key, JournalState::reconciling).accepted();
+            }) || !ready)
+            return false;
+        const auto current = journal_.find(key);
+        if (!current || !current->order_first)
+            return false;
+        auto guard = *current->order_first;
+        guard.observing = true;
+        if (!publish_observation(*current, std::move(guard)))
+            return false;
+        observing_ = key;
+    }
+    return true;
+}
+
+std::optional<ObservationSample> ManagedSession::read_history(
+    ObservationCollectionRequest collection, const OperationRecord *pending,
+    dispatch::OpeningRead purpose) {
+    if (!pending)
+        return coordinator_.refresh(collection).sample;
+    // B3 requires coverage at the first revision containing the deal, even
+    // after a restart between a positive receipt and settlement. Widen only
+    // the query, never the descriptor or the authority of historical replay.
+    const auto window = bound_window(*pending);
+    if (!window)
+        return std::nullopt;
+    auto &from = collection.history_deals_window.value().from_msc;
+    from = (std::min)(from, window->from_msc);
+    extend_history(collection, window->to_msc);
+    if (pending->order_first->kind != OpeningObservationKind::waiting)
+        return coordinator_.refresh(collection).sample;
+    const auto &waiting = pending->key;
+    auto current = journal_.find(waiting);
+    if (!current || !guard_order_first(*current))
+        return std::nullopt;
+    current = journal_.find(waiting);
+    if (!current || !current->order_first || !current->order_first->observing)
+        return std::nullopt;
+
+    auto fresh = coordinator_.refresh(collection);
+    if (!fresh.sample || !fresh.apply.accepted() ||
+        fresh.sample->graph_instance_id() != coordinator_.graph().instance_id() ||
+        fresh.sample->graph_revision() != coordinator_.graph().revision())
+        return std::nullopt;
+    // From acceptance until publication, even an exception must leave the
+    // guard on disk. A rejected provider batch was never an observation.
+    incomplete_read_ = true;
+#if defined(MT5BRIDGE_INTERNAL_TESTING)
+    if (after_order_read)
+        after_order_read(lease_);
+#endif
+    const auto next = dispatch::observe_opening_order(*current, fresh.sample->batch(), history_now(), purpose);
+    // An inherited marker is not a negative observation. It can only be
+    // resolved by positive evidence, never by an empty history.
+    if (next && (!next->terminal_empty() || (observing_ && *observing_ == waiting))) {
+        if (!release_zero_guard() || !publish_observation(*current, *next))
+            return std::nullopt;
+        if (next->kind != OpeningObservationKind::waiting)
+            observing_.reset();
+    }
+    incomplete_read_ = false;
+    return std::move(fresh.sample);
 }
 
 SessionSnapshot ManagedSession::observe_current() {
@@ -657,10 +977,21 @@ SessionSnapshot ManagedSession::observe_current() {
     if (record->reconciliation_bindings.empty() && record->operation_kind != OperationKind::cancel)
         return snapshot(Status::reconciling);
     try {
-        if (record->operation_kind == OperationKind::cancel ||
+        if (record->order_first || record->operation_kind == OperationKind::cancel ||
             record->reconciliation_descriptor->predicates.front().kind ==
                 ReconciliationPredicateKind::broker_order_present)
             extend_history(manager_->collection_, history_now());
+        if (record->order_first && record->order_first->kind == OpeningObservationKind::waiting) {
+            if (!read_history(manager_->collection_, &*record, dispatch::OpeningRead::resolve))
+                return snapshot(Status::reconciling);
+            const auto resolved = journal_.find(record->key);
+            if (!resolved || !resolved->order_first)
+                return snapshot(Status::recovery_failed);
+            if (resolved->order_first->kind == OpeningObservationKind::waiting)
+                return snapshot(Status::reconciling);
+            if (resolved->order_first->terminal_empty())
+                return snapshot(Status::cancelled);
+        }
         const auto result = manager_->reconcile();
         if (!result.owner)
             return snapshot(Status::conflict);

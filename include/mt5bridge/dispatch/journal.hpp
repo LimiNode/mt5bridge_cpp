@@ -678,7 +678,7 @@ private:
     /// cannot invent broker identity bindings.
     JournalMutationResult persist_result_with_bindings(
         const OperationKey &key, std::vector<std::uint8_t> result_payload,
-        std::vector<ReconciliationBinding> bindings) {
+        std::vector<ReconciliationBinding> bindings, bool order_first = false) {
         const auto it = records_.find(key);
         if (it == records_.end())
             return {JournalMutationStatus::not_found, std::nullopt};
@@ -686,7 +686,7 @@ private:
             result_payload.empty() ||
             it->second.operation_state != OperationState::submitting)
             return {JournalMutationStatus::invalid_transition, std::nullopt};
-        if (it->second.reconciliation_descriptor &&
+        if (!order_first && it->second.reconciliation_descriptor &&
             !descriptor_bindings_complete(*it->second.reconciliation_descriptor, bindings))
             return {JournalMutationStatus::invalid_transition, std::nullopt};
         if (it->second.revision == (std::numeric_limits<std::uint64_t>::max)())
@@ -696,6 +696,8 @@ private:
         candidate.journal_state = JournalState::result_persisted;
         candidate.result_payload = std::move(result_payload);
         candidate.reconciliation_bindings = std::move(bindings);
+        if (order_first)
+            candidate.order_first.emplace();
         candidate.revision += 1;
         // This revision is the immutable result-source anchor. Later
         // lifecycle transitions must preserve it while advancing `revision`.

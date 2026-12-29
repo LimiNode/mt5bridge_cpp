@@ -23,6 +23,8 @@ def environment(home, root, scenario):
     env.pop("MT5BRIDGE_TEST_FAIL_AFTER_COMMAND", None)
     if scenario == "worker-error":
         env["MT5BRIDGE_TEST_FAIL_AFTER_COMMAND"] = "1"
+    if scenario in ("late-zero", "retry-marker"):
+        env["MT5BRIDGE_TRACE_EXECUTION"] = "1"
     env["PATH"] = os.pathsep.join((str(home), env["PATH"]))
     return env
 
@@ -34,6 +36,8 @@ def child(exe, dll, home, root, command, scenario="ok", expect=0):
     print(command, result.stdout, result.stderr, flush=True)
     if result.returncode != expect:
         raise AssertionError((command, result.returncode, result.stdout, result.stderr))
+    if scenario in ("late-zero", "retry-marker") and "fake order_send entered" in result.stderr:
+        raise AssertionError("unexpected transport entry")
     return result.stdout.splitlines()
 
 
@@ -58,8 +62,67 @@ def example(exe, dll, home):
                 raise AssertionError(events)
 
 
+def worker_recovery(runner, dll, home, block_history):
+    """Keep the same worker through a failed write, then dispute its zero on restart."""
+    with tempfile.TemporaryDirectory() as root:
+        journal = Path(root, "journal")
+        path = Path(root, "broker.json")
+        for action in ("placed", "placed-next"):
+            previous = set(journal.glob("op-*.bin"))
+            child(runner, dll, home, root, action, "placed")
+            book = json.loads(path.read_text())
+            order = book["orders"].pop()
+            book["history"].append(dict(order, state=2, time_done_msc=order["time_setup_msc"]))
+            path.write_text(json.dumps(book))
+        waiting, = set(journal.glob("op-*.bin")) - previous
+        initial = waiting.read_bytes()
+        historical, = previous
+        obstruction = (historical if block_history else waiting).with_suffix(".bin.tmp")
+        obstruction.mkdir()
+        Path(root, "obstruction").write_text(obstruction.name)
+        child(runner, dll, home, root, "retry-marker", "retry-marker")
+        reads = Path(root, "reads.jsonl")
+        if reads.read_text().splitlines() != ["[]", "[]"] or waiting.read_bytes() == initial:
+            raise AssertionError("worker skipped replay or settlement")
+        deal = dict(ticket=7021, order=7020, position_id=7020, type=0, symbol="EURUSD",
+                    magic=0, entry=0, reason=0, volume=0.03, price=1.2, profit=0.0, commission=0.0,
+                    swap=0.0, fee=0.0, time_msc=order["time_setup_msc"], comment="")
+        Path(root, "late.json").write_text(json.dumps(dict(deal=deal, read=1)))
+        child(runner, dll, home, root, "late-zero", "late-zero")
+        child(runner, dll, home, root, "late-zero")
+        if (reads.read_text().splitlines() != ["[]", "[]", "[7021]"] or
+                json.loads(path.read_text()) != book or
+                Path(root, "calls.txt").read_text().splitlines() != ["1", "2"]):
+            raise AssertionError("worker lost a late conflict or repeated dispatch")
+
+
 def lifecycle(exe, dll, home):
     runner = Path(exe).with_name("managed_sdk_lifecycle.exe")
+    for block_history in (False, True):
+        worker_recovery(runner, dll, home, block_history)
+    with tempfile.TemporaryDirectory() as root:
+        for action in ("placed", "first-execution"):
+            child(runner, dll, home, root, action, action)
+        if Path(root, "calls.txt").read_text().splitlines() != ["1"]:
+            raise AssertionError("order-first recovery repeated a request")
+    for scenario in ("vanish-cancel", "vanish-expire"):
+        for previous in (False, True):
+            with tempfile.TemporaryDirectory() as root:
+                child(runner, dll, home, root, "placed", "placed")
+                if previous:
+                    path = Path(root, "broker.json")
+                    book = json.loads(path.read_text())
+                    order = book["orders"].pop()
+                    book["history"].append(dict(order, state=2, time_done_msc=order["time_setup_msc"]))
+                    path.write_text(json.dumps(book))
+                    child(runner, dll, home, root, "placed-next", "placed")
+                action = "vanished-next" if previous else "vanished"
+                child(runner, dll, home, root, action, scenario)
+                child(runner, dll, home, root, action)
+                expected = ["1", "2"] if previous else ["1"]
+                if (Path(root, "calls.txt").read_text().splitlines() != expected or
+                        len(list(Path(root, "journal").glob("op-*.bin"))) != len(expected)):
+                    raise AssertionError("contradiction admitted another operation")
     with tempfile.TemporaryDirectory() as root:
         child(runner, dll, home, root, "worker-error", "worker-error")
         rows = child(exe, dll, home, root, "open")

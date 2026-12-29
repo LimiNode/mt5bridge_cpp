@@ -9,6 +9,7 @@
 #include "managed_open_capability_collector.hpp"
 #include "managed_opening_quantity_contract.hpp"
 #include "python_ref.hpp"
+#include "python_fields.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -44,24 +45,13 @@ ManagedOpenReadResult failure(Status status) {
 PyRef field(PyObject *object, const char *name) {
     if (!object || object == Py_None || PyErr_Occurred())
         return PyRef();
-    if (PyDict_Check(object)) {
-        auto *value = PyDict_GetItemString(object, name);
-        Py_XINCREF(value);
-        return PyRef(value);
-    }
-    return PyRef(PyObject_GetAttrString(object, name));
+    return runtime::trade_field(object, name);
 }
 
 /// \brief Reads a nonnegative integer without accepting Python bool or coercion.
 bool read_unsigned(PyObject *object, const char *name, std::uint64_t &value) {
     const auto item = field(object, name);
-    if (!item || !PyLong_CheckExact(item.get()))
-        return false;
-    const auto converted = PyLong_AsUnsignedLongLong(item.get());
-    if (PyErr_Occurred())
-        return false;
-    value = static_cast<std::uint64_t>(converted);
-    return true;
+    return runtime::exact_unsigned(item.get(), value);
 }
 
 /// \brief Reads a reported permission only when it is an actual Python bool.
@@ -76,10 +66,7 @@ bool read_bool(PyObject *object, const char *name, bool &value) {
 /// \brief Reads a finite float/integer without invoking numeric coercions.
 bool read_number(PyObject *object, const char *name, double &value) {
     const auto item = field(object, name);
-    if (!item || (!PyFloat_CheckExact(item.get()) && !PyLong_CheckExact(item.get())))
-        return false;
-    value = PyFloat_AsDouble(item.get());
-    return !PyErr_Occurred() && std::isfinite(value);
+    return runtime::exact_finite(item.get(), value);
 }
 
 /// \brief Copies a complete bounded UTF-8 identity, rejecting controls and NUL.

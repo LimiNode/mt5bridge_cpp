@@ -2,7 +2,7 @@
 /// \brief Implements the fenced trusted managed-opening proof producer.
 
 #include "managed_opening_provenance_producer.hpp"
-#include "typed_managed_open_binding.hpp"
+#include "managed_request_binding.hpp"
 
 #include <algorithm>
 #include <cstdint>

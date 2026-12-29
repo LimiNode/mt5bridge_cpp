@@ -23,11 +23,20 @@ _book = (json.loads(_file.read_text(encoding="utf-8")) if _file.exists() else
 def _save():
     """Publish a complete broker image before returning or terminating the child."""
     temp = _file.with_suffix(".tmp")
-    with temp.open("w", encoding="utf-8") as stream:
-        json.dump(_book, stream, allow_nan=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp, _file)
+    try:
+        with temp.open("w", encoding="utf-8") as stream:
+            json.dump(_book, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, _file)
+    except OSError as error:
+        # The transport deliberately normalizes Python exceptions. Preserve the
+        # original file error in the isolated child trace without retrying it.
+        if os.environ.get("MT5BRIDGE_TRACE_EXECUTION"):
+            message = (f"fake broker write failed: {type(error).__name__} "
+                       f"errno={error.errno} winerror={getattr(error, 'winerror', None)}\n")
+            os.write(2, message.encode("ascii"))
+        raise
 
 
 def initialize(*args, **kwargs):

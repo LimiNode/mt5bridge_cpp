@@ -25,12 +25,13 @@ def check(ok, *info):
 
 
 @contextmanager
-def execution_case():
+def execution_case(case=""):
     """Keep the original journal, broker files and per-child traces on the first failure."""
     # Session records bind the absolute path. A copy at a different path cannot be replayed.
     root = tempfile.mkdtemp(prefix="execution-failure-", dir=Path.cwd())
     trace = Path(root, "dispatch.log")
-    trace.write_text(f"seed=deterministic suite={sys.argv[3:]} journal={Path(root, 'journal')} "
+    suite = sys.argv[3:] or ["session"]
+    trace.write_text(f"seed=deterministic suite={suite} case={case} journal={Path(root, 'journal')} "
                      f"python={sys.version} system={platform.platform()} executable={EXE}\n",
                      encoding="utf-8")
     try:
@@ -91,7 +92,7 @@ def audit(root, calls):
 
 
 def market():
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         first, final = child(root)
         check(first[0] == "reconciling" and final[0:6] == ["filled", "7", "1", "1", "1", "1"],
               first, final)
@@ -101,12 +102,12 @@ def market():
         check(child(root)[0][0] == "filled")
         audit(root, 1)
     for mutation in ("lease", "account", "real", "contest", "denied", "filling", "step", "exposure"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             check(child(root, mutation=mutation)[0][0] == "blocked", mutation)
             check(child(root, "recover")[0][0] == "blocked")
             audit(root, 0)
     for scenario in ("reject", "none", "exception", "malformed", "late"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             first, final = child(root, scenario=scenario)
             check(final[0] == ("rejected" if scenario == "reject" else "reconciling"), final)
             if scenario == "reject":
@@ -143,7 +144,7 @@ def interruptions():
 
 def quantities():
     for value in (1, 3, 5, 10, 25, 50):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             units = str(value * 10_000_000)
             cmd = "nano:" + units
             scenario = "quarter" if value >= 25 else "ok"
@@ -153,11 +154,11 @@ def quantities():
             check(child(root, "recover", "step")[-1][3:7] == row[3:7])
     for units, scenario in ((0, "ok"), (15_000_000, "ok"), (10_000_000, "quarter"),
                             (2**64 - 1, "ok"), (101_000_000_000, "ok")):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             check(child(root, f"nano:{units}", scenario)[0][0] == "invalid")
             audit(root, 0)
     for scenario in ("split", "first", "ioc", "invalid-deal", "overfill"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             initial = child(root, "nano:30000000", scenario)[-1]
             if scenario in ("invalid-deal", "overfill"):
                 check(initial[0] == "reconciling" and initial[5] == "0", initial)
@@ -207,7 +208,7 @@ def pending_image(path, original, terminal=False):
 
 def disappearing_deal():
     """Order and position reads race the first deal, which is absent on the next poll."""
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         waiting = child(root, "nano:30000000", "placed", at=T0)[-1]
         first, second = child(root, "two-polls", "catch-up", at=T0 + 1)
         check(first == waiting and second[0] == "filled" and second[4:7] == ["30000000", "30000000", "0"])
@@ -215,7 +216,7 @@ def disappearing_deal():
         audit(root, 1)
     for scenario in ("vanish-cancel", "vanish-expire"):
         for restart in (False, True):
-            with tempfile.TemporaryDirectory() as root:
+            with execution_case() as root:
                 options = dict(at=T0 + 4, filling=0)
                 waiting = child(root, "nano:30000000", "placed", at=T0, filling=0)[-1]
                 path, = Path(root, "journal").glob("op-*.bin")
@@ -240,7 +241,7 @@ def disappearing_deal():
 
 def cumulative_observations():
     """Reordered repeats, a lost second deal and a replacement with an identical sum."""
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         action = "nano:30000000"
         child(root, action, "placed-split", revision=10, crash=True, at=T0)
         path, = Path(root, "journal").glob("op-*.bin")
@@ -321,7 +322,7 @@ def future_deals():
 
 def unrelated_deals():
     """Foreign or unqualified rows are not observations of this operation."""
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         child(root, "nano:30000000", "placed-done", revision=10, crash=True, at=T0)
         path, = Path(root, "journal").glob("op-*.bin")
         original = path.read_bytes()
@@ -393,7 +394,10 @@ def account_pair(root, prior="cancel"):
         check(child(root, "close:2:10000000", at=T0 + 1)[-1][0] == "closed")
     else:
         for i, prefix in enumerate([first, "more:"] if prior == "several" else [first]):
-            check(child(root, prefix + "10000000", "placed", at=T0 + 2 * i)[-1][0] == "reconciling")
+            # A post-barrier unknown can also be reconciling, with no broker image.
+            placed = child(root, prefix + "10000000", "placed", at=T0 + 2 * i)[-1]
+            check(placed[0] == "reconciling" and placed[6:] == ["10000000", "10008", "1"],
+                  "missing prior placement", prefix, i, placed)
             terminal_empty(root, T0 + 2 * i + 1)
             check(child(root, "recover", at=T0 + 2 * i + 1)[-1][0] == "cancelled")
     directory = Path(root, "journal")
@@ -411,7 +415,8 @@ def account_replay():
     for scenario in ("vanish-cancel", "vanish-expire"):
         for armed in (False, True):
             for restart in (False, True):
-                with tempfile.TemporaryDirectory() as root:
+                case = f"replay {scenario} armed={armed} restart={restart}"
+                with execution_case(case) as root:
                     cmd, waiting, path, receipt = account_pair(root)
                     at = T0 + (4000 if armed else 2 * DAY)
                     if armed:
@@ -441,7 +446,7 @@ def account_replay():
 def account_controls():
     """Earlier closed positions, several predecessors and nonchronological TradeIds."""
     at = T0 + 2 * DAY
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         _, waiting, _, _ = account_pair(root)
         first, final = child(root, "two-polls", "vanish-cancel", mutation="restore-fill", at=T0 + 4000)
         check(first == waiting and final[0] == "filled" and final[4:7] == ["30000000", "30000000", "0"],
@@ -450,7 +455,7 @@ def account_controls():
         audit(root, 2)
 
     for when in (T0 + 4000, at):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             _, waiting, path, receipt = account_pair(root)
             if when < T0 + DAY:
                 check(child(root, "partial-history", at=when)[-1] == waiting)
@@ -465,7 +470,7 @@ def account_controls():
             audit(root, 2)
 
     for prior in ("close", "several", "reverse"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             cmd, waiting, path, receipt = account_pair(root, prior)
             calls = 2 if prior == "reverse" else 3
             order = 7000 + calls * 10
@@ -484,7 +489,7 @@ def account_controls():
             audit(root, calls)
 
     for state in (2, 6):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             account_pair(root)
             terminal_empty(root, at, state)
             if state == 6:
@@ -643,7 +648,7 @@ def order_first():
     unrelated_deals()
     future_deals()
     interrupted_observation()
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         row = child(root, action, "placed", at=T0)[-1]
         check(row[0] == "reconciling" and row[-2:] == ["10008", "1"], row)
         check(child(root, "recover", at=T0)[-1] == row)
@@ -665,7 +670,7 @@ def order_first():
 
     for boundary in (9, 10, 11, 12, 13, "opening:proof",
                      "opening:fact", "opening:prepare", "opening:publish"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             child(root, action, "placed-split", revision=boundary, crash=True, at=T0)
             # Revision 12 has entered reconciliation but has no proof yet.
             first = "forge-proof" if boundary == 12 else "recover"
@@ -674,7 +679,7 @@ def order_first():
                 check(row[0] == "filled" and row[4:6] == ["30000000", "30000000"], boundary, row)
                 audit(root, 1)
 
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         policy = dict(mode=3, filling=2)
         partial = child(root, action, "placed-partial", at=T0, **policy)[-1]
         check(partial[0] == "partial" and partial[4:8] == ["10000000", "10000000", "20000000", "10008"],
@@ -690,13 +695,13 @@ def order_first():
 
     for scenario in ("placed-timeout", "placed-echo", "placed-external",
                      "placed-volume", "placed-overfill"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             child(root, action, scenario, at=T0)
             row = child(root, action, at=late)[-1]
             check(row[0] == "reconciling" and row[4:6] == ["0", "0"], row)
             audit(root, 1)
 
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         child(root, action, "placed-done", revision=10, crash=True, at=T0)
         path, = Path(root, "journal").glob("op-*.bin")
         pending = path.read_bytes()
@@ -739,7 +744,7 @@ def order_first():
         audit(root, 1)
 
     for state, reused in ((None, False), (2, False), (4, False), (6, False), (2, True)):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             # Keep even the setup, price policy and exact volume indistinguishable.
             child(root, action, "placed", at=late if reused else T0)
             book = Path(root, "broker.json")
@@ -950,7 +955,7 @@ def incomplete_evidence():
 def round_trip():
     for opening in ("nano", "sell"):
         for margin in ("ok", "netting"):
-            with tempfile.TemporaryDirectory() as root:
+            with execution_case() as root:
                 opened = child(root, opening + ":30000000", margin)[-1]
                 check(opened[0] == "filled", opened)
                 reduced = child(root, "close:2:10000000", margin)[-1]
@@ -1009,6 +1014,7 @@ def transport_boundaries():
             trace = Path(root, "dispatch.log").read_text(encoding="utf-8")
             entered = reason != "account_mismatch"
             saved = reason == "invalid_result"
+            check(trace.count("fake broker write failed:") == int(reason == "python_exception"), trace)
             check(trace.count("fake order_send entered") == int(entered) and
                   trace.count("fake request saved") == int(saved) and
                   ("account_matches=3/3" if entered else "account_matches=2/3") in trace and
@@ -1060,7 +1066,7 @@ def directional_permissions():
 
 
 def close_failures():
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         child(root, "nano:30000000")
         partial = child(root, "close:2:30000000", "ioc-close")[-1]
         check(partial[0] == "partial" and partial[4:6] == ["10000000", "20000000"], partial)
@@ -1069,7 +1075,7 @@ def close_failures():
         audit(root, 3)
     for scenario in ("mixed", "extra", "external", "inout", "ticket", "step", "reject",
                      "netting", "none", "exception", "malformed", "late-close", "entered", "lost-close"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             check(child(root, "nano:30000000")[-1][0] == "filled")
             interrupted = scenario in ("entered", "lost-close")
             row = child(root, "close:2:30000000", scenario, crash=interrupted)
@@ -1094,8 +1100,9 @@ def close_failures():
                 child(root, "close:2:30000000")
                 audit(root, 2)
     for revision in (1, 5, 7, 8, 9, 12):
-        with tempfile.TemporaryDirectory() as root:
-            check(child(root, "sell:30000000")[-1][0] == "filled")
+        with execution_case(f"close crash revision={revision}") as root:
+            opened = child(root, "sell:30000000")[-1]
+            check(opened[0] == "filled", "missing sell setup", revision, opened)
             child(root, "close:2:10000000", revision=revision, crash=True)
             expected = "blocked" if revision < 7 else "reconciling" if revision < 9 else "filled"
             restored = child(root, "recover")[-1]
@@ -1103,7 +1110,7 @@ def close_failures():
             child(root, "close:2:10000000")
             audit(root, 1 + int(revision >= 9))
     for mutation in ("ticket", "extra", "lease", "step"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             child(root, "nano:30000000")
             rejected = child(root, "close:2:10000000", mutation=mutation)[0]
             check(rejected[0] in ("blocked", "conflict") and rejected[-2:] == ["0", "0"], rejected)
@@ -1114,7 +1121,7 @@ def missing_evidence():
     # A terminal IOC remainder cannot become FILLED without new execution facts.
     results = []
     for closing in (False, True):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             if closing:
                 child(root, "nano:30000000")
             partial = child(root, "close:2:30000000" if closing else "nano:30000000",
@@ -1129,7 +1136,7 @@ def missing_evidence():
             results.append((replay[0], reduction[0], len(Path(root, "calls.txt").read_text().splitlines())))
     check(results == [("conflict", "conflict", 1), ("conflict", "conflict", 2)], results)
     for pattern in ("open-*", "alloc-*"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             check(child(root, "nano:30000000")[-1][0] == "filled")
             evidence, = [p for p in Path(root, "journal").rglob(pattern) if p.is_file()]
             held = Path(root, "withheld")
@@ -1139,7 +1146,7 @@ def missing_evidence():
             held.rename(evidence)
             check(child(root, "close:2:10000000")[-1][5] == "20000000")
             audit(root, 2)
-    with tempfile.TemporaryDirectory() as root:
+    with execution_case() as root:
         child(root, "nano:30000000")
         child(root, "close:2:10000000")
         book = Path(root, "broker.json")
@@ -1372,7 +1379,7 @@ def cancellation_matrix():
         cancel(3, "-", scenario="racing-fill", revision=revision)
     opts = dict(mode=3, filling=2)
     for mutation in ("wrong-order", "wrong-rest", "lease", "ticket", "denied", "account"):
-        with tempfile.TemporaryDirectory() as root:
+        with execution_case() as root:
             check(child(root, "nano:30000000", "return-partial", **opts)[-1][0] == "partial")
             refused = child(root, "cancel:2", mutation=mutation, **opts)[0]
             check(refused[0] in ("blocked", "conflict") and refused[-2:] == ["0", "0"], mutation, refused)

@@ -36,6 +36,8 @@ def initialize(*args, **kwargs):
 
 
 def shutdown():
+    if _scenario == "sequential":
+        (_root / "reads.txt").write_text(str(_deal_reads), encoding="ascii")
     if _scenario == "shutdown-error" and not (_root / "shutdown.called").exists():
         (_root / "shutdown.called").touch()
         raise RuntimeError("forced shutdown failure")
@@ -94,7 +96,8 @@ def symbol_info(symbol):
 def symbol_info_tick(symbol):
     global _ticks
     _ticks += 1
-    if symbol != "EURUSD" or _scenario == "missing-tick":
+    allowed = ("EURUSD", "GBPUSD") if _scenario == "sequential" else ("EURUSD",)
+    if symbol not in allowed or _scenario == "missing-tick":
         return None
     offset = {"future": 60_000, "stale": -60_000, "aging-quote": -1400}.get(_scenario, 0)
     bid = 1.21 if _scenario == "crossed" else 1.19

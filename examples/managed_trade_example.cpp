@@ -1,43 +1,12 @@
 /// \file managed_trade_example.cpp
 /// \brief Runs one explicit fake-only command per process against an installed SDK.
 
-#include <mt5bridge.hpp>
+#include "managed_example_wait.hpp"
 
-#include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <stdexcept>
-#include <string>
-#include <thread>
 
-namespace {
 namespace sdk = mt5bridge::sdk;
-
-/// \brief Waits for local completion; a timeout never causes another send.
-sdk::Snapshot await(mt5bridge::TradeManager &manager, sdk::CommandId id) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    do {
-        manager.process_trade_events();
-        const auto snapshot = manager.snapshot_view();
-        if (snapshot.command.id == id && snapshot.command.complete) {
-            manager.process_trade_events();
-            return snapshot;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    } while (std::chrono::steady_clock::now() < deadline);
-    throw std::runtime_error("observation timeout; recover the same session, do not resend");
-}
-
-/// \brief Accepts commands only with the process-local marker written by the test module.
-void require_fake(const std::filesystem::path &root) {
-    const auto marker = root / ("fake-session-" + std::to_string(GetCurrentProcessId()));
-    std::string proof;
-    if (!(std::ifstream(marker) >> proof) || proof != "test-only")
-        throw std::runtime_error("this example requires tests/fake_manager_mt5_module");
-}
-
-} // namespace
+using example::await;
 
 /// \brief Arguments: DLL, absolute fake root, then open/reduce/recover/finish/next.
 int wmain(int argc, wchar_t **argv) try {
@@ -48,8 +17,7 @@ int wmain(int argc, wchar_t **argv) try {
     mt5bridge::Client client(argv[1]);
     if (!client.has_trade_manager())
         throw std::runtime_error("TradeManager V1 not available");
-    client.initialize();
-    require_fake(directory);
+    example::start_fake(client, directory, "test-only");
     auto manager = client.start_trade_manager({"Manager-Demo", 424242, (directory / "journal").u8string()});
     manager.on_event([&](const Mt5ManagerEventV1 &event) {
         if (event.kind == MT5_MANAGER_GAP) {

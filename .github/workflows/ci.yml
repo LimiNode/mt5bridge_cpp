@@ -20,6 +20,16 @@ jobs:
         run: cmake --build build --config Release --parallel 2
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Save isolated fake execution failures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fake-dispatch-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            build/execution-failure-*/
+            build/bot-failure-*/
 
   formal-dispatch:
     runs-on: ubuntu-24.04

@@ -311,6 +311,11 @@ process, closes 0.02 and can start the next trade. Build and run it with
 [the V1 SDK guide](docs/managed-trade-manager.md). The optional table extends
 ABI 8 without making the new export a dependency of existing consumers.
 
+The [sequential bot](examples/sequential_bot.cpp) demonstrates confirmed
+reductions, alternating EURUSD/GBPUSD only **after** a flat result, and
+observation-only restart. Run `ctest --test-dir build -C Release -R mt5bridge_managed_sdk -V`.
+Both examples require the isolated fake. No broker execution is certified.
+
 The C++17 facade accepts `mt5bridge::sdk::OpenIntent` and `CloseIntent`
 with distinct trade, operation and command IDs. Use
 `sdk::LotQuantity::from_decimal("0.03")` for exact lots, not floating-point

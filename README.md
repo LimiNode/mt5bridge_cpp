@@ -372,6 +372,7 @@ embedded runtime cannot discover it automatically.
   READY is transport only. Require a **nonnegative**, bounded
   `history_lag_ms`; [negative reasons](docs/market-data-api.md#is-this-a-current-quote)
   include a reader behind the published head and incompatible source clocks.
+  After a history reconnect, require a new live anchor before joining streams.
 - Only 64‑bit Windows builds are supported.
 - The CPython-backed runtime currently supports and is tested with Python 3.11.x.
 - The C++ client resolves the DLL to an absolute path and restricts dependency

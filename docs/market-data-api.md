@@ -273,7 +273,11 @@ router repairs the stream.
    after pumping, or issue one `request()` and return that ticket, the sorted
    complete inclusive range and its completion evidence to `complete` on
    the same thread. Keep pumping during an external read. Disconnect or GAP
-   invalidates the ticket. Do not retain tickets across object lifetimes.
+   invalidates the ticket. The synchronous helper samples source status and
+   reconnect/rewrite counters around the read and checks range reconnects
+   even on failure. A successful IPC retry alone cannot bridge connections:
+   wait for a new live anchor and recheck both boundaries. External readers
+   must perform equivalent checks. Do not retain tickets across object lifetimes.
    Cap the number of reads, inclusive span and buffer size (defaults 3,
    60 s and 4096 rows per input); back off between attempts in the owner loop.
 3. Save `checkpoint()` with the state derived from each returned batch.

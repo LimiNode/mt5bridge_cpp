@@ -88,6 +88,16 @@ class TickContinuity {
         ++revision_;
     }
 
+    /// \brief After a connection change only a new live anchor can resume recovery.
+    void disconnect() {
+        pending_ = false;
+        need_anchor_ = true;
+        if (options_.mode == HistoryMode::prefill)
+            stop(StreamReason::transport);
+        else
+            reason_ = StreamReason::transport;
+    }
+
     /// \brief Save the last bucket atomically with respect to the returned sequence.
     void advance(const std::vector<StreamTick> &rows) {
         if (rows.empty())
@@ -149,14 +159,8 @@ public:
         const bool raw = options_.mode == HistoryMode::raw;
         if (e.type == MT5_SUBSCRIPTION_STATUS) {
             running_ = e.status == MT5_SUBSCRIPTION_READY;
-            if (!running_ && (e.status != MT5_SUBSCRIPTION_STARTING || pending_)) {
-                pending_ = false;
-                need_anchor_ = true;
-                if (!raw && options_.mode == HistoryMode::prefill)
-                    stop(StreamReason::transport);
-                else
-                    reason_ = StreamReason::transport;
-            }
+            if (!running_ && (e.status != MT5_SUBSCRIPTION_STARTING || pending_))
+                disconnect();
             return {};
         }
         if (e.type == MT5_SUBSCRIPTION_GAP) {
@@ -323,17 +327,25 @@ public:
         const auto read = request();
         if (!read)
             return {};
-        Mt5SubscriptionDiagnostics source{};
-        if (!owner.subscription_source_diagnostics(handle_, index_, &source)) {
-            stop(StreamReason::transport);
+        const auto connected = [&](Mt5SubscriptionDiagnostics &source) {
+            if (!owner.subscription_source_diagnostics(handle_, index_, &source))
+                stop(StreamReason::transport);
+            else if (source.status != MT5_SUBSCRIPTION_READY || source.last_mt5_error)
+                disconnect();
+            else
+                return true;
+            return false;
+        };
+        Mt5SubscriptionDiagnostics before{};
+        if (!connected(before))
             return {};
-        }
         /// \brief Transient callback context (synchronous; no borrowed tick survives the call).
         struct Buffer {
             std::vector<Mt5Tick> values;
             std::size_t limit;
             bool failed;
         } buffer{{}, options_.capacity, false};
+        bool fetched = false;
         try {
             owner.copy_ticks_range({cursor_.symbol.c_str(), read->from_msc, read->to_msc, 0, 0},
                 1024, [](const Mt5Tick *ticks, std::size_t n, void *raw) {
@@ -347,22 +359,31 @@ public:
                     b.failed = true;
                     return 1;
                 }, &buffer);
+            fetched = true;
         } catch (const std::runtime_error &) {
-            pending_ = false;
-            if (buffer.failed)
+            if (buffer.failed) {
                 stop(StreamReason::overflow);
-            else
-                reason_ = StreamReason::history_failure;
-            return {};
-        }
-        if (!owner.subscription_source_diagnostics(handle_, index_, &source)) {
-            stop(StreamReason::transport);
-            return {};
+                return {};
+            }
+            // Even a failed range can have reinitialized the terminal.
         }
         Mt5FetchDiagnostics diagnostics{};
-        const bool ok = owner.last_fetch_diagnostics(&diagnostics) && diagnostics.complete &&
-                        diagnostics.status == MT5_FETCH_COMPLETE;
-        return complete(*read, buffer.values, ok);
+        const bool reported = owner.last_fetch_diagnostics(&diagnostics);
+        Mt5SubscriptionDiagnostics after{};
+        if (!connected(after))
+            return {};
+        if (before.history_rewrites != after.history_rewrites) {
+            stop(StreamReason::rewrite);
+            return {};
+        }
+        // A successful retry may have crossed a terminal reconnect even
+        // when the poller has not delivered a STATUS change to the pump.
+        if (before.reconnects != after.reconnects || diagnostics.reconnects) {
+            disconnect();
+            return {};
+        }
+        return complete(*read, buffer.values, fetched && reported && diagnostics.complete &&
+                        diagnostics.status == MT5_FETCH_COMPLETE);
     }
 };
 

@@ -11,6 +11,8 @@ _dtype = np.dtype([("time", "<i8"), ("time_msc", "<i8"), ("bid", "<f8"),
                    ("volume_real", "<f8"), ("flags", "<u4")])
 _since = {}
 _heads = {}
+_repair_failures = {"REPAIR": 1, "EXHAUST": 3}
+_last = (1, "success")
 
 
 def initialize():
@@ -24,7 +26,7 @@ def shutdown():
 
 
 def last_error():
-    return 1, "success"
+    return _last
 
 
 def terminal_info():
@@ -51,6 +53,8 @@ def symbol_info_tick(symbol):
 
 
 def copy_ticks_from(symbol, when, count, flags):
+    global _last
+    _last = (1, "success")
     lower = round(when.timestamp() * 1000)
     start = _since.setdefault(symbol, lower)
     now = time.time_ns() // 1_000_000
@@ -62,7 +66,16 @@ def copy_ticks_from(symbol, when, count, flags):
         start = int(origin.read_text(encoding="ascii"))
         if not 0 <= now - start <= 60_000:
             raise RuntimeError("expired grid fixture")
-    if symbol in ("QUIET", "BAD"):
+    if symbol in _repair_failures:
+        # Only the historical request starts before subscription. Inject
+        # a reconnect or exhaust retries, then release one more live tick.
+        if lower < start and _repair_failures[symbol]:
+            _last = (-10004, "No IPC connection")
+            _repair_failures[symbol] -= 1
+            return None
+        start -= 40
+        n = 2 if _repair_failures[symbol] else 3
+    elif symbol in ("QUIET", "BAD"):
         n = 1
     elif symbol == "BURST":
         n = 8

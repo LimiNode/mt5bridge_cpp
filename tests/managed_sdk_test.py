@@ -82,15 +82,28 @@ def sequential(bot, dll, home, size, samples=1):
             raise AssertionError(("unexpected broker state", book))
         journal = root / "journal"
         total = sum(p.stat().st_size for p in journal.rglob("*") if p.is_file())
-        measurements = []
-        reads = []
-        for _ in range(samples):
+        def inspect():
             rows = run("inspect")
             match = re.fullmatch(rf"startup_us=(\d+) trade={size} operation=2 status=CLOSED open=0 pending=0\s*", rows)
             if not match:
                 raise AssertionError(rows)
-            measurements.append(int(match[1]))
+            return int(match[1])
+
+        measurements = []
+        reads = []
+        for _ in range(samples):
+            measurements.append(inspect())
             reads.append(int((root / "reads.txt").read_text()))
+        if size == 10:
+            # Ticket relationships, not the last row of either array, own replay.
+            if json.loads((root / "broker.json").read_text()) != book:
+                raise AssertionError("startup changed broker state")
+            book["history"].reverse()
+            deals = book["deals"]
+            book["deals"] = deals[1::2] + deals[::2]
+            (root / "broker.json").write_text(json.dumps(book))
+            inspect()
+            print("reordered history and deals: CLOSED trade=10 open=0 pending=0", flush=True)
         calls = (root / "calls.txt").read_text().splitlines()
         if (calls != [str(i + 1) for i in range(len(expected))] or
                 json.loads((root / "broker.json").read_text()) != book):
@@ -167,6 +180,30 @@ def example(exe, dll, home):
                 raise AssertionError((command, book))
             if command == "open" and not events[-1].endswith("order=7010 deal=7011 position=7010 ticket=7110"):
                 raise AssertionError(events)
+
+
+def changed_position_ticket(exe, dll, home):
+    """A broker can reticket a position without changing its historical identifier."""
+    with tempfile.TemporaryDirectory() as root:
+        child(exe, dll, home, root, "open")
+        path = Path(root, "broker.json")
+        book = json.loads(path.read_text())
+        position, = book["positions"]
+        if (position["identifier"], position["ticket"]) != (7010, 7110):
+            raise AssertionError(position)
+        position["ticket"] = 8110
+        path.write_text(json.dumps(book))
+        for action in ("recover", "reduce", "recover"):
+            rows = child(exe, dll, home, root, action)
+            if not any(row.endswith(" position=7010 ticket=8110") for row in rows):
+                raise AssertionError(("stale position ticket", rows))
+        child(exe, dll, home, root, "finish")
+        final = json.loads(path.read_text())
+        if (final["positions"] or final["orders"] or
+                [r.get("position") for r in final["requests"]] != [None, 8110, 8110] or
+                [d["position_id"] for d in final["deals"]] != [7010] * 3 or
+                Path(root, "calls.txt").read_text().splitlines() != ["1", "2", "3"]):
+            raise AssertionError(final)
 
 
 def worker_recovery(runner, dll, home, block_history):
@@ -379,6 +416,7 @@ def installed(build, config, home, generator, platform, seed=None):
         exe, = consumer.rglob("managed_trade_example.exe")
         dll = prefix / "bin" / "mt5_bridge.dll"
         example(exe, dll, home)
+        changed_position_ticket(exe, dll, home)
         if seed:
             aged_return(seed, exe, dll, home)
         lifecycle(exe, dll, home, testing=bool(seed))

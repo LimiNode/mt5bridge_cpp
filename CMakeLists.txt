@@ -579,8 +579,12 @@ if(MT5BRIDGE_BUILD_RUNTIME)
         set_tests_properties(mt5bridge_managed_disputed_zero PROPERTIES TIMEOUT 150)
         add_test(NAME mt5bridge_managed_evidence
                  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
-                         "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" evidence)
-        set_tests_properties(mt5bridge_managed_evidence PROPERTIES TIMEOUT 150)
+                         "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" evidence-core)
+        add_test(NAME mt5bridge_managed_interrupted_removals
+                 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
+                         "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" interrupted-removals)
+        set_tests_properties(mt5bridge_managed_evidence mt5bridge_managed_interrupted_removals
+                             PROPERTIES TIMEOUT 150)
         add_test(NAME mt5bridge_managed_execution
                  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/managed_session_test.py"
                          "$<TARGET_FILE:mt5bridge_managed_session_test>" "${MT5BRIDGE_PYTHON_HOME}" execution)

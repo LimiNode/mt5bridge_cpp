@@ -302,11 +302,27 @@ It reports the observed identity, execution, filling mask, volume grid and
 preflight duration. This is diagnostic timing, **not** a broker latency SLA.
 The native collector repeats strict permission, freshness and inventory
 checks; the host probe grants no authority. The smoke accepts only full
-Market Execution and an exact 0.01-lot step multiple. FOK is preferred
-over IOC. Test another symbol by inspecting it first, never by increasing
-volume or changing accounts automatically.
+Market Execution and an **actual minimum of 0.01 lot** on a compatible grid.
+A step of 0.001 is acceptable with that minimum, not with a minimum of 0.001.
+FOK is preferred over IOC. Never increase volume or change accounts automatically.
+
+The script's initial `symbol_info_tick` is read-only and insufficient for a
+send. In sending mode a single ABI 8 reader spans OPEN and CLOSE. Before
+**each** submit it needs a newly delivered tick timestamped after the check
+began, a matching full terminal head, READY, finite positive uncrossed prices
+and age 0–2,000 ms on the bridge clock. A GAP (including overflow), observed
+interruption or uncertain time stops this session. The script rechecks the
+pinned DEMO, permissions, symbol, minimum, filling and isolated inventory
+through the DLL before sampling the reader again. A quiet source can therefore
+block CLOSE **after** OPEN. Never retry to compensate.
+
+This is not an atomic broker snapshot or a grant of trading authority. Native
+V1 admission and ownership checks still apply. The operator must independently
+resolve timestamp discrepancies and meet the supervision requirements below.
 
 For observation-only recovery add `--journal C:\stable\account --observe`.
+This mode starts no quote reader and submits nothing. A missing quote, changed
+minimum or previous GAP does not prevent observation of the pinned account.
 The shared directory must already exist and must be the same for every
 cooperating process. Never point a second invocation at a fresh directory
 to bypass a durable trade. Only following explicit approval for that pinned

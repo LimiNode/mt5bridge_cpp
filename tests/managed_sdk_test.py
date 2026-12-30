@@ -366,11 +366,14 @@ def demo_harness(dll, home):
         command = [sys.executable, script, "--dll", Path(dll).resolve(), "--journal", journal,
                    "--server", "Manager-Demo", "--login", "424242", "--symbol", "EURUSD",
                    "--wait", "2", *flags]
-        result = subprocess.run(command, env=environment(home, root, scenario),
+        env = environment(home, root, scenario)
+        env["MT5BRIDGE_FAKE_DEMO"] = "1"
+        result = subprocess.run(command, env=env,
                                 capture_output=True, timeout=15, text=True, errors="replace")
         print(flags, result.stdout, result.stderr, flush=True)
         if result.returncode != expect:
             raise AssertionError((scenario, flags, result.stdout, result.stderr))
+        return result.stdout.count("submitted V1"), result.stderr, result.stdout
 
     with tempfile.TemporaryDirectory() as root:
         run(root)
@@ -384,11 +387,33 @@ def demo_harness(dll, home):
                 dict(action=1, type=0, type_filling=0, symbol="EURUSD", volume=0.01),
                 dict(action=1, type=1, type_filling=0, symbol="EURUSD", volume=0.01, position=7110)]:
             raise AssertionError(book)
-    for scenario in ("real", "contest", "account", "denied", "quarter", "exposure", "none"):
+    for scenario in ("step", "price"):
+        # A smaller increment does not change the actual minimum. No fixed quote is required.
         with tempfile.TemporaryDirectory() as root:
-            run(root, confirm, scenario=scenario, expect=1)
+            if run(root, confirm, scenario=scenario)[0] != 2:
+                raise AssertionError(("missing confirmed cycle", scenario))
+    before_open = {"ahead": "future", "behind": "stale", "millilot": "actual minimum",
+                   "unknown-time": "unknown time", "unmatched-head": "no new confirmed quote",
+                   "head-error": "unconfirmed terminal head", "gap": "GAP",
+                   "switched": "does not match"}
+    after_open = {"lost-after": "source interrupted", "minimum-after": "actual minimum",
+                  "gap-after": "GAP", "clock-after": "source time uncertain"}
+    for scenario in ("real", "contest", "account", "denied", "quarter", "exposure", "none",
+                     "missing-tick", "future", "stale", "crossed", "nan", "minimum",
+                     *before_open, *after_open):
+        with tempfile.TemporaryDirectory() as root:
+            submitted, error, _ = run(root, confirm, scenario=scenario, expect=1)
+            expected = int(scenario == "none" or scenario in after_open)
+            if submitted != expected:
+                raise AssertionError(("unexpected submit", scenario, submitted, error))
+            if before_open.get(scenario, after_open.get(scenario, "")) not in error:
+                raise AssertionError(("wrong rejection", scenario, error))
+            if scenario in after_open or scenario in ("ahead", "millilot", "gap"):
+                replay, _, state = run(root, "--observe", scenario=scenario)
+                if replay or (scenario in after_open and "open=10000000 " not in state):
+                    raise AssertionError(("unsafe observation", scenario, state))
             log = Path(root, "calls.txt")
-            if (log.read_text().splitlines() if log.exists() else []) != (["1"] if scenario == "none" else []):
+            if (log.read_text().splitlines() if log.exists() else []) != ["1"] * expected:
                 raise AssertionError(("unsafe smoke", scenario))
 
 

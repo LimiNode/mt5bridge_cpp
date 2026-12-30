@@ -179,6 +179,9 @@ are tracked in [`docs/mt5-quirks.md`](docs/mt5-quirks.md).
 The C++ rate helper is strict by default: incomplete or unproven history throws;
 use `Client::query_rates_range()` when an application explicitly accepts
 best-effort rows and needs the returned diagnostics/coverage evidence.
+Confirmation requires successful MT5 reads, with two matching rate observations
+in one connection. Treat streamed history pages as provisional until the whole
+requested range completes. A completed range is not a freshness check.
 Managed submission is single-shot. The bounded,
 ticket/identifier-graph reconciliation flow is documented in
 [`docs/trade-api.md`](docs/trade-api.md) and
@@ -363,6 +366,10 @@ The manager accepts one active managed trade, requires unambiguous ownership,
 and does not automatically retry uncertain operations. Session startup and
 broker submission require a pinned DEMO account. There is no live-account
 or general-purpose order entry point.
+The [supervised smoke example](docs/managed-trade-manager.md#gate-for-a-future-single-supervised-demo-cycle)
+requires an actual minimum of 0.01 lots, a newly confirmed quote and no GAP
+before each submission. Observation-only recovery remains available without
+those entry conditions.
 
 For a validated OPEN receipt with an order but no deal, V1 reports OPENING
 and observes that order across restarts. The order ticket is not a fill.

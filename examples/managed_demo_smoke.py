@@ -7,6 +7,7 @@ and one reduction of that exact, proved trade in the same process.
 import argparse
 import ctypes as ct
 from decimal import Decimal
+import math
 import os
 from pathlib import Path
 import sys
@@ -31,12 +32,8 @@ def field(record, key):
     return record[key] if isinstance(record, dict) else getattr(record, key)
 
 
-def preflight(mt5, args):
-    """Diagnostic read before the worker starts; never used as dispatch authority."""
-    started = time.monotonic()
-    account = mt5.account_info()
-    terminal = mt5.terminal_info()
-    symbol = mt5.symbol_info(args.symbol)
+def policy(args, account, terminal, symbol):
+    """The supervised exercise is deliberately narrower than Manager V1."""
     require(account and terminal and symbol, "account, terminal or symbol unavailable")
     require(field(account, "server") == args.server and field(account, "login") == args.login,
             "actual account does not match the explicit server/login")
@@ -51,15 +48,41 @@ def preflight(mt5, args):
                               ("volume_min", "volume_max", "volume_step"))
     amount = Decimal("0.01")
     execution, mask = field(symbol, "trade_exemode"), field(symbol, "filling_mode")
-    print(f"DEMO {args.server} login={args.login} symbol={args.symbol} execution={execution} "
-          f"filling_mask={mask} min={minimum} max={maximum} step={step} "
-          f"preflight_ms={(time.monotonic() - started) * 1000:.1f}", flush=True)
     require(all(v.is_finite() and v > 0 for v in (minimum, maximum, step))
-            and minimum <= amount <= maximum and amount % step == 0,
-            "0.01 lots unavailable on this grid")
+            and minimum == amount <= maximum and amount % step == 0,
+            "require an actual minimum of 0.01 lots and a compatible grid")
     require(execution == 2 and field(symbol, "trade_mode") == 4 and field(symbol, "order_mode") & 1
             and mask & 3, "smoke requires full Market Execution and FOK or IOC")
     return FOK if mask & 1 else IOC
+
+
+def check_quote(quote, now_ms):
+    require(quote is not None, "current quote unavailable")
+    stamp = field(quote, "time_msc")
+    bid, ask = field(quote, "bid"), field(quote, "ask")
+    require(type(stamp) is int and stamp > 0 and 0 <= now_ms - stamp <= 2_000
+            and all(type(p) in (float, int) and math.isfinite(p) for p in (bid, ask))
+            and 0 < bid <= ask, "unknown time, stale, future or invalid price")
+
+
+def preflight(mt5, args):
+    """Read-only diagnostic before any worker exists; not a submit permit."""
+    started = time.monotonic()
+    symbol = mt5.symbol_info(args.symbol)
+    filling = policy(args, mt5.account_info(), mt5.terminal_info(), symbol)
+    quote = mt5.symbol_info_tick(args.symbol)
+    require(quote is not None, "current quote unavailable")
+    status = mt5.last_error()
+    require(isinstance(status, tuple) and len(status) == 2 and type(status[0]) is int
+            and status[0] == 1, "unconfirmed terminal head")
+    from demo_market import utc_ms
+    check_quote(quote, utc_ms())
+    print(f"DEMO {args.server} login={args.login} symbol={args.symbol} "
+          f"execution={field(symbol, 'trade_exemode')} filling_mask={field(symbol, 'filling_mode')} "
+          f"min={field(symbol, 'volume_min')} max={field(symbol, 'volume_max')} "
+          f"step={field(symbol, 'volume_step')} preflight_ms={(time.monotonic() - started) * 1000:.1f}",
+          flush=True)
+    return filling
 
 
 def run_session(bridge, args, filling):
@@ -95,12 +118,27 @@ def run_session(bridge, args, filling):
             time.sleep(0.1)
         raise RuntimeError("observation timeout: keep this journal, use --observe; do not resend")
 
-    def deal(action, operation):
+    def deal(action, operation, opened=None):
         request = bridge.Mt5ManagerIntentV1(ct.sizeof(bridge.Mt5ManagerIntentV1),
             action, TRADE, operation, QUANTITY, args.symbol.encode() if action == OPEN else None,
             BUY if action == OPEN else 0, filling, MARKET, 0, 0, 0)
         command = ct.c_uint64()
-        bridge._check_error(api.submit(handle, ct.byref(request), ct.byref(command)))
+        since = market.wait_new(args.wait)
+        positions = bridge.positions()
+        require(not bridge.orders(), "active order present")
+        if opened is None:
+            require(not positions, "account is not flat")
+        else:
+            require(len(positions) == 1 and positions[0].identifier == opened.position_identifier
+                    and positions[0].ticket == opened.position_ticket,
+                    "expected only the proved position")
+        require(policy(args, *market.capabilities()) == filling, "execution policy changed")
+        tick = market.sample()
+        check_quote(tick, utc_ms())
+        require(tick.time_msc > since, "quote predates this command")
+        submitted = api.submit(handle, ct.byref(request), ct.byref(command))
+        print(f"submitted V1 action={action} result={submitted}", flush=True)
+        bridge._check_error(submitted)
         result = wait(command.value)
         require(result.command_trade_id == result.trade_id == TRADE
                 and result.command_operation_id == result.operation_id == operation
@@ -119,11 +157,13 @@ def run_session(bridge, args, filling):
         initial = snapshot()
         require(initial.status == IDLE and not initial.trade_id and not initial.needs_reconciliation,
                 "journal not empty; use --observe, never substitute a new journal")
-        opened = deal(OPEN, 1)
-        require(opened.status == FILLED and opened.open_nanolots == QUANTITY
-                and opened.position_identifier and opened.position_ticket and opened.order_ticket
-                and opened.deal_ticket, "no isolated opening; no automatic reduction")
-        closed = deal(CLOSE, 2)
+        from demo_market import DemoMarket, utc_ms
+        with DemoMarket(bridge, args.symbol) as market:
+            opened = deal(OPEN, 1)
+            require(opened.status == FILLED and opened.open_nanolots == QUANTITY
+                    and opened.position_identifier and opened.position_ticket and opened.order_ticket
+                    and opened.deal_ticket, "no isolated opening; no automatic reduction")
+            closed = deal(CLOSE, 2, opened)
         require(closed.status == CLOSED and not closed.open_nanolots
                 and closed.position_identifier == opened.position_identifier,
                 "exit not proved; preserve the journal")

@@ -1,6 +1,7 @@
 """Exercise inclusive live pagination across several complete two-read epochs."""
 import ctypes as c
 import sys
+import threading
 import time
 import unittest
 
@@ -14,15 +15,22 @@ class OverlapTests(unittest.TestCase):
         cls.dll = rt.FakeMt5RuntimeTests.module
         cls.callback = rt.FakeMt5RuntimeTests.event_callback_type
 
-    def observe(self, timestamps, reads, *, errors=None, capacities=(32,), slow_read=None, batch=1):
+    def observe(self, timestamps, reads, *, errors=None, capacities=(32,), slow_read=None,
+                batch=1, wait_for_gap=(), rewrites=None):
         """A letter is a whole payload; repeating one means identical occurrences."""
         fake = rt.fake_module([])
         polls = []
+        delivered = threading.Semaphore(0)
+        missed = []
 
         def fetch(symbol, when, count, flags):
             lower = round(when.timestamp() * 1000)
             polls.append(lower)
             n = len(polls)
+            # Hold the next fake page until the reader has acknowledged the previous
+            # change. Otherwise multiple source epochs can legitimately share one GAP.
+            if n in wait_for_gap and not delivered.acquire(timeout=max(0, deadline - time.monotonic())):
+                missed.append(n)
             if n == slow_read:
                 time.sleep(1.05)  # Make the next overlap start beyond the last delivery.
             image = ("", "") + reads
@@ -41,11 +49,14 @@ class OverlapTests(unittest.TestCase):
         self.addCleanup(self.dll.mt5bridge_shutdown)
         src = rt.Mt5TickSourceRequest(b"PAIR", 0, 0)
         consumers = {}
+        handles = []
+        deadline = time.monotonic() + 5
         for capacity in capacities:
             req = rt.Mt5SubscriptionRequest(c.pointer(src), 1, 25, batch, capacity, 0, 0, (0, 0))
             handle = rt.Mt5SubscriptionHandle()
             self.assertEqual(self.dll.mt5bridge_subscribe_ticks(c.byref(req), c.byref(handle)), 0)
             self.addCleanup(self.dll.mt5bridge_unsubscribe, handle)
+            handles.append(handle)
             consumers[handle.id] = ([], [])
 
         @self.callback
@@ -55,6 +66,7 @@ class OverlapTests(unittest.TestCase):
             if data.type == rt.MT5_SUBSCRIPTION_GAP:
                 gaps.append((data.gap_reason, data.recovery_from_msc - polls[0],
                              data.recovery_to_msc - polls[0], data.dropped))
+                delivered.release()
             if data.type == rt.MT5_SUBSCRIPTION_TICK_BATCH:
                 ticks = c.cast(data.ticks, c.POINTER(rt.Mt5Tick))
                 seen.extend((ticks[j].time_msc - polls[0], ticks[j].volume)
@@ -62,13 +74,19 @@ class OverlapTests(unittest.TestCase):
             return 0
 
         required = len(reads) + 10
-        deadline = time.monotonic() + 5
         while len(polls) < required and time.monotonic() < deadline:
             time.sleep(.005)
             if len(capacities) == 1:
                 self.assertGreaterEqual(self.dll.mt5bridge_process_events(64, collect, None), 0)
+        self.assertEqual(missed, [])
         self.assertGreaterEqual(len(polls), required)
         self.assertGreaterEqual(self.dll.mt5bridge_process_events(64, collect, None), 0)
+        if rewrites is not None:
+            for handle in handles:
+                diag = rt.Mt5SubscriptionDiagnostics()
+                self.assertEqual(self.dll.mt5bridge_subscription_source_diagnostics(
+                    handle, 0, c.byref(diag)), 0)
+                self.assertEqual(diag.history_rewrites, rewrites)
         return list(consumers.values())
 
     def check_stable(self, times, reads, expected, **kwargs):
@@ -164,7 +182,8 @@ class OverlapTests(unittest.TestCase):
                                        (("",), full + "B", 2)):
             with self.subTest(tail=bool(prefix), restored=final != shrunk):
                 (seen, gaps), = self.observe(
-                    [0, 1], prefix + (full, shrunk, final), batch=128)
+                    [0, 1], prefix + (full, shrunk, final), batch=128, rewrites=changes,
+                    wait_for_gap=(6,) if changes == 2 else ())
                 self.assertEqual(seen, [(0, 0)] * 1024 + [(1, 1)])
                 self.assertEqual([gap[:2] for gap in gaps],
                                  [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0)] * changes)
@@ -184,14 +203,17 @@ class OverlapTests(unittest.TestCase):
             self.doCleanups()
 
     def test_late_insert_then_delete_then_restore(self):
-        (seen, gaps), = self.observe([0, 1, 2], ("AC", "AC", "ABC", "ABC", "AC", "AC",
-                                              "AC", "AC", "ABC", "ABC"))
-        self.assertEqual(seen, [(0, 0), (2, 2), (1, 1)])
-        self.assertEqual(len(gaps), 3)
-        for reason, start, end, _ in gaps:
-            self.assertEqual(reason, rt.MT5_GAP_SOURCE_INCONSISTENCY)
-            self.assertLessEqual(start, 1)
-            self.assertGreaterEqual(end, 1)
+        reads = ("AC", "AC", "ABC", "ABC", "AC", "AC", "AC", "AC", "ABC", "ABC")
+        # Pump before deletion and restoration, then repeat with two readers
+        # deferred until all three changes have occurred.
+        for capacities, waits, events in (((32,), (7, 11), 3), ((32, 32), (), 1)):
+            with self.subTest(capacities=capacities):
+                readers = self.observe([0, 1, 2], reads, capacities=capacities,
+                                       wait_for_gap=waits, rewrites=3)
+                for seen, gaps in readers:
+                    self.assertEqual(seen, [(0, 0), (2, 2), (1, 1)])
+                    self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 1, 2, 0)] * events)
+            self.doCleanups()
 
     def test_shared_ring_respects_individual_backlogs(self):
         large, small = self.observe([0, 1, 2], ("A", "ABC"), capacities=(32, 1))

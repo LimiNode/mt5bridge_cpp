@@ -135,6 +135,19 @@ cannot stall the reader. A page that does not advance either the timestamp or
 the consumed boundary multiset fails instead of looping forever. On IPC
 reconnect, traversal resumes from the last committed cursor.
 
+A short inclusive page (including an empty one), or one that crosses the
+boundary even beyond the requested end, must account for **every** previously
+seen occurrence at the cursor. A shortfall fails the range. An initially
+empty range is different: there is no prior bucket to contradict. A full
+page cut inside one timestamp may still omit a tied row due to reordering.
+
+Treat callback chunks as provisional. Stage them until the **whole** range
+succeeds with complete diagnostics; on failure discard them and keep the
+previous cursor. A failed buffered query returns no buffer. For live overlap
+use a single recovery owner (`TickContinuity` when using the SDK): persist the
+new checkpoint only after it accepts both boundaries and releases the rows.
+Range completion alone is not proof of quote freshness.
+
 ## Realtime subscriptions (ABI 7, preserved by ABI 8)
 
 `mt5bridge_copy_ticks_range()` is finite chunked delivery of one historical

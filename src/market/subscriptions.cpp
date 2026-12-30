@@ -206,7 +206,7 @@ struct RealtimePass {
     std::vector<Mt5Tick> rows;
     std::vector<Mt5Tick> boundary;
     int64_t newest_seen = -1;
-    RealtimeLedger::Shortfall missing;
+    TickBucket missing;
     int error = 0;
     bool complete = false;
     bool fatal = false;
@@ -244,24 +244,17 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
         if (last < from && !beyond)
             break;
 
-        RealtimeLedger::Shortfall consumed;
+        TickBucket consumed;
         for (const auto &tick : pass.boundary)
             ++consumed[tick_payload_key(tick)];
-        auto unmatched = pass.boundary.size();
         if (last > from)
             pass.boundary.clear();
         const auto before = pass.rows.size();
         for (const auto &tick : read.values) {
             if (tick.time_msc < from || tick.time_msc > until)
                 continue;
-            if (tick.time_msc == from) {
-                auto it = consumed.find(tick_payload_key(tick));
-                if (it != consumed.end() && it->second) {
-                    --it->second;
-                    --unmatched;
-                    continue;
-                }
-            }
+            if (tick.time_msc == from && match_occurrence(consumed, tick_payload_key(tick)))
+                continue;
             if (tick.time_msc == last)
                 pass.boundary.push_back(tick);
             pass.rows.push_back(tick);
@@ -273,11 +266,8 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
         }
         // A full page may stop inside a reordered bucket. Only a later
         // timestamp proves that the inclusive read crossed the whole bucket.
-        if (unmatched && pass.newest_seen > from && from <= until) {
-            for (const auto &entry : consumed)
-                if (entry.second)
-                    pass.missing.emplace(entry);
-        }
+        if (pass.newest_seen > from && from <= until)
+            pass.missing.merge(consumed);
         if (beyond || pass.rows.size() == before || read.values.size() < static_cast<std::size_t>(count)) {
             pass.complete = true;
             break;

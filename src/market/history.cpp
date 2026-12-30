@@ -12,7 +12,6 @@
 #include <memory>
 #include <optional>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 
 /// \struct Mt5TickBuffer
@@ -516,7 +515,7 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
         return false;
 
     int64_t cursor_msc = request->from_msc;
-    std::unordered_map<std::string, std::size_t> consumed_boundary;
+    TickBucket consumed_boundary;
     std::size_t consumed_boundary_count = 0;
     uint32_t short_page_confirmations = 0;
     uint32_t partial_page_count = 0;
@@ -550,24 +549,13 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
         }
         if (!page_ok)
             return false;
-        if (page.empty()) {
-            if (partial_page) {
-                set_error("MetaTrader returned no ticks during history recovery");
-                return false;
-            }
-            if (short_page_confirmations >= kShortPageProbes)
-                break;
-            ++short_page_confirmations;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50u));
-            continue;
-        }
         if (partial_page) {
             // A non-empty page paired with a transient status is only a
             // provisional observation.  Do not publish it or move the cursor:
             // the next inclusive read must replay the same boundary after MT5
             // finishes synchronization.
             ++partial_page_count;
-            if (partial_page_count > kPartialPageLimit) {
+            if (page.empty() || partial_page_count > kPartialPageLimit) {
                 set_error("MetaTrader history remained partial after recovery");
                 return false;
             }
@@ -577,12 +565,17 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
 
         std::vector<Mt5Tick> deliver;
         deliver.reserve(page.size());
-        const int64_t last_timestamp = page.back().time_msc;
+        const int64_t last_timestamp = page.empty() ? cursor_msc : page.back().time_msc;
+        if (last_timestamp < cursor_msc) {
+            mark_fetch_fatal();
+            set_error("MetaTrader returned ticks before the active cursor");
+            return false;
+        }
         // Matching is destructive only for this page.  Keep the persistent
         // boundary intact so a third (or later) inclusive reread can still
         // match every occurrence that was consumed at this timestamp.
         auto remaining_consumed = consumed_boundary;
-        std::unordered_map<std::string, std::size_t> next_boundary;
+        TickBucket next_boundary;
         std::size_t next_boundary_count = 0;
         for (const Mt5Tick &tick : page) {
             if (tick.time_msc < request->from_msc || tick.time_msc > request->to_msc)
@@ -591,11 +584,8 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
                 continue;
             if (tick.time_msc == cursor_msc) {
                 const auto key = tick_payload_key(tick);
-                auto it = remaining_consumed.find(key);
-                if (it != remaining_consumed.end() && it->second != 0) {
-                    --it->second;
+                if (match_occurrence(remaining_consumed, key))
                     continue;
-                }
                 // A boundary is retained only while traversal remains at the
                 // same timestamp.  Late records at the old timestamp must be
                 // delivered, but must not leak into the next timestamp's
@@ -609,6 +599,14 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
                 ++next_boundary_count;
             }
             deliver.push_back(tick);
+        }
+        // A full page cut inside a tie can still rotate. On a short
+        // page or a crossing, absence contradicts the prior observation.
+        const bool short_page = page.size() < static_cast<std::size_t>(page_size);
+        if (!remaining_consumed.empty() && (short_page || last_timestamp > cursor_msc)) {
+            mark_fetch_fatal();
+            set_error("MetaTrader inclusive tick boundary lost a previously observed occurrence");
+            return false;
         }
         const bool made_progress = !deliver.empty();
         if (!deliver.empty() && consume(deliver.data(), deliver.size()) != 0) {
@@ -624,12 +622,6 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
         // copy_ticks_from is inclusive. Keep the timestamp and payload
         // multiplicity at its boundary; adding one millisecond would lose
         // tied ticks, while positional skipping would lose reordered ticks.
-        const bool short_page = page.size() < static_cast<std::size_t>(page_size);
-        if (last_timestamp < cursor_msc) {
-            mark_fetch_fatal();
-            set_error("MetaTrader returned ticks before the active cursor");
-            return false;
-        }
         if (last_timestamp == cursor_msc && next_boundary_count == 0) {
             if (short_page) {
                 if (short_page_confirmations >= kShortPageProbes)
@@ -642,6 +634,8 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
             set_error("MetaTrader returned a non-progressing tick page");
             return false;
         }
+        if (last_timestamp > request->to_msc)
+            break;
         const bool stayed_on_boundary = last_timestamp == cursor_msc;
         cursor_msc = last_timestamp;
         if (stayed_on_boundary) {
@@ -654,8 +648,6 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
         }
         partial_page_count = 0;
         if (short_page) {
-            if (last_timestamp > request->to_msc || short_page_confirmations >= kShortPageProbes)
-                break;
             ++short_page_confirmations;
             std::this_thread::sleep_for(std::chrono::milliseconds(50u));
         } else {

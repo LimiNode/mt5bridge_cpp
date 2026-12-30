@@ -19,6 +19,19 @@ inline std::string tick_payload_key(const Mt5Tick &tick) {
     return std::string(reinterpret_cast<const char *>(&tick), sizeof(tick));
 }
 
+/// \brief One inclusive page must account for each occurrence, in any tie order.
+using TickBucket = std::unordered_map<std::string, std::size_t>;
+
+/// \brief Match one old occurrence. Unmatched keys remain evidence of a shortfall.
+inline bool match_occurrence(TickBucket &remaining, const std::string &key) {
+    const auto it = remaining.find(key);
+    if (it == remaining.end())
+        return false;
+    if (--it->second == 0)
+        remaining.erase(it);
+    return true;
+}
+
 /// \brief Publication high-water marks are independent of the forward page cursor.
 /// Only the poller accesses this state, never a consumer or the Python adapter.
 class RealtimeLedger {
@@ -36,9 +49,6 @@ class RealtimeLedger {
     int64_t newest_published_ = -1;
 
 public:
-    /// \brief Unmatched payloads when an inclusive page passes its anchor.
-    using Shortfall = std::unordered_map<std::string, std::size_t>;
-
     /// \brief Earliest safe anchor after pruning; a backward clock adjustment
     /// must not resurrect old publications through an expanded tail.
     int64_t retained_from = 0;
@@ -67,7 +77,7 @@ public:
     Update merge(int64_t cursor, const std::vector<Mt5Tick> &boundary,
                  const std::vector<Mt5Tick> &forward, const std::vector<Mt5Tick> &tail,
                  int64_t tail_from, int64_t until, int64_t keep_from, std::size_t limit,
-                 const Shortfall &forward_missing = {}, const Shortfall &tail_missing = {}) {
+                 const TickBucket &forward_missing = {}, const TickBucket &tail_missing = {}) {
         Update result;
         retained_from = std::max(retained_from, keep_from);
         for (auto it = counts_.begin(); it != counts_.end();) {

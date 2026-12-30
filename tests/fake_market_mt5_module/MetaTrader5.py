@@ -75,6 +75,9 @@ def copy_ticks_from(symbol, when, count, flags):
         _rewrite_phase = 2
         n = 1
     elif symbol == "REWRITE":
+        if _rewrite_phase == 1 and count >= 65536 and lower == start + 80:
+            # Only the historical confirmation loses the last live bucket.
+            return np.empty(0, dtype=_dtype)
         n = 2 if not _rewrite_phase else 3
     elif symbol == "RESET":
         if _epoch < 2:

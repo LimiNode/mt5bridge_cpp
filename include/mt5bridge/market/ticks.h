@@ -78,6 +78,7 @@ MT5BRIDGE_EXPORT int mt5bridge_tick_buffer_diagnostics(const Mt5TickBuffer *buff
 /// \param user_data Opaque context passed unchanged to \p callback.
 /// \return Zero after complete delivery; non-zero on query failure or cancellation.
 /// \note The callback runs without the Python GIL or runtime mutex and may re-enter the bridge.
+/// \warning Chunks are provisional. Commit the range and its cursor only after success.
 /// \warning Shutting down the bridge from a callback cancels the outer traversal.
 MT5BRIDGE_EXPORT int mt5bridge_copy_ticks_range(const Mt5TicksRequest *request,
                                                 size_t chunk_size,

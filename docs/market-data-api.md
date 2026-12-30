@@ -77,6 +77,15 @@ confirmation probe.
 
 ## Reliability contract
 
+For tick pages, rates and the terminal head, the bridge snapshots the Python
+`last_error()` tuple immediately after the read, before inspecting any fields
+or NumPy metadata. Only integer code `1` with a result can confirm data. No
+diagnostic, a malformed code or zero allows a bounded history retry, never
+confirmation. A general failure (`-1`) fails the query even with an array;
+the live reader withholds that poll. A failed head check withholds freshness
+without invalidating independent clean history. Array-plus-error replies are
+defensive test cases, not an assertion that MT5 normally returns them.
+
 History reads are retrieved through bounded `copy_ticks_from()` pages and
 retried up to three times with bounded backoff when MT5 returns no result or a
 classified partial page during history warm-up. Empty and short successful

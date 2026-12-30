@@ -155,7 +155,7 @@ class ClockTests(unittest.TestCase):
         self.assertNotIn(late.id, seen)
 
     def test_age_clock_and_head_are_independent(self):
-        names = "EMPTY QUIET MIXED AHEAD BEHIND IPC STALE SAME PRICE".split()
+        names = "EMPTY QUIET MIXED AHEAD BEHIND IPC STALE SAME PRICE BADHEAD NOCODE".split()
         fake = rt.fake_module([])
         since = {}
         heads = {}
@@ -195,7 +195,11 @@ class ClockTests(unittest.TestCase):
             return rows[rows["time_msc"] >= lower][:count].copy()
 
         fake.copy_ticks_from = fetch
-        fake.symbol_info_tick = heads.get
+        def head(symbol):
+            fake.last = {"BADHEAD": (-1, "failed"), "NOCODE": None}.get(symbol, (1, "success"))
+            return heads.get(symbol)
+
+        fake.symbol_info_tick = head
         sys.modules["MetaTrader5"] = fake
         self.addCleanup(sys.modules.pop, "MetaTrader5", None)
         self.assertEqual(self.dll.mt5bridge_initialize(None), 0)
@@ -229,12 +233,13 @@ class ClockTests(unittest.TestCase):
         changed = True
         time.sleep(1.40)
         aged = sample()
-        self.assertEqual([len(s) for s in seen], [0, 1, 1, 0, 0, 1, 1, 1, 2])
+        self.assertEqual([len(s) for s in seen], [0, 1, 1, 0, 0, 1, 1, 1, 2, 1, 1])
         self.assertEqual(seen[names.index("IPC")], [since["IPC"]])
         for ages in (initial, aged):
             self.assertEqual([ages[n] for n in ("EMPTY", "BEHIND")], [-1, -1])
             self.assertEqual([ages[n] for n in ("MIXED", "AHEAD")], [-2, -2])
-            self.assertEqual([ages[n] for n in ("STALE", "SAME")], [-3, -3])
+            for symbol in ("STALE", "SAME", "BADHEAD", "NOCODE"):
+                self.assertEqual(ages[symbol], -3, symbol)
             self.assertGreaterEqual(ages["IPC"], 0)
         self.assertGreater(aged["QUIET"] - initial["QUIET"], 1200)
         self.assertAlmostEqual(aged["QUIET"] - aged["PRICE"], 100, delta=25)

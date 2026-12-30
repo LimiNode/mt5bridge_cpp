@@ -167,9 +167,8 @@ RealtimePageRead read_realtime_page(const std::string &symbol, int64_t from_msc,
                                            symbol.c_str(), from.get(), count,
                                            static_cast<int>(flags))
                      : nullptr);
-    if (!ticks || ticks.get() == Py_None) {
-        PyErr_Clear();
-        result.error_code = mt5_last_error_code(mt5.get());
+    result.error_code = mt5_last_error_code(mt5.get());
+    if (!ticks || ticks.get() == Py_None || result.error_code != 1) {
         if (is_ipc_error(result.error_code))
             reinitialize_terminal(mt5.get());
         return result;
@@ -180,9 +179,6 @@ RealtimePageRead read_realtime_page(const std::string &symbol, int64_t from_msc,
         result.fatal = true;
         return result;
     }
-    result.error_code = mt5_last_error_code(mt5.get());
-    if (is_ipc_error(result.error_code))
-        reinitialize_terminal(mt5.get());
     result.ok = true;
     return result;
 }
@@ -225,7 +221,7 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
             page_size + pass.boundary.size(), std::numeric_limits<int>::max()));
         auto read = read_realtime_page(symbol, from, count, flags);
         pass.error = read.error_code == 1 ? 0 : read.error_code;
-        if (!read.ok || is_transient_read_error(read.error_code)) {
+        if (!read.ok) {
             pass.fatal = read.fatal;
             break;
         }

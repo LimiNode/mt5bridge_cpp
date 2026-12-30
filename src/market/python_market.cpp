@@ -185,14 +185,22 @@ int resolve_tick_flags(PyObject *mt5, uint32_t requested) {
 /// \param mt5 Borrowed MetaTrader5 module.
 /// \return MetaTrader status code, or zero when the diagnostic is unavailable.
 int mt5_last_error_code(PyObject *mt5) {
+    // A raised call did not produce a result; last_error may still describe
+    // the previous call. Never invoke Python with an exception pending.
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        return 0;
+    }
     PyRef result(PyObject_CallMethod(mt5, "last_error", nullptr));
     if (!result) {
         PyErr_Clear();
         return 0;
     }
-    PyObject *code = PyTuple_Check(result.get()) && PyTuple_Size(result.get()) > 0
-                         ? PyTuple_GetItem(result.get(), 0)
-                         : result.get();
+    if (!PyTuple_Check(result.get()) || PyTuple_Size(result.get()) != 2)
+        return 0;
+    PyObject *code = PyTuple_GetItem(result.get(), 0);
+    if (!PyLong_CheckExact(code))
+        return 0;
     const long value = PyLong_AsLong(code);
     if (PyErr_Occurred()) {
         PyErr_Clear();

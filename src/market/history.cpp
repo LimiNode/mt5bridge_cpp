@@ -232,7 +232,7 @@ int invoke_tick_callback(Mt5TickChunkCallback callback, const Mt5Tick *ticks, si
 /// \param[in,out] diagnostics Optional recovery counters to update.
 /// \param[out] partial Receives true when MT5 attached a transient error to returned data.
 /// \return True after a valid array response, including an empty array.
-/// \note Python None is treated as transient because it commonly accompanies history warm-up.
+/// \note Only a successful status can confirm a page. An absent status permits retry only.
 bool copy_ticks_page(PyObject *mt5, const char *symbol, int64_t from_msc, int flags, int count,
                      std::vector<Mt5Tick> *page, Mt5FetchDiagnostics *diagnostics,
                      bool *partial, bool *transient_failure = nullptr,
@@ -253,39 +253,21 @@ bool copy_ticks_page(PyObject *mt5, const char *symbol, int64_t from_msc, int fl
         }
         PyRef ticks(PyObject_CallMethod(mt5, "copy_ticks_from", "sOii", symbol, from.get(),
                                         count, flags));
-        if (ticks && ticks.get() != Py_None) {
+        const int code = mt5_last_error_code(mt5);
+        if (diagnostics && code != 1)
+            diagnostics->last_mt5_error = code;
+        const bool has_page = ticks && ticks.get() != Py_None &&
+                              (code == 1 || is_partial_read_error(code));
+        if (has_page) {
             if (!copy_ticks_array(ticks.get(), page)) {
+                PyErr_Clear();
                 mark_fetch_fatal();
                 set_error("MetaTrader5 returned an unsupported tick layout");
                 return false;
             }
-            const int code = mt5_last_error_code(mt5);
-            if (diagnostics && code != 1)
-                diagnostics->last_mt5_error = code;
-            const bool transient_page = is_partial_read_error(code);
-            if (partial)
-                *partial = transient_page;
-            if (transient_page) {
-                if (diagnostics)
-                    diagnostics->history_warmup_detected = 1;
-                if (is_ipc_error(code) && reinitialize_terminal(mt5) && diagnostics)
-                    ++diagnostics->reconnects;
-                if (attempt < max_attempts) {
-                    if (diagnostics)
-                        ++diagnostics->retries;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50u << (attempt - 1)));
-                    continue;
-                }
-                if (transient_failure)
-                    *transient_failure = true;
-            }
-            return true;
+            if (code == 1)
+                return true;
         }
-        if (PyErr_Occurred())
-            PyErr_Clear();
-        const int code = mt5_last_error_code(mt5);
-        if (diagnostics && code != 1)
-            diagnostics->last_mt5_error = code;
         if (!is_transient_read_error(code)) {
             mark_fetch_fatal();
             if (diagnostics)
@@ -293,20 +275,21 @@ bool copy_ticks_page(PyObject *mt5, const char *symbol, int64_t from_msc, int fl
             set_error("MetaTrader5 tick request failed");
             return false;
         }
-        if (attempt < max_attempts) {
-            if (diagnostics)
-                diagnostics->history_warmup_detected = 1;
-            if (is_ipc_error(code) && reinitialize_terminal(mt5) && diagnostics)
-                ++diagnostics->reconnects;
-            if (diagnostics)
-                ++diagnostics->retries;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50u << (attempt - 1)));
-        } else {
+        if (diagnostics)
+            diagnostics->history_warmup_detected = 1;
+        if ((has_page || attempt < max_attempts) && is_ipc_error(code) &&
+            reinitialize_terminal(mt5) && diagnostics)
+            ++diagnostics->reconnects;
+        if (attempt == max_attempts) {
             if (transient_failure)
                 *transient_failure = true;
-            if (diagnostics)
-                diagnostics->history_warmup_detected = 1;
+            if (partial)
+                *partial = has_page;
+            return has_page;
         }
+        if (diagnostics)
+            ++diagnostics->retries;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50u << (attempt - 1)));
     }
     return false;
 }
@@ -831,8 +814,6 @@ MT5BRIDGE_EXPORT int mt5bridge_query_rates(const Mt5RatesRequest *request,
             PyRef rates(PyObject_CallMethod(mt5.get(), "copy_rates_range", "siOO",
                                              request->symbol_utf8, request->timeframe,
                                              from.get(), to.get()));
-            if (!rates)
-                PyErr_Clear();
             const int code = mt5_last_error_code(mt5.get());
             if (!rates || rates.get() == Py_None || code != 1) {
                 candidate_epoch.reset();

@@ -170,6 +170,12 @@ class OverlapTests(unittest.TestCase):
                                  [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0)] * changes)
             self.doCleanups()
 
+    def test_error_rows_are_never_published(self):
+        for code in (-1, 0):
+            with self.subTest(code=code):
+                self.check_stable([0, 1], ("A", "", "B", "B"), [1], errors={3: code})
+            self.doCleanups()
+
     def test_partial_never_spends_credit(self):
         for code in (4403, -10005):
             with self.subTest(code=code):

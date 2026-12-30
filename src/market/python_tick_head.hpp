@@ -5,6 +5,7 @@
 
 #include <mt5bridge/market/ticks.h>
 #include "runtime/python_fields.hpp"
+#include "python_market.hpp"
 
 #include <optional>
 
@@ -15,6 +16,8 @@ namespace mt5bridge::market {
 inline std::optional<Mt5Tick> python_tick_head(PyObject *module, const char *symbol) {
     using namespace mt5bridge::runtime;
     PyRef row(PyObject_CallMethod(module, "symbol_info_tick", "s", symbol));
+    if (mt5_last_error_code(module) != 1)
+        return {};
     uint64_t time = 0, flags = 0;
     Mt5Tick tick{};
     if (!row || row.get() == Py_None ||

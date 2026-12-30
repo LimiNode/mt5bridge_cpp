@@ -927,6 +927,49 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         self.assertEqual(diagnostics.retries, 1)
         self.assertTrue(diagnostics.history_warmup_detected)
 
+    def test_arrays_without_success_status_cannot_confirm_history(self) -> None:
+        """These contradictory replies are injected; MT5 normally returns None on error."""
+        for reply in ((-1, "failed"), None, (0, "unknown"), (True, "boolean"), 1, (1,)):
+            for rates in (False, True):
+                with self.subTest(reply=reply, rates=rates):
+                    fake = stable_history(page(1000, 2))
+                    fake.copy_rates_range = lambda *_: rate_page(2)
+                    fake.last_error = lambda: reply
+                    status, size, diag, *_ = self.query_rates(fake) if rates else self.query(fake)
+                    self.assertNotEqual(status, 0)
+                    self.assertEqual((size, diag.complete), (0, 0))
+                    self.assertLessEqual(diag.attempts, 3)
+
+    def test_read_status_precedes_python_array_conversion(self) -> None:
+        """Reading dtype can invoke arbitrary Python, overwriting last_error."""
+        class NoisyArray(np.ndarray):
+            @property
+            def dtype(self):
+                fake.last = (1, "overwritten during conversion")
+                return super().dtype
+
+        for rates in (False, True):
+            with self.subTest(rates=rates):
+                fake = fake_module([(page(1000, 2).view(NoisyArray), -1, "failed")],
+                                   rate_sequence=[(rate_page(2).view(NoisyArray), -1, "failed")])
+                status, size, diag, *_ = self.query_rates(fake) if rates else self.query(fake)
+                self.assertNotEqual(status, 0)
+                self.assertEqual((size, diag.complete, diag.last_mt5_error), (0, 0, -1))
+
+    def test_missing_status_requires_clean_replay(self) -> None:
+        """The unavailable reply must not contribute rows or a confirmation vote."""
+        for rates in (False, True):
+            with self.subTest(rates=rates):
+                fake = stable_history(page(2000, 2), page(1000, 1))
+                fake.copy_rates_range = lambda *_: rate_page(2)
+                replies = iter([None])
+                fake.last_error = lambda: next(replies, (1, "success"))
+                status, size, diag, *_ = self.query_rates(fake) if rates else self.query(fake)
+                self.assertEqual((status, size, diag.complete), (0, 2, 1))
+                self.assertGreaterEqual(diag.attempts, 3)
+                if not rates:
+                    self.assertEqual(fake.request_starts[:2], [1000, 1000])
+
     def test_inclusive_history_requires_every_boundary_occurrence(self) -> None:
         """A missing boundary is not EOF, even if the next row is out of range."""
         a = page(1000, 1)

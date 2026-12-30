@@ -51,7 +51,11 @@ copy it to application-owned storage if it must outlive the call.
 
 Rates use the same bounded transient-error recovery as ticks. Because
 `copy_rates_range()` has no page-size contract, the bridge confirms two stable
-successive NumPy results before returning a rate buffer. Stability alone is not
+successive NumPy results before returning a rate buffer. They must be clean,
+with equal filtered rows and coverage in the same terminal connection epoch.
+Timeouts, partial replies and resets (even by another symbol during backoff)
+discard the candidate. A bounded failure returns no buffer; a failed bar
+poll leaves the last accepted checkpoint intact. Stability alone is not
 range completeness: the additive immutable `Mt5RateCoverageV1` extension reports whether
 the timeframe-aligned requested boundaries were evidenced. A stable suffix or
 stable empty result is returned with `MT5_FETCH_PARTIAL` and

@@ -122,10 +122,15 @@ def copy_ticks_from(symbol, when, count, flags):
 
 def copy_rates_range(symbol, timeframe, start, end):
     """Stable images on repeated calls; caller selects only the next fixture state."""
+    global _last
+    _last = (1, "success")
     dtype = np.dtype([("time", "<i8"), ("open", "<f8"), ("high", "<f8"),
                       ("low", "<f8"), ("close", "<f8"), ("tick_volume", "<i8"),
                       ("spread", "<i4"), ("real_volume", "<i8")])
     mode = Path(os.environ["MT5BRIDGE_FAKE_SESSION"], "bars").read_text()
+    if mode == "timeout":
+        _last = (4403, "history timeout")
+        return None
     times = np.arange(int(start.timestamp()), int(end.timestamp()) + 1, timeframe * 60)
     if mode == "short":
         times = times[:-1]

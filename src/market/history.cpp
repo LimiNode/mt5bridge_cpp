@@ -806,16 +806,20 @@ MT5BRIDGE_EXPORT int mt5bridge_query_rates(const Mt5RatesRequest *request,
         buffer->coverage.observed_to_msc = -1;
         constexpr uint32_t kRateRecoveryFailures = 3;
         constexpr uint32_t kRateConfirmationProbes = 2;
-        std::vector<Mt5Rate> candidate_values;
-        Mt5RateCoverageV1 candidate_coverage{};
-        bool have_candidate = false;
+        // The last clean rows and coverage stay in the private buffer.
+        // Another symbol can reset the terminal while yield_for releases the lane.
+        std::optional<uint64_t> candidate_epoch;
         bool saw_values = false;
         uint32_t recovery_failures = 0;
         uint32_t confirmation_probes = 0;
         for (;;) {
-            if (recovery_failures >= kRateRecoveryFailures ||
-                confirmation_probes >= kRateConfirmationProbes)
-                break;
+            const auto epoch = terminal_epoch();
+            if (candidate_epoch && *candidate_epoch != epoch) {
+                candidate_epoch.reset();
+                buffer->diagnostics.history_warmup_detected = 1;
+                if (++recovery_failures >= kRateRecoveryFailures)
+                    break;
+            }
             ++buffer->diagnostics.attempts;
             PyRef from(make_datetime(request->from_msc));
             PyRef to(make_datetime(request->to_msc));
@@ -827,95 +831,63 @@ MT5BRIDGE_EXPORT int mt5bridge_query_rates(const Mt5RatesRequest *request,
             PyRef rates(PyObject_CallMethod(mt5.get(), "copy_rates_range", "siOO",
                                              request->symbol_utf8, request->timeframe,
                                              from.get(), to.get()));
-            if (rates && rates.get() != Py_None) {
-                std::vector<Mt5Rate> current_values;
-                if (!copy_rates_array(rates.get(), &current_values)) {
-                    set_error("MetaTrader5 returned an unsupported rate layout");
-                    buffer->diagnostics.status = MT5_FETCH_FATAL_ERROR;
-                    save_fetch_diagnostics(buffer->diagnostics);
-                    return -1;
-                }
-                std::vector<Mt5Rate> filtered_values;
-                Mt5RateCoverageV1 current_coverage = buffer->coverage;
-                if (!prepare_rate_observation(current_values, request, &filtered_values,
-                                              &current_coverage)) {
-                    buffer->diagnostics.status = MT5_FETCH_FATAL_ERROR;
-                    save_fetch_diagnostics(buffer->diagnostics);
-                    return -1;
-                }
-                const int code = mt5_last_error_code(mt5.get());
-                if (code != 1)
-                    buffer->diagnostics.last_mt5_error = code;
-                if (is_partial_read_error(code)) {
-                    saw_values = saw_values || !current_values.empty();
-                    buffer->diagnostics.history_warmup_detected = 1;
-                    ++recovery_failures;
-                    if (recovery_failures >= kRateRecoveryFailures)
-                        break;
-                    if (is_ipc_error(code) && reinitialize_terminal(mt5.get()))
-                        ++buffer->diagnostics.reconnects;
-                    ++buffer->diagnostics.retries;
-                    yield_for(std::chrono::milliseconds(50u << (recovery_failures - 1)));
-                    continue;
-                }
-                saw_values = saw_values || !current_values.empty();
-                if (!have_candidate) {
-                    candidate_values = std::move(filtered_values);
-                    candidate_coverage = current_coverage;
-                    buffer->values = candidate_values;
-                    buffer->coverage = current_coverage;
-                    have_candidate = true;
-                    ++buffer->diagnostics.retries;
-                    yield_for(std::chrono::milliseconds(50u));
-                    continue;
-                }
-                const bool stable = candidate_values.size() == filtered_values.size() &&
-                    same_rate_coverage(candidate_coverage, current_coverage) &&
-                    (filtered_values.empty() ||
-                     std::memcmp(candidate_values.data(), filtered_values.data(),
-                                 filtered_values.size() * sizeof(Mt5Rate)) == 0);
-                buffer->values = std::move(filtered_values);
-                buffer->coverage = current_coverage;
-                if (stable) {
-                    const bool covered = rate_coverage_proven(request, buffer->values,
-                                                               buffer->coverage);
-                    buffer->coverage.state = covered ? MT5_RATE_COVERAGE_PROVEN
-                                                      : MT5_RATE_COVERAGE_UNPROVEN;
-                    buffer->diagnostics.status = covered ? MT5_FETCH_COMPLETE
-                                                          : MT5_FETCH_PARTIAL;
-                    buffer->diagnostics.complete = covered ? 1u : 0u;
-                    save_fetch_diagnostics(buffer->diagnostics);
-                    *result = buffer.release();
-                    return 0;
-                }
-                candidate_values = buffer->values;
-                candidate_coverage = buffer->coverage;
-                ++confirmation_probes;
-                if (confirmation_probes < kRateConfirmationProbes) {
-                    ++buffer->diagnostics.retries;
-                    yield_for(std::chrono::milliseconds(50u));
-                }
-                continue;
-            }
-            if (PyErr_Occurred())
+            if (!rates)
                 PyErr_Clear();
             const int code = mt5_last_error_code(mt5.get());
-            if (code != 1)
-                buffer->diagnostics.last_mt5_error = code;
-            if (!is_transient_read_error(code)) {
-                set_error("MetaTrader5 rate request failed");
+            if (!rates || rates.get() == Py_None || code != 1) {
+                candidate_epoch.reset();
+                if (code != 1)
+                    buffer->diagnostics.last_mt5_error = code;
+                if (!is_transient_read_error(code)) {
+                    set_error("MetaTrader5 rate request failed");
+                    buffer->diagnostics.status = MT5_FETCH_FATAL_ERROR;
+                    save_fetch_diagnostics(buffer->diagnostics);
+                    return -1;
+                }
+                buffer->diagnostics.history_warmup_detected = 1;
+                if (++recovery_failures >= kRateRecoveryFailures)
+                    break;
+                if (is_ipc_error(code) && reinitialize_terminal(mt5.get()))
+                    ++buffer->diagnostics.reconnects;
+                ++buffer->diagnostics.retries;
+                yield_for(std::chrono::milliseconds(50u << (recovery_failures - 1)));
+                continue;
+            }
+
+            std::vector<Mt5Rate> current, filtered;
+            auto coverage = buffer->coverage;
+            if (!copy_rates_array(rates.get(), &current)) {
+                PyErr_Clear();
+                set_error("MetaTrader5 returned an unsupported rate layout");
                 buffer->diagnostics.status = MT5_FETCH_FATAL_ERROR;
                 save_fetch_diagnostics(buffer->diagnostics);
                 return -1;
             }
-            buffer->diagnostics.history_warmup_detected = 1;
-            ++recovery_failures;
-            if (recovery_failures >= kRateRecoveryFailures)
+            if (!prepare_rate_observation(current, request, &filtered, &coverage)) {
+                buffer->diagnostics.status = MT5_FETCH_FATAL_ERROR;
+                save_fetch_diagnostics(buffer->diagnostics);
+                return -1;
+            }
+            saw_values = saw_values || !current.empty();
+            if (candidate_epoch && buffer->values.size() == filtered.size() &&
+                same_rate_coverage(buffer->coverage, coverage) &&
+                (filtered.empty() || std::memcmp(buffer->values.data(), filtered.data(),
+                                                filtered.size() * sizeof(Mt5Rate)) == 0)) {
+                const bool covered = rate_coverage_proven(request, filtered, coverage);
+                buffer->coverage.state = covered ? MT5_RATE_COVERAGE_PROVEN : MT5_RATE_COVERAGE_UNPROVEN;
+                buffer->diagnostics.status = covered ? MT5_FETCH_COMPLETE : MT5_FETCH_PARTIAL;
+                buffer->diagnostics.complete = covered ? 1u : 0u;
+                save_fetch_diagnostics(buffer->diagnostics);
+                *result = buffer.release();
+                return 0;
+            }
+            if (candidate_epoch && ++confirmation_probes >= kRateConfirmationProbes)
                 break;
-            if (is_ipc_error(code) && reinitialize_terminal(mt5.get()))
-                ++buffer->diagnostics.reconnects;
+            buffer->values = std::move(filtered);
+            buffer->coverage = coverage;
+            candidate_epoch = epoch;
             ++buffer->diagnostics.retries;
-            yield_for(std::chrono::milliseconds(50u << (recovery_failures - 1)));
+            yield_for(std::chrono::milliseconds(50u));
         }
         buffer->diagnostics.status = saw_values ? MT5_FETCH_PARTIAL : MT5_FETCH_RETRY_EXHAUSTED;
         save_fetch_diagnostics(buffer->diagnostics);

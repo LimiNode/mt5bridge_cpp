@@ -900,12 +900,14 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         diagnostics = Mt5FetchDiagnostics()
         coverage = Mt5RateCoverageV1()
         self.last_rate_times = []
+        self.last_rate_volumes = []
         size = 0
         if result.value:
             size = self.module.mt5bridge_rate_buffer_size(result)
             data = self.module.mt5bridge_rate_buffer_data(result)
             if size:
                 self.last_rate_times = [data[index].time for index in range(size)]
+                self.last_rate_volumes = [data[index].tick_volume for index in range(size)]
             self.module.mt5bridge_rate_buffer_diagnostics(result, byref(diagnostics))
             self.module.mt5bridge_rate_buffer_coverage_v1(result, byref(coverage))
             self.module.mt5bridge_rate_buffer_free(result)
@@ -1248,6 +1250,76 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         self.assertEqual(diagnostics.retries, 3)
         self.assertTrue(diagnostics.history_warmup_detected)
         self.assertEqual(coverage.state, 1)
+
+    def test_rates_require_consecutive_clean_observations(self) -> None:
+        """Never close X across a timeout, IPC loss or a provisional array."""
+        for minutes in (1, 5):
+            x = rate_page(2, step=60 * minutes)
+            x["tick_volume"] = 40
+            y = x.copy()
+            y["tick_volume"] = 41
+            for code in (-10004, 4403):
+                for response in (None, x):
+                    with self.subTest(minutes=minutes, code=code, array=response is not None):
+                        fake = fake_module([], rate_sequence=[x, (response, code, "interrupted"), x, y, y])
+                        status, size, diag, coverage, error = self.query_rates(
+                            fake, to_msc=60000 * minutes, timeframe=minutes)
+                        self.assertEqual(status, 0, error)
+                        self.assertEqual((size, diag.complete, coverage.state), (2, 1, 1))
+                        self.assertEqual(self.last_rate_volumes, [41, 41])
+                        self.assertEqual((diag.attempts, diag.reconnects), (5, int(code == -10004)))
+
+    def test_rates_are_fenced_when_another_symbol_reconnects(self) -> None:
+        """Queue a GBPUSD history call while the first EURUSD observation owns the lane."""
+        x = rate_page(2)
+        y = x.copy()
+        y["tick_volume"] = 41
+        fake = fake_module([], rate_sequence=[x, x, y, y])
+        first, queued = threading.Event(), threading.Event()
+        sequence = []
+        rates = fake.copy_rates_range
+
+        def eurusd(*args):
+            if not sequence:
+                first.set()
+                if not queued.wait(5):
+                    raise TimeoutError("missing competing history read")
+            sequence.append(args[0])
+            return rates(*args)
+
+        def gbpusd(symbol, *_):
+            sequence.append(symbol)
+            if sequence.count(symbol) == 1:
+                fake.last = (-10004, "No IPC connection")
+                return None
+            fake.last = (1, "Success")
+            return page(4000, 1)
+
+        fake.copy_rates_range = eurusd
+        fake.copy_ticks_from = gbpusd
+        outcome = []
+
+        def interrupt():
+            if first.wait(5):
+                request = Mt5TicksRequest(b"GBPUSD", 1000, 3000, 0)
+                result = c_void_p()
+                queued.set()
+                outcome.append(self.module.mt5bridge_query_ticks(byref(request), byref(result)))
+                if result.value:
+                    self.module.mt5bridge_tick_buffer_free(result)
+
+        worker = threading.Thread(target=interrupt)
+        worker.start()
+        try:
+            status, _, diagnostics, _, error = self.query_rates(fake)
+        finally:
+            worker.join(5)
+        self.assertEqual(outcome, [0])
+        self.assertEqual(sequence[:3], ["EURUSD", "GBPUSD", "GBPUSD"])
+        self.assertEqual(fake.initialize_calls, 2)
+        self.assertEqual(status, 0, error)
+        self.assertEqual(self.last_rate_volumes, [41, 41])
+        self.assertEqual(diagnostics.attempts, 4)
 
     def test_rates_filter_out_of_range_rows_and_prove_boundaries(self) -> None:
         """Rows outside the request never cross the POD boundary."""

@@ -77,21 +77,32 @@ public:
     void note_interrupted_loss(Update &result, const std::vector<Mt5Tick> &boundary,
                                const std::vector<Mt5Tick> &rows, const TickBucket &missing,
                                int64_t first, int64_t until) {
-        TickBucket prior;
+        TickBucket actual;
         for (const auto &tick : boundary)
-            ++prior[tick_payload_key(tick)];
-        // A key first seen or extended during this pass then lost on a
-        // later page is itself contradictory, not a replay of an old loss.
-        for (const auto &tick : rows)
-            prior.erase(tick_payload_key(tick));
+            ++actual[tick_payload_key(tick)];
+        // The tail may have already published more rows at the same anchor.
+        // A completed forward read verifies those too, even if the tail fails.
         for (const auto &loss : missing) {
-            const auto it = prior.find(loss.first);
-            if (it == prior.end() || it->second < loss.second) {
+            const auto it = actual.find(loss.first);
+            if (it == actual.end() || it->second < loss.second) {
                 result.gap(first, until);
                 continue;
             }
-            auto &c = counts_.at(loss.first);
-            const auto remaining = it->second - loss.second;
+            it->second -= loss.second;
+        }
+        for (const auto &tick : rows) {
+            if (tick.time_msc != first)
+                continue;
+            const auto key = tick_payload_key(tick);
+            if (missing.count(key))
+                result.gap(first, until);
+            ++actual[key];
+        }
+        for (auto &row : counts_) {
+            auto &c = row.second;
+            if (c.time != first || first > until)
+                continue;
+            const auto remaining = std::min(actual[row.first], c.published);
             if (remaining < c.visible || (remaining > c.visible && c.time < newest_published_))
                 result.gap(c.time, std::max(c.time, newest_published_));
             c.visible = remaining;
@@ -151,7 +162,9 @@ public:
         for (const auto &loss : forward_missing) {
             auto &c = counts_.at(loss.first);
             c.forward -= loss.second;
-            if (c.forward < c.visible || c.added_on_forward)
+            // A row added then withdrawn within this traversal is itself
+            // contradictory. Older occurrences are checked against visibility below.
+            if (c.added_on_forward)
                 result.gap(c.time, std::max(c.time, newest_published_));
         }
         for (const auto &loss : tail_missing) {
@@ -168,7 +181,8 @@ public:
                 // Outside the tail, even a replay at the same cursor can
                 // restore an occurrence without a new publication.
                 const auto seen = in_tail ? c.tail : c.forward;
-                if (seen < c.visible || seen < c.forward ||
+                const bool anchor_shrank = c.time == cursor && c.forward < c.visible;
+                if (anchor_shrank || seen < c.visible || seen < c.forward ||
                     (seen > c.visible && c.time < newest_published_))
                     result.gap(c.time, std::max(c.time, newest_published_));
                 c.visible = seen;

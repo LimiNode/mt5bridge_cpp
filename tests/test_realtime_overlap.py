@@ -103,6 +103,19 @@ class OverlapTests(unittest.TestCase):
     def test_same_time(self):
         self.check_stable([0, 0], ("A", "AB"), [0, 1])
 
+    def test_tail_growth_at_the_forward_cursor_is_part_of_the_next_check(self):
+        # An occurrence first delivered by the tail at T is already known
+        # when the next forward request starts at T, even without a new credit.
+        for pair in ("AA", "AB"):
+            for error in (None, 4403):
+                with self.subTest(pair=pair, error=error):
+                    errors = {6: error} if error else None
+                    (seen, gaps), = self.observe([0, 0, 1], ("A", pair, "A", pair, pair + "C"),
+                                                 errors=errors, rewrites=1)
+                    self.assertEqual(seen, [(0, 0), (0, int(pair == "AB")), (1, 2)])
+                    self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, 0, 0)])
+                self.doCleanups()
+
     def test_identical(self):
         self.check_stable([0], ("A", "AA"), [0, 0])
 
@@ -122,6 +135,25 @@ class OverlapTests(unittest.TestCase):
 
     def test_empty_forward(self):
         self.check_stable([0, 1], ("", "AB"), [0, 1])
+
+    def test_empty_forward_after_tail_only_delivery(self):
+        (seen, gaps), = self.observe([0, 1], ("", "A", "", "A", "AB"), rewrites=1)
+        self.assertEqual(seen, [(0, 0), (1, 1)])
+        self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, 0, 0)])
+
+    def test_loss_within_forward_then_interrupted_tail(self):
+        full = "A" * 1024
+        (seen, gaps), = self.observe([0, 1], (full, full[:-1], "", "B"),
+                                     errors={5: 4403}, batch=128, rewrites=1)
+        self.assertEqual(seen, [(1, 1)])
+        self.assertEqual([gap[:2] for gap in gaps], [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0)])
+
+    def test_tail_growth_at_cursor_then_failure_on_a_later_page(self):
+        # Forward crossed the accepted pair on a full page, then failed on B.
+        reads = ("A", "AA", "A" + "B" * 1024, "", "AA", "AAC")
+        (seen, gaps), = self.observe([0, 1, 2], reads, errors={6: 4403}, rewrites=1)
+        self.assertEqual(seen, [(0, 0), (0, 0), (2, 2)])
+        self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, 0, 0)])
 
     def test_boundary_rotation(self):
         self.check_stable([0, 0], ("AA", "AAB", "BAA", "ABAA", "BAAA"), [0, 0, 1, 0])

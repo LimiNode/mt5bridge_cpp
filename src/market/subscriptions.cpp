@@ -368,13 +368,14 @@ void realtime_poller() try {
             if (budget_exhausted) {
                 update.gap(cursor < 0 ? source->initial_from_msc : std::min(cursor, overlap_from), now_msc);
             } else if (partial) {
-                if (!forward.missing.empty())
+                // Crossing the anchor completes that bucket even if a later page fails.
+                if (forward.complete || forward.newest_seen > first)
                     source->ledger.note_interrupted_loss(update, boundary_snapshot, forward.rows,
                                                         forward.missing, first, now_msc);
                 if (!tail.missing.empty())
                     update.gap(overlap_from, now_msc);
             } else {
-                update = source->ledger.merge(cursor, boundary_snapshot, forward.rows, tail.rows,
+                update = source->ledger.merge(first, boundary_snapshot, forward.rows, tail.rows,
                     overlap_from, now_msc, std::max(source->initial_from_msc,
                     now_msc - kRealtimeMaxOverlapMs), kRealtimeEpochTickLimit,
                     forward.missing, tail.missing);

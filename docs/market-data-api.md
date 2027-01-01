@@ -199,6 +199,11 @@ successful short page (even empty)** completes the inclusive bucket. It
 must account for the previous occurrences, even after the tail moves on.
 A full page ending inside a tie can still reorder on the next read. An
 empty first page with no previous observations is not a loss.
+At the forward anchor this comparison includes occurrences already
+delivered by the tail, even before the forward cursor first advances.
+An intermediate row seen only on both tails (e.g. forward/tail pairs
+`A/AB`, `AC/ABC`) is not a shrinking anchor. Its absence from the second
+forward read alone is not a GAP: the overlapping pass still confirms it.
 
 A shortfall raises a source GAP, not proof of permanent deletion by the
 broker. Keeping the reduced count separate from publication credit avoids

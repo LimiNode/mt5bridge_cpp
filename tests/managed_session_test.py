@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -1274,7 +1275,28 @@ def late_evidence():
             audit(root, 2 if closing else 1)
 
 
-def cancel(mode, deviation, closing=False, scenario="ok", revision=0):
+def expired_close(root, command, opts):
+    """A local deadline after dispatching is neither a rejection nor permission to retry."""
+    requests = audit(root, 2)
+    check([request["action"] for request in requests] == [1, 8], requests)
+    for action, hook in ((command, "expire-after-barrier"), ("recover", 0),
+                         (command, 0), ("recover", 0)):
+        rows = child(root, action, revision=hook, **opts)
+        for row in rows:
+            check(row == ["reconciling", "7", "3", "20000000", "0", "20000000", "0", "0", "1"], row)
+        check(audit(root, 2) == requests, action)
+    trace = Path(root, "dispatch.log").read_text(encoding="utf-8")
+    print(trace, flush=True)
+    before, marker, after = trace.partition("after durable dispatching delay_ms=")
+    check(marker and "op=3" in before and "barrier=1 result=0" in before.split("op=3")[-1], trace)
+    check(before.count("fake order_send entered") == 2 and "fake order_send entered" not in after
+          and "result=1" not in after and after.count("dispatch admission=") == 1, trace)
+    timing = re.search(r"admission=account_ok snapshot_ms=(\d+) tick_ms=\d+ "
+                       r"account_matches=\d+/\d+ transport=deadline snapshot_ms=(\d+)", after)
+    check(timing and int(timing[1]) <= 1000 < int(timing[2]), trace)
+
+
+def cancel(mode, deviation, closing=False, scenario="ok", revision=0, expire=False):
     """Cancel only the broker-bound remainder. Restart between both terminal CASes."""
     opts = dict(mode=mode, deviation=deviation, filling=2, at=T0)
     with execution_case() as root:
@@ -1308,7 +1330,10 @@ def cancel(mode, deviation, closing=False, scenario="ok", revision=0):
         amount = 10000000 if closing == (scenario == "racing-fill") else 20000000
         check(replay[0] == "cancelled" and replay[5:7] == [str(amount), "0"], replay)
         check(duplicate[:7] == replay[:7], duplicate)
-        final = child(root, f"close:{op + 1}:{amount}", **opts)[-1]
+        close = f"close:{op + 1}:{amount}"
+        if expire:
+            return expired_close(root, close, opts)
+        final = child(root, close, **opts)[-1]
         check(final[0] == "closed", final)
         check(child(root, "recover", **opts)[-1][0] == "closed")
         audit(root, op + 1)
@@ -1366,6 +1391,7 @@ def interrupted_removals():
 
 
 def cancellation_matrix():
+    cancel(3, "-", scenario="racing-fill", expire=True)
     for scenario in ("reject", "remove-pending", "none"):
         continuing_return(scenario)
     for mode, deviation in ((1, 7), (0, 0), (3, "-")):

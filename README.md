@@ -179,6 +179,9 @@ are tracked in [`docs/mt5-quirks.md`](docs/mt5-quirks.md).
 The C++ rate helper is strict by default: incomplete or unproven history throws;
 use `Client::query_rates_range()` when an application explicitly accepts
 best-effort rows and needs the returned diagnostics/coverage evidence.
+Confirmation requires successful MT5 reads, with two matching rate observations
+in one connection. Treat streamed history pages as provisional until the whole
+requested range completes. A completed range is not a freshness check.
 Managed submission is single-shot. The bounded,
 ticket/identifier-graph reconciliation flow is documented in
 [`docs/trade-api.md`](docs/trade-api.md) and
@@ -363,6 +366,10 @@ The manager accepts one active managed trade, requires unambiguous ownership,
 and does not automatically retry uncertain operations. Session startup and
 broker submission require a pinned DEMO account. There is no live-account
 or general-purpose order entry point.
+The [supervised smoke example](docs/managed-trade-manager.md#gate-for-a-future-single-supervised-demo-cycle)
+requires an actual minimum of 0.01 lots, a new unambiguous quote and no GAP,
+interruption or clock warning before either submission. Observation-only
+recovery remains available without those entry conditions.
 
 For a validated OPEN receipt with an order but no deal, V1 reports OPENING
 and observes that order across restarts. The order ticket is not a fill.
@@ -407,7 +414,8 @@ embedded runtime cannot discover it automatically.
   managed sends use the journal barrier and one-shot internal backend.
 - Realtime consumers use `mt5bridge_subscribe_ticks()` and host-driven
   `mt5bridge_process_events()`. Overlap and forward reads share full-payload
-  occurrence counts; a history rewrite or subscriber overflow emits a GAP.
+  occurrence counts. Missing occurrences on a successful short or empty
+  inclusive reread, other history rewrites and subscriber overflow emit a GAP.
   READY is transport only. Require a **nonnegative**, bounded
   `history_lag_ms`; [negative reasons](docs/market-data-api.md#is-this-a-current-quote)
   include a reader behind the published head and incompatible source clocks.

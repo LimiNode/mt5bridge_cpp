@@ -63,6 +63,20 @@ void run(mt5bridge::Client &client, const std::filesystem::path &root,
             revised.events[0].value.time == start / 1000 &&
             revised.events[0].value.real_volume == 77, "history correction");
     require(bars.poll(client, start, end).events.empty(), "repeated correction");
+    std::ofstream(mode) << "timeout";
+    bool refused = false;
+    try {
+        static_cast<void>(bars.poll(client, start, end + step));
+    } catch (const std::runtime_error &) {
+        Mt5FetchDiagnostics diagnostics{};
+        refused = client.last_fetch_diagnostics(&diagnostics) && !diagnostics.complete &&
+                  diagnostics.last_mt5_error == 4403 && diagnostics.attempts == 3;
+    }
+    const auto retained = bars.checkpoint().retained;
+    require(refused && retained.size() == 2 && retained.front().real_volume == 77 &&
+            retained.back().time == end / 1000, "failed poll changed checkpoint");
+    std::ofstream(mode) << "revision";
+    require(bars.poll(client, start, end).events.empty(), "duplicate close after timeout");
     std::ofstream(mode) << "hole";
     const auto hole = bars.poll(client, start, end + step);
     require(hole.status == Status::gap && hole.events.empty(), "interior hole");

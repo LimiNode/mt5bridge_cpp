@@ -15,6 +15,10 @@ _mode = int(os.environ.get("MT5BRIDGE_FAKE_MODE", 2))
 _ticks = 0
 _probes = 0
 _deal_reads = 0
+_demo = os.environ.get("MT5BRIDGE_FAKE_DEMO") == "1"
+_tape = []
+_rewritten = False
+_status = (1, "success")
 FAKE_SESSION_ONLY = True
 _book = (json.loads(_file.read_text(encoding="utf-8")) if _file.exists() else
          dict(requests=[], positions=[], orders=[], history=[], deals=[]))
@@ -75,7 +79,8 @@ def account_info():
         if _probes == probe:
             (_root / "delayed").touch()
             time.sleep(delay)
-    changed = _scenario == "account" or (_scenario == "transport-account" and _probes == 5)
+    changed = (_scenario == "account" or (_scenario == "transport-account" and _probes == 5)
+               or (_scenario == "switched" and bool(_tape)))
     return dict(server="Manager-Demo", login=111 if changed else 424242,
                 currency="USD", balance=1000.0, equity=1000.0,
                 margin_mode=0 if _scenario == "netting" else 2,
@@ -95,23 +100,73 @@ def symbol_info(symbol):
                     volume_step=0.25, volume_limit=0.0)
     trade_mode = {"disabled": 0, "close-only": 3}.get(
         _scenario, int(os.environ.get("MT5BRIDGE_FAKE_TRADE_MODE", 4)))
+    smaller = _scenario == "millilot" or (_scenario == "minimum-after" and bool(_book["requests"]))
     return dict(name=symbol if _scenario != "wrong-symbol" else "OTHER", trade_mode=trade_mode,
                 trade_exemode=2 if _scenario == "market" else _mode, order_mode=127,
                 filling_mode=1 if _scenario == "filling" else (0 if _mode in (0, 1) else 3),
-                volume_min=0.02 if _scenario == "minimum" else 0.01, volume_max=100.0,
-                volume_step=0.001 if _scenario == "step" else 0.01, volume_limit=0.0)
+                volume_min=0.02 if _scenario == "minimum" else 0.001 if smaller else 0.01,
+                volume_max=100.0, volume_step=0.001 if smaller or _scenario == "step" else 0.01,
+                volume_limit=0.0)
 
 
 def symbol_info_tick(symbol):
-    global _ticks
+    global _ticks, _status
     _ticks += 1
     allowed = ("EURUSD", "GBPUSD") if _scenario == "sequential" else ("EURUSD",)
     if symbol not in allowed or _scenario == "missing-tick":
         return None
-    offset = {"future": 60_000, "stale": -60_000, "aging-quote": -1400}.get(_scenario, 0)
+    offset = {"future": 60_000, "stale": -60_000, "aging-quote": -1400,
+              "ahead": 7_200_000, "behind": -7_200_000}.get(_scenario, 0)
     bid = 1.21 if _scenario == "crossed" else 1.19
     ask = {"price": 1.201, "nan": float("nan")}.get(_scenario, 1.2)
-    return dict(bid=bid, ask=ask, time_msc=time.time_ns() // 1_000_000 + offset)
+    quote = dict(bid=bid, ask=ask, time_msc=time.time_ns() // 1_000_000 + offset)
+    if _demo:
+        _status = (-1, "failed") if _scenario == "head-error" else (1, "success")
+        if _tape:
+            quote["time_msc"] = _tape[-1]
+            if _scenario == "clock-after" and _book["requests"]:
+                quote["time_msc"] += 7_200_000
+        if _scenario == "unknown-time":
+            quote["time_msc"] = 0
+        quote.update(last=0.0, volume=0, volume_real=0.0,
+                     flags=6 if _tape and _scenario == "unmatched-head" else 2)
+    return quote
+
+
+if _demo:
+    import numpy as np
+
+    COPY_TICKS_ALL = -1
+
+    def last_error():
+        return _status
+
+    def copy_ticks_from(symbol, when, count, flags):
+        """Only the isolated DEMO harness consumes this inclusive fake tape."""
+        global _status, _rewritten
+        if symbol != "EURUSD":
+            raise ValueError("unexpected market reader")
+        if _scenario == "lost-after" and _book["requests"]:
+            _status = (-1, "source lost")
+            return None
+        lower = round(when.timestamp() * 1000)
+        # In gate tests only the driver advances the tape between inventory checks.
+        if not _tape and _scenario != "gate":
+            _tape.append(lower)
+        elif _scenario != "gate":
+            if not _rewritten and (_scenario == "gap" or
+                                   (_scenario == "gap-after" and _book["requests"])):
+                _tape.clear()  # withdraw once, then resume normally
+                _rewritten = True
+            now = time.time_ns() // 1_000_000 - 10
+            if not _tape or now > _tape[-1] + 25:
+                _tape.append(now)
+        _status = (1, "success")
+        ask = 1.201 if _scenario == "price" else 1.2
+        return np.array([(t // 1000, 1.19, ask, 0., 0, t, 2, 0.) for t in _tape if t >= lower][:count],
+                        dtype=[("time", "<i8"), ("bid", "<f8"), ("ask", "<f8"), ("last", "<f8"),
+                               ("volume", "<u8"), ("time_msc", "<i8"), ("flags", "<u4"),
+                               ("volume_real", "<f8")])
 
 
 def _position(identity, side, volume, now, symbol):

@@ -360,17 +360,29 @@ def demo_harness(dll, home):
     script = Path(__file__).resolve().parents[1] / "examples" / "managed_demo_smoke.py"
     confirm = "--confirm-one-demo-round-trip"
 
-    def run(root, *flags, scenario="ok", expect=0):
+    def run(root, *flags, scenario="ok", expect=0, fault=None, target=0):
         journal = Path(root, "journal")
         journal.mkdir(exist_ok=True)
         command = [sys.executable, script, "--dll", Path(dll).resolve(), "--journal", journal,
                    "--server", "Manager-Demo", "--login", "424242", "--symbol", "EURUSD",
                    "--wait", "2", *flags]
-        result = subprocess.run(command, env=environment(home, root, scenario),
-                                capture_output=True, timeout=15, text=True, errors="replace")
-        print(flags, result.stdout, result.stderr, flush=True)
+        env = environment(home, root, scenario)
+        env["MT5BRIDGE_FAKE_DEMO"] = "1"
+        if fault is not None or not flags:
+            command[1:2] = ["-I", "-B", Path(__file__).resolve().with_name("demo_gate_test.py")]
+            env.pop("PYTHONPATH", None)
+            env.update(MT5BRIDGE_DLL=str(Path(dll).resolve()), MT5BRIDGE_GATE_FAULT=fault or "",
+                       MT5BRIDGE_GATE_DEAL=str(target), MT5BRIDGE_TRACE_EXECUTION="1")
+        try:
+            result = subprocess.run(command, env=env, cwd=root,
+                                    capture_output=True, timeout=15, text=True, errors="replace")
+        except subprocess.TimeoutExpired as exc:
+            print("timeout", scenario, fault, flags, exc.stdout, exc.stderr, flush=True)
+            raise
+        print(scenario, fault, flags, result.stdout, result.stderr, flush=True)
         if result.returncode != expect:
             raise AssertionError((scenario, flags, result.stdout, result.stderr))
+        return result.stdout.count("submitted V1"), result.stderr, result.stdout
 
     with tempfile.TemporaryDirectory() as root:
         run(root)
@@ -384,12 +396,62 @@ def demo_harness(dll, home):
                 dict(action=1, type=0, type_filling=0, symbol="EURUSD", volume=0.01),
                 dict(action=1, type=1, type_filling=0, symbol="EURUSD", volume=0.01, position=7110)]:
             raise AssertionError(book)
-    for scenario in ("real", "contest", "account", "denied", "quarter", "exposure", "none"):
+    for scenario in ("step", "price"):
+        # A smaller increment does not change the actual minimum. No fixed quote is required.
         with tempfile.TemporaryDirectory() as root:
-            run(root, confirm, scenario=scenario, expect=1)
+            if run(root, confirm, scenario=scenario)[0] != 2:
+                raise AssertionError(("missing confirmed cycle", scenario))
+    before_open = {"ahead": "future", "behind": "stale", "millilot": "actual minimum",
+                   "unknown-time": "unknown time", "unmatched-head": "no new confirmed quote",
+                   "head-error": "unconfirmed terminal head", "gap": "GAP",
+                   "switched": "does not match"}
+    after_open = {"lost-after": "source interrupted", "minimum-after": "actual minimum",
+                  "gap-after": "GAP", "clock-after": "source time uncertain"}
+    for scenario in ("real", "contest", "account", "denied", "quarter", "exposure", "none",
+                     "missing-tick", "future", "stale", "crossed", "nan", "minimum",
+                     *before_open, *after_open):
+        with tempfile.TemporaryDirectory() as root:
+            submitted, error, _ = run(root, confirm, scenario=scenario, expect=1)
+            expected = int(scenario == "none" or scenario in after_open)
+            if submitted != expected:
+                raise AssertionError(("unexpected submit", scenario, submitted, error))
+            if before_open.get(scenario, after_open.get(scenario, "")) not in error:
+                raise AssertionError(("wrong rejection", scenario, error))
+            if scenario in after_open or scenario in ("ahead", "millilot", "gap"):
+                replay, _, state = run(root, "--observe", scenario=scenario)
+                if replay or (scenario in after_open and "open=10000000 " not in state):
+                    raise AssertionError(("unsafe observation", scenario, state))
             log = Path(root, "calls.txt")
-            if (log.read_text().splitlines() if log.exists() else []) != (["1"] if scenario == "none" else []):
+            if (log.read_text().splitlines() if log.exists() else []) != ["1"] * expected:
                 raise AssertionError(("unsafe smoke", scenario))
+
+    faults = {"clock": "source time uncertain", "clock-recover": "source time uncertain",
+              "delay": "source interrupted", "delay-recover": "source interrupted",
+              "reset": "source interrupted", "shrink": "GAP", "within": "conflicting prices",
+              "between": "conflicting prices", "volume": "", "later": ""}
+    for target in (1, 2):
+        for fault, reason in faults.items():
+            with tempfile.TemporaryDirectory() as root:
+                options = dict(scenario="gate", fault=fault, target=target)
+                submitted, error, out = run(root, confirm, expect=int(bool(reason)), **options)
+                expected = target - 1 if reason else 2
+                if (reason not in error or submitted != expected or out.count("enter submit") != expected
+                        or error.count("fake order_send entered") != expected
+                        or f"inventory {target} {fault} positions {target - 1}" not in out):
+                    raise AssertionError((target, fault, error, out))
+                log = Path(root, "calls.txt")
+                calls = [str(n + 1) for n in range(expected)]
+                if (log.read_text().splitlines() if log.exists() else []) != calls:
+                    raise AssertionError(("order_send", target, fault))
+                replay, events, state = run(root, "--observe", **options)
+                resulting = ("status=1 ", "status=9 ", "status=11 ")[expected]
+                quantity = 10000000 if expected == 1 else 0
+                if (replay or "fake order_send entered" in events
+                        or resulting not in state or f"open={quantity} " not in state
+                        or (log.read_text().splitlines() if log.exists() else []) != calls):
+                    raise AssertionError(("unsafe restart", target, fault, state))
+                print("gate", target, fault, "submit", submitted, "order_send", len(calls),
+                      "observe", replay, resulting, flush=True)
 
 
 def aged_return(seed, exe, dll, home):

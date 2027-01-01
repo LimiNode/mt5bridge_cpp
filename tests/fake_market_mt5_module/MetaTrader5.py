@@ -14,6 +14,9 @@ _heads = {}
 _repair_failures = {"REPAIR": 1, "EXHAUST": 3}
 _epoch = 0
 _rewrite_phase = 0
+_requested = _visible = "WAIT"
+_past_first = False
+_second = None
 _last = (1, "success")
 
 
@@ -36,6 +39,11 @@ def terminal_info():
 
 
 def symbol_info(symbol):
+    global _requested, _second
+    if symbol in ("SEED", "TRIM", "RESTORE", "HIDE"):
+        _requested = symbol
+        if symbol == "RESTORE" and _second is None:
+            _second = time.time_ns() // 1_000_000
     if symbol == "BAD":
         return None
     return dict(name=symbol, trade_mode=1, trade_exemode=2, order_mode=127,
@@ -51,11 +59,15 @@ def orders_get():
 
 
 def symbol_info_tick(symbol):
+    global _visible
+    # Apply the test's next image only between complete forward/tail pairs.
+    if symbol == "SHARED":
+        _visible = _requested
     return _heads.get(symbol)
 
 
 def copy_ticks_from(symbol, when, count, flags):
-    global _last, _epoch, _rewrite_phase
+    global _last, _epoch, _rewrite_phase, _past_first
     _last = (1, "success")
     lower = round(when.timestamp() * 1000)
     start = _since.setdefault(symbol, lower)
@@ -68,13 +80,22 @@ def copy_ticks_from(symbol, when, count, flags):
         start = int(origin.read_text(encoding="ascii"))
         if not 0 <= now - start <= 60_000:
             raise RuntimeError("expired grid fixture")
-    if symbol == "GROW":
+    if symbol == "SHARED":
+        if _visible == "WAIT":
+            return np.empty(0, dtype=_dtype)
+        if _visible == "TRIM" and lower > start:
+            _past_first = True
+        n = 1 if _visible == "TRIM" and _past_first else 3 if _visible == "RESTORE" else 2
+    elif symbol == "GROW":
         _rewrite_phase = 1
         n = 1
     elif symbol == "DROP":
         _rewrite_phase = 2
         n = 1
     elif symbol == "REWRITE":
+        if _rewrite_phase == 1 and count >= 65536 and lower == start + 80:
+            # Only the historical confirmation loses the last live bucket.
+            return np.empty(0, dtype=_dtype)
         n = 2 if not _rewrite_phase else 3
     elif symbol == "RESET":
         if _epoch < 2:
@@ -107,10 +128,14 @@ def copy_ticks_from(symbol, when, count, flags):
         n = max(1, (now - start) // 40 + 1)
     ticks = np.zeros(n, dtype=_dtype)
     ticks["time_msc"] = start if symbol == "BURST" else start + np.arange(n) * 40
+    if symbol == "SHARED":
+        ticks["time_msc"] = [start, start, _second][:n]
     ticks["time"] = ticks["time_msc"] // 1000
     ticks["bid"] = 1.10 + np.arange(n) * .00001
     ticks["ask"] = ticks["bid"] + .00010
     ticks["flags"] = 6
+    if symbol == "SHARED" and n >= 2:
+        ticks[1] = ticks[0]
     if symbol == "REWRITE" and _rewrite_phase == 2:
         ticks = ticks[1:]  # Remove a row earlier than the saved cursor.
     _heads[symbol] = {k: ticks[-1][k].item() for k in _dtype.names}
@@ -119,10 +144,15 @@ def copy_ticks_from(symbol, when, count, flags):
 
 def copy_rates_range(symbol, timeframe, start, end):
     """Stable images on repeated calls; caller selects only the next fixture state."""
+    global _last
+    _last = (1, "success")
     dtype = np.dtype([("time", "<i8"), ("open", "<f8"), ("high", "<f8"),
                       ("low", "<f8"), ("close", "<f8"), ("tick_volume", "<i8"),
                       ("spread", "<i4"), ("real_volume", "<i8")])
     mode = Path(os.environ["MT5BRIDGE_FAKE_SESSION"], "bars").read_text()
+    if mode == "timeout":
+        _last = (4403, "history timeout")
+        return None
     times = np.arange(int(start.timestamp()), int(end.timestamp()) + 1, timeframe * 60)
     if mode == "short":
         times = times[:-1]

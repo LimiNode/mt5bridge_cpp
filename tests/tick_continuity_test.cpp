@@ -133,6 +133,13 @@ void rewrite_before_history(mt5bridge::Client &owner) {
     require(owner.copy_ticks_range("GROW", t, t).size() == 1);
     pump_to(3);
     require(stream->reason() == md::StreamReason::pause);
+    // The overlap looks complete on the first page, then disappears on reread.
+    require(stream->repair(owner).empty());
+    Mt5FetchDiagnostics failed{};
+    require(owner.last_fetch_diagnostics(&failed) && !failed.complete &&
+            failed.status == MT5_FETCH_FATAL_ERROR);
+    require(stream->reason() == md::StreamReason::history_failure && !stream->continuous() &&
+            stream->checkpoint().boundary.size() == 1 && stream->checkpoint().boundary.front().time_msc == t);
     require(owner.copy_ticks_range("DROP", t, t).size() == 1);
     while (!feed.latest(h).instruments[0].source.history_rewrites) {
         require(std::chrono::steady_clock::now() < until);

@@ -19,6 +19,24 @@ inline std::string tick_payload_key(const Mt5Tick &tick) {
     return std::string(reinterpret_cast<const char *>(&tick), sizeof(tick));
 }
 
+/// \brief One inclusive page must account for each occurrence, in any tie order.
+using TickBucket = std::unordered_map<std::string, std::size_t>;
+
+/// \brief Only a full inclusive page ending inside a tie can still rotate its prefix.
+inline bool complete_tick_bucket(bool short_page, int64_t newest, int64_t anchor) {
+    return short_page || newest > anchor;
+}
+
+/// \brief Match one old occurrence. Unmatched keys remain evidence of a shortfall.
+inline bool match_occurrence(TickBucket &remaining, const std::string &key) {
+    const auto it = remaining.find(key);
+    if (it == remaining.end())
+        return false;
+    if (--it->second == 0)
+        remaining.erase(it);
+    return true;
+}
+
 /// \brief Publication high-water marks are independent of the forward page cursor.
 /// Only the poller accesses this state, never a consumer or the Python adapter.
 class RealtimeLedger {
@@ -54,14 +72,54 @@ public:
         }
     };
 
+    /// \brief Remember only proven losses when a later read fails. Do not
+    /// spend credits, admit new rows or advance the committed boundary.
+    void note_interrupted_loss(Update &result, const std::vector<Mt5Tick> &boundary,
+                               const std::vector<Mt5Tick> &rows, const TickBucket &missing,
+                               int64_t first, int64_t until) {
+        TickBucket actual;
+        for (const auto &tick : boundary)
+            ++actual[tick_payload_key(tick)];
+        // The tail may have already published more rows at the same anchor.
+        // A completed forward read verifies those too, even if the tail fails.
+        for (const auto &loss : missing) {
+            const auto it = actual.find(loss.first);
+            if (it == actual.end() || it->second < loss.second) {
+                result.gap(first, until);
+                continue;
+            }
+            it->second -= loss.second;
+        }
+        for (const auto &tick : rows) {
+            if (tick.time_msc != first)
+                continue;
+            const auto key = tick_payload_key(tick);
+            if (missing.count(key))
+                result.gap(first, until);
+            ++actual[key];
+        }
+        for (auto &row : counts_) {
+            auto &c = row.second;
+            if (c.time != first || first > until)
+                continue;
+            const auto remaining = std::min(actual[row.first], c.published);
+            if (remaining < c.visible || (remaining > c.visible && c.time < newest_published_))
+                result.gap(c.time, std::max(c.time, newest_published_));
+            c.visible = remaining;
+        }
+    }
+
     /// \brief Publish max(forward, tail) minus the already published multiplicity.
-    /// \param boundary Occurrences already subtracted by inclusive forward paging.
+    /// \param boundary Publication credits already subtracted by inclusive forward paging.
+    /// \param forward_missing Credits absent on the page completing a forward bucket.
+    /// \param tail_missing Same check for a multi-page overlap.
     /// \param keep_from Lower bound of the widest possible next tail.
     /// \note On saturation the source must stop; forgetting outstanding credits
     /// would turn the next inclusive read into a fresh publication.
     Update merge(int64_t cursor, const std::vector<Mt5Tick> &boundary,
                  const std::vector<Mt5Tick> &forward, const std::vector<Mt5Tick> &tail,
-                 int64_t tail_from, int64_t until, int64_t keep_from, std::size_t limit) {
+                 int64_t tail_from, int64_t until, int64_t keep_from, std::size_t limit,
+                 const TickBucket &forward_missing = {}, const TickBucket &tail_missing = {}) {
         Update result;
         retained_from = std::max(retained_from, keep_from);
         for (auto it = counts_.begin(); it != counts_.end();) {
@@ -83,9 +141,9 @@ public:
                 }
                 c.time = tick.time_msc;
                 auto &ordinal = is_tail ? c.tail : c.forward;
+                if (!is_tail)
+                    c.added_on_forward = true;
                 if (++ordinal > c.published) {
-                    if (!is_tail)
-                        c.added_on_forward = true;
                     ++c.published;
                     result.fresh.push_back(tick);
                 }
@@ -99,22 +157,35 @@ public:
             result.gap(cursor < 0 ? retained_from : std::min(cursor, tail_from), until);
             return result;
         }
-        // A newly published forward row can disappear even before this
-        // epoch's second read. Retain its credit but report the contradiction.
+        // Credits prevent replay, but are not evidence of presence. Keep
+        // the previous image until both passes have been compared with it.
+        for (const auto &loss : forward_missing) {
+            auto &c = counts_.at(loss.first);
+            c.forward -= loss.second;
+            // A row added then withdrawn within this traversal is itself
+            // contradictory. Older occurrences are checked against visibility below.
+            if (c.added_on_forward)
+                result.gap(c.time, std::max(c.time, newest_published_));
+        }
+        for (const auto &loss : tail_missing) {
+            auto &c = counts_.at(loss.first);
+            c.tail -= loss.second;
+            result.gap(c.time, std::max(c.time, newest_published_));
+        }
+        // After subtracting missing credits, forward counts actual rows.
+        // A restored occurrence can disappear again before this epoch's tail.
         for (auto &row : counts_) {
             auto &c = row.second;
-            if (c.time >= tail_from && c.time <= until) {
-                if (c.tail < c.visible || (c.added_on_forward && c.tail < c.forward) ||
-                    (c.tail > c.visible && c.time < newest_published_))
+            const bool in_tail = c.time >= tail_from;
+            if (c.time <= until && (in_tail || c.time >= cursor)) {
+                // Outside the tail, even a replay at the same cursor can
+                // restore an occurrence without a new publication.
+                const auto seen = in_tail ? c.tail : c.forward;
+                const bool anchor_shrank = c.time == cursor && c.forward < c.visible;
+                if (anchor_shrank || seen < c.visible || seen < c.forward ||
+                    (seen > c.visible && c.time < newest_published_))
                     result.gap(c.time, std::max(c.time, newest_published_));
-                c.visible = c.tail;
-            } else if (c.added_on_forward) {
-                // A slow forward cursor can discover an insertion behind a
-                // tail-only publication after the overlap has moved past both.
-                // Seed the next comparison if the recovery window grows.
-                if (c.time < newest_published_)
-                    result.gap(c.time, newest_published_);
-                c.visible = c.forward;
+                c.visible = seen;
             }
             c.forward = c.tail = 0;
             c.added_on_forward = false;

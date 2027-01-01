@@ -265,6 +265,11 @@ def rate_page(count: int, *, start: int = 0, step: int = 60) -> np.ndarray:
     return values
 
 
+def stable_history(values: np.ndarray, *earlier: object) -> types.ModuleType:
+    """Replay scripted probes, then serve a stable inclusive EURUSD history."""
+    return fake_module([], history_sequence=list(earlier), histories={"EURUSD": values})
+
+
 def fake_module(
     sequence: list[object], *, order_error: BaseException | None = None,
     rate_sequence: list[object] | None = None, initialize_result: bool = True,
@@ -826,27 +831,7 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         positive["time_msc"] = (first_available,)
         positive["time"] = positive["time_msc"] // 1000
 
-        def late_positive(symbol: str, when: object, count: int) -> np.ndarray:
-            del symbol, count
-            if int(when.timestamp() * 1000) > first_available:
-                return page(first_available, 0)
-            return positive
-
-        fake = fake_module(
-            [],
-            history_sequence=[
-                page(first_available, 0),
-                page(first_available, 0),
-                late_positive,
-                late_positive,
-                late_positive,
-                late_positive,
-                late_positive,
-                late_positive,
-                late_positive,
-                late_positive,
-            ],
-        )
+        fake = stable_history(positive, page(first_available, 0), page(first_available, 0))
         status, size, diagnostics, error = self.query(
             fake, epoch_msc(2022), epoch_msc(2026)
         )
@@ -915,12 +900,14 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         diagnostics = Mt5FetchDiagnostics()
         coverage = Mt5RateCoverageV1()
         self.last_rate_times = []
+        self.last_rate_volumes = []
         size = 0
         if result.value:
             size = self.module.mt5bridge_rate_buffer_size(result)
             data = self.module.mt5bridge_rate_buffer_data(result)
             if size:
                 self.last_rate_times = [data[index].time for index in range(size)]
+                self.last_rate_volumes = [data[index].tick_volume for index in range(size)]
             self.module.mt5bridge_rate_buffer_diagnostics(result, byref(diagnostics))
             self.module.mt5bridge_rate_buffer_coverage_v1(result, byref(coverage))
             self.module.mt5bridge_rate_buffer_free(result)
@@ -940,10 +927,90 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         self.assertEqual(diagnostics.retries, 1)
         self.assertTrue(diagnostics.history_warmup_detected)
 
+    def test_arrays_without_success_status_cannot_confirm_history(self) -> None:
+        """These contradictory replies are injected; MT5 normally returns None on error."""
+        for reply in ((-1, "failed"), None, (0, "unknown"), (True, "boolean"), 1, (1,)):
+            for rates in (False, True):
+                with self.subTest(reply=reply, rates=rates):
+                    fake = stable_history(page(1000, 2))
+                    fake.copy_rates_range = lambda *_: rate_page(2)
+                    fake.last_error = lambda: reply
+                    status, size, diag, *_ = self.query_rates(fake) if rates else self.query(fake)
+                    self.assertNotEqual(status, 0)
+                    self.assertEqual((size, diag.complete), (0, 0))
+                    self.assertLessEqual(diag.attempts, 3)
+
+    def test_read_status_precedes_python_array_conversion(self) -> None:
+        """Reading dtype can invoke arbitrary Python, overwriting last_error."""
+        class NoisyArray(np.ndarray):
+            @property
+            def dtype(self):
+                fake.last = (1, "overwritten during conversion")
+                return super().dtype
+
+        for rates in (False, True):
+            with self.subTest(rates=rates):
+                fake = fake_module([(page(1000, 2).view(NoisyArray), -1, "failed")],
+                                   rate_sequence=[(rate_page(2).view(NoisyArray), -1, "failed")])
+                status, size, diag, *_ = self.query_rates(fake) if rates else self.query(fake)
+                self.assertNotEqual(status, 0)
+                self.assertEqual((size, diag.complete, diag.last_mt5_error), (0, 0, -1))
+
+    def test_missing_status_requires_clean_replay(self) -> None:
+        """The unavailable reply must not contribute rows or a confirmation vote."""
+        for rates in (False, True):
+            with self.subTest(rates=rates):
+                fake = stable_history(page(2000, 2), page(1000, 1))
+                fake.copy_rates_range = lambda *_: rate_page(2)
+                replies = iter([None])
+                fake.last_error = lambda: next(replies, (1, "success"))
+                status, size, diag, *_ = self.query_rates(fake) if rates else self.query(fake)
+                self.assertEqual((status, size, diag.complete), (0, 2, 1))
+                self.assertGreaterEqual(diag.attempts, 3)
+                if not rates:
+                    self.assertEqual(fake.request_starts[:2], [1000, 1000])
+
+    def test_inclusive_history_requires_every_boundary_occurrence(self) -> None:
+        """A missing boundary is not EOF, even if the next row is out of range."""
+        a = page(1000, 1)
+        b = page(2000, 1)
+        first = np.concatenate((a, b, b))
+        for later in (b[:0], page(3001, 1), b, page(2000, 2), page(2500, 1)):
+            with self.subTest(rows=len(later), stamp=later["time_msc"].tolist()):
+                fake = fake_module([first, later, later])
+                status, size, diag, error = self.query(fake)
+                self.assertNotEqual(status, 0)
+                self.assertEqual(size, 0)
+                self.assertFalse(diag.complete)
+                self.assertIn("boundary", error)
+                self.assertEqual(fake.request_starts[:2], [1000, 2000])
+
+    def test_failed_history_does_not_repeat_or_extend_callback(self) -> None:
+        """The first chunk was provisional. Withhold the page missing a prior row."""
+        first = page(2000, 2)
+        later = np.concatenate((first[:1], page(2500, 1)))
+        fake = fake_module([first, later, later])
+        sys.modules["MetaTrader5"] = fake
+        self.assertEqual(self.module.mt5bridge_initialize(None), 0)
+        self.addCleanup(self.module.mt5bridge_shutdown)
+        delivered = []
+
+        @self.tick_callback_type
+        def append(rows, count, _):
+            delivered.extend((rows[i].time_msc, rows[i].volume) for i in range(count))
+            return 0
+
+        request = Mt5TicksRequest(b"EURUSD", 1000, 3000, 0)
+        self.assertNotEqual(self.module.mt5bridge_copy_ticks_range(byref(request), 1, append, None), 0)
+        diagnostics = Mt5FetchDiagnostics()
+        self.assertEqual(self.module.mt5bridge_last_fetch_diagnostics(byref(diagnostics)), 0)
+        self.assertFalse(diagnostics.complete)
+        self.assertEqual(delivered, [(2000, 0), (2000, 1)])
+
     def test_tied_timestamp_boundary_is_lossless(self) -> None:
         """A full page of tied timestamps is followed without loss or duplicates."""
         status, size, _, error = self.query(
-            fake_module([page(2000, 65536), page_with_tail()])
+            stable_history(page_with_tail(), page(2000, 65536))
         )
         self.assertEqual(status, 0, error)
         self.assertEqual(size, 65538)
@@ -953,10 +1020,20 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         first = page(2000, 65536)
         second = page(2000, 65537)
         second = np.concatenate((second[1:], second[:1]))
-        fake = fake_module([first, second])
+        fake = stable_history(second, first)
         status, size, _, error = self.query(fake)
         self.assertEqual(status, 0, error)
         self.assertEqual(size, 65537)
+
+    def test_full_rotated_history_can_defer_one_tied_occurrence(self) -> None:
+        """A tied full page omits one old occurrence, restored on the next read."""
+        values = page(2000, 131073)
+        fake = stable_history(values, values[:65536], values[1:])
+        status, size, diagnostics, error = self.query(fake)
+        self.assertEqual(status, 0, error)
+        self.assertTrue(diagnostics.complete)
+        self.assertEqual(size, len(values))
+        self.assertEqual(fake.request_counts[:3], [65536, 131072, 196609])
 
     def test_three_reads_of_same_timestamp_preserve_full_multiplicity(self) -> None:
         """Persistent boundary multiplicity survives repeated reordered rereads."""
@@ -965,7 +1042,7 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         second = np.concatenate((second[32768:], second[:32768]))
         third = page(2000, 65537)
         third = np.concatenate((third[12345:], third[:12345]))
-        fake = fake_module([first, second, third, page(2000, 0)])
+        fake = stable_history(third, first, second)
         sys.modules["MetaTrader5"] = fake
         self.assertEqual(self.module.mt5bridge_initialize(None), 0)
         observed: list[int] = []
@@ -992,7 +1069,7 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         values = page(1000, 3)
         values["time_msc"] = (1000, 2000, 2001)
         values["time"] = values["time_msc"] // 1000
-        fake = fake_module([values])
+        fake = stable_history(values, values)
         sys.modules["MetaTrader5"] = fake
         self.assertEqual(self.module.mt5bridge_initialize(None), 0)
         request = Mt5TicksRequest(b"EURUSD", 2000, 3000, 0, 0)
@@ -1101,12 +1178,8 @@ class FakeMt5RuntimeTests(unittest.TestCase):
 
     def test_two_transient_failures_then_data_succeeds(self) -> None:
         """Bounded warm-up retries preserve the third successful response."""
-        fake = fake_module(
-            [
-                (None, -4, "History timeout"),
-                (None, 0, "History not ready"),
-                page(2000, 2),
-            ]
+        fake = stable_history(
+            page(2000, 2), (None, -4, "History timeout"), (None, 0, "History not ready")
         )
         status, size, diagnostics, error = self.query(fake)
         self.assertEqual(status, 0, error)
@@ -1116,12 +1189,8 @@ class FakeMt5RuntimeTests(unittest.TestCase):
 
     def test_empty_partial_full_history_is_confirmed(self) -> None:
         """A short success is probed again before the reader declares completion."""
-        fake = fake_module(
-            [
-                page(2000, 0),
-                (page(2000, 2), -10005, "IPC timeout"),
-                page(2000, 2),
-            ]
+        fake = stable_history(
+            page(2000, 2), page(2000, 0), (page(2000, 2), -10005, "IPC timeout")
         )
         status, size, diagnostics, error = self.query(fake)
         self.assertEqual(status, 0, error)
@@ -1130,10 +1199,7 @@ class FakeMt5RuntimeTests(unittest.TestCase):
 
     def test_mql_history_timeout_4403_with_data_is_recovered(self) -> None:
         """MQL error 4403 with a non-empty page is not treated as complete."""
-        fake = fake_module([
-            (page(2000, 2), 4403, "History timeout"),
-            page(2000, 2),
-        ])
+        fake = stable_history(page(2000, 2), (page(2000, 2), 4403, "History timeout"))
         status, size, diagnostics, error = self.query(fake)
         self.assertEqual(status, 0, error)
         self.assertEqual(size, 2)
@@ -1146,12 +1212,7 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         complete = page(1100, 3)
         complete["time_msc"] = (1100, 1150, 1200)
         complete["time"] = complete["time_msc"] // 1000
-        fake = fake_module([
-            (partial, 4403, "History timeout"),
-            (partial, 4403, "History timeout"),
-            (partial, 4403, "History timeout"),
-            complete,
-        ])
+        fake = stable_history(complete, *[(partial, 4403, "History timeout")] * 3)
         status, size, _, error = self.query(fake)
         self.assertEqual(status, 0, error)
         self.assertEqual(size, 3)
@@ -1160,7 +1221,7 @@ class FakeMt5RuntimeTests(unittest.TestCase):
 
     def test_empty_successes_can_be_followed_by_history_data(self) -> None:
         """Two empty success probes do not hide data arriving during warm-up."""
-        fake = fake_module([page(2000, 0), page(2000, 0), page(2000, 2)])
+        fake = stable_history(page(2000, 2), page(2000, 0), page(2000, 0))
         status, size, diagnostics, error = self.query(fake)
         self.assertEqual(status, 0, error)
         self.assertEqual(size, 2)
@@ -1232,6 +1293,76 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         self.assertEqual(diagnostics.retries, 3)
         self.assertTrue(diagnostics.history_warmup_detected)
         self.assertEqual(coverage.state, 1)
+
+    def test_rates_require_consecutive_clean_observations(self) -> None:
+        """Never close X across a timeout, IPC loss or a provisional array."""
+        for minutes in (1, 5):
+            x = rate_page(2, step=60 * minutes)
+            x["tick_volume"] = 40
+            y = x.copy()
+            y["tick_volume"] = 41
+            for code in (-10004, 4403):
+                for response in (None, x):
+                    with self.subTest(minutes=minutes, code=code, array=response is not None):
+                        fake = fake_module([], rate_sequence=[x, (response, code, "interrupted"), x, y, y])
+                        status, size, diag, coverage, error = self.query_rates(
+                            fake, to_msc=60000 * minutes, timeframe=minutes)
+                        self.assertEqual(status, 0, error)
+                        self.assertEqual((size, diag.complete, coverage.state), (2, 1, 1))
+                        self.assertEqual(self.last_rate_volumes, [41, 41])
+                        self.assertEqual((diag.attempts, diag.reconnects), (5, int(code == -10004)))
+
+    def test_rates_are_fenced_when_another_symbol_reconnects(self) -> None:
+        """Queue a GBPUSD history call while the first EURUSD observation owns the lane."""
+        x = rate_page(2)
+        y = x.copy()
+        y["tick_volume"] = 41
+        fake = fake_module([], rate_sequence=[x, x, y, y])
+        first, queued = threading.Event(), threading.Event()
+        sequence = []
+        rates = fake.copy_rates_range
+
+        def eurusd(*args):
+            if not sequence:
+                first.set()
+                if not queued.wait(5):
+                    raise TimeoutError("missing competing history read")
+            sequence.append(args[0])
+            return rates(*args)
+
+        def gbpusd(symbol, *_):
+            sequence.append(symbol)
+            if sequence.count(symbol) == 1:
+                fake.last = (-10004, "No IPC connection")
+                return None
+            fake.last = (1, "Success")
+            return page(4000, 1)
+
+        fake.copy_rates_range = eurusd
+        fake.copy_ticks_from = gbpusd
+        outcome = []
+
+        def interrupt():
+            if first.wait(5):
+                request = Mt5TicksRequest(b"GBPUSD", 1000, 3000, 0)
+                result = c_void_p()
+                queued.set()
+                outcome.append(self.module.mt5bridge_query_ticks(byref(request), byref(result)))
+                if result.value:
+                    self.module.mt5bridge_tick_buffer_free(result)
+
+        worker = threading.Thread(target=interrupt)
+        worker.start()
+        try:
+            status, _, diagnostics, _, error = self.query_rates(fake)
+        finally:
+            worker.join(5)
+        self.assertEqual(outcome, [0])
+        self.assertEqual(sequence[:3], ["EURUSD", "GBPUSD", "GBPUSD"])
+        self.assertEqual(fake.initialize_calls, 2)
+        self.assertEqual(status, 0, error)
+        self.assertEqual(self.last_rate_volumes, [41, 41])
+        self.assertEqual(diagnostics.attempts, 4)
 
     def test_rates_filter_out_of_range_rows_and_prove_boundaries(self) -> None:
         """Rows outside the request never cross the POD boundary."""
@@ -1390,13 +1521,11 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         self.assertEqual(diagnostics.status, 3)
 
     def test_partial_page_continues_from_committed_cursor(self) -> None:
-        """Partial data is retained and followed by an inclusive cursor retry."""
+        """Retry the provisional page at the original cursor, then confirm the last bucket."""
         partial = page(2000, 2)
         complete = page(2000, 3)
         complete[2]["time_msc"] = 2500
-        fake = fake_module(
-            [(partial, -10005, "IPC timeout"), (complete, 1, "Success")]
-        )
+        fake = stable_history(complete, (partial, -10005, "IPC timeout"))
         status, size, diagnostics, error = self.query(fake)
         self.assertEqual(status, 0, error)
         self.assertEqual(size, 3)
@@ -1423,7 +1552,7 @@ class FakeMt5RuntimeTests(unittest.TestCase):
         values = page(2000, 2)
         values["volume"] = (2**53 + 1, 42)
         values["volume_real"] = (1.25, 2.5)
-        fake = fake_module([values])
+        fake = stable_history(values)
         sys.modules["MetaTrader5"] = fake
         self.assertEqual(self.module.mt5bridge_initialize(None), 0)
         request = Mt5TicksRequest(b"EURUSD", 1000, 3000, 0)

@@ -292,21 +292,44 @@ password is set by the harness. Do not select the test module on a broker
 machine. The separate installed-SDK test runs this harness only against the
 file-backed fake.
 
-Read-only inspection from the repository root (sample placeholders):
+Read-only inspection from the repository root (sample placeholders; the
+helper is resolved next to the script, including with isolated Python):
 
 ```powershell
-py -3.11 examples/managed_demo_smoke.py --dll C:\sdk\bin\mt5_bridge.dll --server Your-Demo --login 123456 --symbol EURUSD
+py -3.11 -I -B examples/managed_demo_smoke.py --dll C:\sdk\bin\mt5_bridge.dll --server Your-Demo --login 123456 --symbol EURUSD
 ```
 
 It reports the observed identity, execution, filling mask, volume grid and
 preflight duration. This is diagnostic timing, **not** a broker latency SLA.
 The native collector repeats strict permission, freshness and inventory
 checks; the host probe grants no authority. The smoke accepts only full
-Market Execution and an exact 0.01-lot step multiple. FOK is preferred
-over IOC. Test another symbol by inspecting it first, never by increasing
-volume or changing accounts automatically.
+Market Execution and an **actual minimum of 0.01 lot** on a compatible grid.
+A step of 0.001 is acceptable with that minimum, not with a minimum of 0.001.
+FOK is preferred over IOC. Never increase volume or change accounts automatically.
+
+The script's initial `symbol_info_tick` is read-only and insufficient for a
+send. In sending mode a single ABI 8 reader spans OPEN and CLOSE. Before
+**each** submit it needs a newly delivered tick timestamped after the check
+began, a matching full terminal head, READY, finite positive uncrossed prices
+and age 0–2,000 ms on the bridge clock. A GAP (including overflow), observed
+interruption or uncertain time stops this session. The script rechecks the
+pinned DEMO, permissions, symbol, minimum, filling and isolated inventory
+through the DLL before sampling the reader again. The reader checks diagnostics
+on STATUS as well as after pumping. A 4403 or clock warning noticed by the
+poller during inventory cannot be erased by a healthy final head. Use the
+matching DLL: the ABI number alone does not certify this delivery behavior
+in older builds. Different bid/ask at the same latest timestamp, within or
+across batches, require a strictly later unambiguous price. Volume alone is
+not a price conflict. If the final check cannot qualify the quote it stops
+the session. This can block CLOSE **after** OPEN. Never retry to compensate.
+
+This is not an atomic broker snapshot or a grant of trading authority. Native
+V1 admission and ownership checks still apply. The operator must independently
+resolve timestamp discrepancies and meet the supervision requirements below.
 
 For observation-only recovery add `--journal C:\stable\account --observe`.
+This mode starts no quote reader and submits nothing. A missing quote, changed
+minimum or previous GAP does not prevent observation of the pinned account.
 The shared directory must already exist and must be the same for every
 cooperating process. Never point a second invocation at a fresh directory
 to bypass a durable trade. Only following explicit approval for that pinned

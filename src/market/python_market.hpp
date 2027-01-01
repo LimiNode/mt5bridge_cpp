@@ -17,7 +17,7 @@ bool copy_ticks_array(PyObject *array, std::vector<Mt5Tick> *output);
 bool copy_rates_array(PyObject *array, std::vector<Mt5Rate> *output);
 /// \brief Resolve the default mask using the attached module.
 int resolve_tick_flags(PyObject *mt5, uint32_t requested);
-/// \brief Read the most recent numeric Python error before another call replaces it.
+/// \brief Snapshot the status immediately after the read; only 1 attests to success.
 int mt5_last_error_code(PyObject *mt5);
 /// \brief Retryable failure without a page.
 bool is_transient_read_error(int code);

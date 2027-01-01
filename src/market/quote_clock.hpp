@@ -32,6 +32,7 @@ class QuoteClock {
     ClockSample origin_;
     std::optional<Mt5Tick> latest_;
     int64_t verdict_ = MT5_HISTORY_NO_TICK;
+    uint64_t uncertainty_epoch_ = 0;
     bool clock_step_ = false;
 
     /// \brief Detect steps across and during polls, even in a quiet market.
@@ -40,9 +41,19 @@ class QuoteClock {
         return drift > max_clock_step_ms || drift < -max_clock_step_ms;
     }
 
+    /// \brief Remember the transition until each reader has received its status.
+    void uncertain() {
+        if (verdict_ != MT5_HISTORY_CLOCK_UNCERTAIN)
+            ++uncertainty_epoch_;
+        verdict_ = MT5_HISTORY_CLOCK_UNCERTAIN;
+    }
+
 public:
     /// \brief A new source starts a new pair of clock observations.
     explicit QuoteClock(ClockSample origin = ClockSample::now()) : origin_(origin) {}
+
+    /// \brief Count entries into uncertainty, not polls while the clock remains suspect.
+    uint64_t uncertainty_epoch() const { return uncertainty_epoch_; }
 
     /// \brief Compare every field: two payloads can share a millisecond.
     bool matches(const Mt5Tick &tick) const {
@@ -57,7 +68,7 @@ public:
         clock_step_ = clock_step_ || stepped(after);
         if (clock_step_ || furthest_seen_ms > after.utc_ms ||
             (head && head->time_msc > after.utc_ms)) {
-            verdict_ = MT5_HISTORY_CLOCK_UNCERTAIN;
+            uncertain();
         } else if (!latest_) {
             verdict_ = MT5_HISTORY_NO_TICK;
         } else if (!head || !matches(*head) ||
@@ -69,9 +80,11 @@ public:
     }
 
     /// \brief Age even after leaving the tail. A step invalidates this generation.
-    int64_t lag(ClockSample at = ClockSample::now()) const {
-        if (clock_step_ || stepped(at))
-            return MT5_HISTORY_CLOCK_UNCERTAIN;
+    int64_t lag(ClockSample at = ClockSample::now()) {
+        if (stepped(at)) {
+            clock_step_ = true;
+            uncertain();
+        }
         if (verdict_ != 0)
             return verdict_;
         const auto projected = origin_.utc_ms + (at.steady_ms - origin_.steady_ms);

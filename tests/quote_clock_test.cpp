@@ -57,9 +57,18 @@ int main() {
         auto adjusted = clock;
         const ClockSample jumped{monday.utc_ms + step, monday.steady_ms};
         require(adjusted.lag(jumped) == MT5_HISTORY_CLOCK_UNCERTAIN);
-        adjusted.observe(nullptr, current, current.time_msc, jumped);
-        require(adjusted.lag(monday) == MT5_HISTORY_CLOCK_UNCERTAIN);
+        adjusted.observe(nullptr, current, current.time_msc, monday);
+        require(adjusted.lag(monday) == MT5_HISTORY_CLOCK_UNCERTAIN && adjusted.uncertainty_epoch() == 1);
+        auto polled = clock;
+        polled.observe(nullptr, current, current.time_msc, jumped);
+        require(polled.lag(monday) == MT5_HISTORY_CLOCK_UNCERTAIN);
     }
     clock.observe(nullptr, current, current.time_msc + 7200000, monday);
     require(clock.lag(monday) == MT5_HISTORY_CLOCK_UNCERTAIN);
+    clock.observe(nullptr, current, current.time_msc + 7200000, monday);
+    require(clock.uncertainty_epoch() == 1);
+    clock.observe(nullptr, current, current.time_msc, monday);
+    require(clock.lag(monday) == 0 && clock.uncertainty_epoch() == 1);
+    clock.observe(nullptr, current, current.time_msc + 7200000, monday);
+    require(clock.uncertainty_epoch() == 2);
 }

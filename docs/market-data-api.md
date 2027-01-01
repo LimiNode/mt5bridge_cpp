@@ -51,7 +51,11 @@ copy it to application-owned storage if it must outlive the call.
 
 Rates use the same bounded transient-error recovery as ticks. Because
 `copy_rates_range()` has no page-size contract, the bridge confirms two stable
-successive NumPy results before returning a rate buffer. Stability alone is not
+successive NumPy results before returning a rate buffer. They must be clean,
+with equal filtered rows and coverage in the same terminal connection epoch.
+Timeouts, partial replies and resets (even by another symbol during backoff)
+discard the candidate. A bounded failure returns no buffer; a failed bar
+poll leaves the last accepted checkpoint intact. Stability alone is not
 range completeness: the additive immutable `Mt5RateCoverageV1` extension reports whether
 the timeframe-aligned requested boundaries were evidenced. A stable suffix or
 stable empty result is returned with `MT5_FETCH_PARTIAL` and
@@ -72,6 +76,15 @@ independent, so a clean result received after recovery still gets its
 confirmation probe.
 
 ## Reliability contract
+
+For tick pages, rates and the terminal head, the bridge snapshots the Python
+`last_error()` tuple immediately after the read, before inspecting any fields
+or NumPy metadata. Only integer code `1` with a result can confirm data. No
+diagnostic, a malformed code or zero allows a bounded history retry, never
+confirmation. A general failure (`-1`) fails the query even with an array;
+the live reader withholds that poll. A failed head check withholds freshness
+without invalidating independent clean history. Array-plus-error replies are
+defensive test cases, not an assertion that MT5 normally returns them.
 
 History reads are retrieved through bounded `copy_ticks_from()` pages and
 retried up to three times with bounded backoff when MT5 returns no result or a
@@ -135,6 +148,19 @@ cannot stall the reader. A page that does not advance either the timestamp or
 the consumed boundary multiset fails instead of looping forever. On IPC
 reconnect, traversal resumes from the last committed cursor.
 
+A short inclusive page (including an empty one), or one that crosses the
+boundary even beyond the requested end, must account for **every** previously
+seen occurrence at the cursor. A shortfall fails the range. An initially
+empty range is different: there is no prior bucket to contradict. A full
+page cut inside one timestamp may still omit a tied row due to reordering.
+
+Treat callback chunks as provisional. Stage them until the **whole** range
+succeeds with complete diagnostics; on failure discard them and keep the
+previous cursor. A failed buffered query returns no buffer. For live overlap
+use a single recovery owner (`TickContinuity` when using the SDK): persist the
+new checkpoint only after it accepts both boundaries and releases the rows.
+Range completion alone is not proof of quote freshness.
+
 ## Realtime subscriptions (ABI 7, preserved by ABI 8)
 
 `mt5bridge_copy_ticks_range()` is finite chunked delivery of one historical
@@ -167,7 +193,23 @@ long catch-up epoch cannot monopolize the runtime lane. The forward and tail
 passes share one `now_msc` snapshot captured at epoch start.
 A successful epoch publishes the **maximum**, not the sum, of the two counts
 for each complete payload, minus occurrences already published. The forward
-count includes the inclusive boundary already consumed by pagination. A tick
+count includes the inclusive boundary already consumed by pagination for
+**publication only**. On both traversals, crossing that timestamp **or a
+successful short page (even empty)** completes the inclusive bucket. It
+must account for the previous occurrences, even after the tail moves on.
+A full page ending inside a tie can still reorder on the next read. An
+empty first page with no previous observations is not a loss.
+At the forward anchor this comparison includes occurrences already
+delivered by the tail, even before the forward cursor first advances.
+An intermediate row seen only on both tails (e.g. forward/tail pairs
+`A/AB`, `AC/ABC`) is not a shrinking anchor. Its absence from the second
+forward read alone is not a GAP: the overlapping pass still confirms it.
+
+A shortfall raises a source GAP, not proof of permanent deletion by the
+broker. Keeping the reduced count separate from publication credit avoids
+repeating the GAP for the same stable image or duplicating restored rows.
+Restoring and then losing an occurrence again is a new contradiction,
+even between forward and tail reads in one poll. A tick
 seen only in the tail is delivered immediately but cannot move the forward
 cursor. Credits survive deletion/reinsertion and are pruned only behind both
 the forward cursor and the widest possible tail (60 s, at most one million
@@ -178,6 +220,7 @@ pass after the tail has expired. Changes outside **both** reads are not
 detectable by this mechanism. New equal-time occurrences
 extend the frontier. A 4403/IPC page or unfinished traversal publishes nothing
 and changes neither credit nor cursor: replay starts at the last clean boundary.
+A contradiction already seen on a clean page still requires repair.
 Each poll captures a `now_msc` snapshot before entering MT5 IPC. Because
 `copy_ticks_from()` has no upper time bound, a response may contain rows that
 arrived after that snapshot. Such rows are ignored for the current epoch and
@@ -209,6 +252,17 @@ Event sequence numbers are monotonic within a source for TICK_BATCH and GAP
 events, including inconsistency GAPs; a GAP uses the next sequence that can be
 produced, never the oldest retained ring entry. STATUS events have
 `sequence == 0` and are outside the data sequence.
+
+Health reads do not consume events. A reader that missed a temporary
+incomplete traversal (e.g. 4403) receives RECONNECTING before READY even
+when the latest diagnostics are already clean. Clock uncertainty is **not**
+a transport reset: it can repeat the current STATUS. Read indexed diagnostics
+**inside that callback** for `MT5_HISTORY_CLOCK_UNCERTAIN` (-2). Outside the
+callback diagnostics describe the latest observation, even if the pump
+stopped at that event. A healthy sample alone cannot prove uninterrupted delivery.
+Notices coalesce per reader and do not manufacture a GAP, increase
+`reconnects` or replay resolved incidents to a new subscriber.
+
 A terminal reset affects every active symbol, even when another query
 triggered it. A reader that missed the interruption receives RECONNECTING
 before its old backlog and READY only after a clean poll and draining that

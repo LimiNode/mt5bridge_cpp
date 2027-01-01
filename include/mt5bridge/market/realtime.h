@@ -61,7 +61,9 @@ typedef int32_t Mt5SubscriptionStatus;
 typedef int32_t Mt5SubscriptionEventType;
 /// \brief A tick-batch event.
 #define MT5_SUBSCRIPTION_TICK_BATCH ((Mt5SubscriptionEventType)0)
-/// \brief A source-status event.
+/// \brief A source-status event. A recovered interruption can precede READY.
+/// \note STATUS may repeat: read this member's diagnostics in the callback
+/// to observe a transient MT5_HISTORY_CLOCK_UNCERTAIN before it is retired.
 #define MT5_SUBSCRIPTION_STATUS ((Mt5SubscriptionEventType)1)
 /// \brief A discontinuity event.
 #define MT5_SUBSCRIPTION_GAP ((Mt5SubscriptionEventType)2)

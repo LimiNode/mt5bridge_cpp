@@ -9,11 +9,13 @@
 
 #include <mt5bridge/abi.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace {
 using namespace mt5bridge;
@@ -21,6 +23,9 @@ using namespace mt5bridge::trade;
 
 /// \brief Revision after which to terminate without running destructors.
 std::uint64_t crash_revision = 0;
+
+/// \brief Pause exactly once at the durable, non-resendable CLOSE barrier.
+bool expire_after_barrier = false;
 
 /// \brief Optional stop between the journal receipt and the OPEN settlement CAS.
 std::string opening_boundary;
@@ -41,6 +46,15 @@ void on_commit(const OperationRecord &record) {
               << " result=" << !record.result_payload.empty()
               << " source_revision=" << record.result_source_revision
               << " settled=" << record.settled_volume << '\n';
+    if (expire_after_barrier && record.key.operation_id == 3 &&
+        record.journal_state == JournalState::dispatching) {
+        using namespace std::chrono;
+        expire_after_barrier = false;
+        const auto start = steady_clock::now();
+        std::this_thread::sleep_for(milliseconds(1200));
+        std::cerr << "after durable dispatching delay_ms="
+                  << duration_cast<milliseconds>(steady_clock::now() - start).count() << '\n';
+    }
     if (crash_revision == record.revision ||
         (record.order_first && !record.settled_volume &&
          ((opening_boundary == "proof" && record.order_first->kind == OpeningObservationKind::execution) ||
@@ -329,7 +343,9 @@ int main(int argc, char **argv) try {
     PyGILState_Release(gil);
     if (fake != 0)
         return 5;
-    if (std::string(argv[3]).rfind("opening:", 0) == 0)
+    if (std::string(argv[3]) == "expire-after-barrier")
+        expire_after_barrier = true;
+    else if (std::string(argv[3]).rfind("opening:", 0) == 0)
         opening_boundary = std::string(argv[3]).substr(8);
     else
         crash_revision = std::stoull(argv[3]);

@@ -33,6 +33,93 @@ class ClockTests(unittest.TestCase):
                 self.check_disconnect(success)
             self.doCleanups()
 
+    def test_recovered_health_does_not_consume_a_readers_status(self):
+        fake = rt.fake_module([])
+        first = None
+        fault = "empty"
+
+        def fetch(symbol, when, count, flags):
+            nonlocal first
+            lower = round(when.timestamp() * 1000)
+            if first is None:
+                first = lower
+            if fault == "timeout":
+                fake.last = (4403, "loading")
+                return None
+            fake.last = (1, "success")
+            return rt.page(first, int(fault != "empty" and lower <= first))
+
+        def head(symbol):
+            row = rt.page(first, 1)[0]
+            row["time_msc"] += 7200000 if fault == "clock" else 0
+            return {k: row[k].item() for k in row.dtype.names}
+
+        fake.copy_ticks_from, fake.symbol_info_tick = fetch, head
+        handles = self.subscribe_pair(fake)
+        fault = None
+        events = {h.id: [] for h in handles}
+        errors = []
+
+        def health(h):
+            d = rt.Mt5SubscriptionDiagnostics()
+            if self.dll.mt5bridge_subscription_source_diagnostics(h, 0, c.byref(d)):
+                errors.append(h.id)
+            return d
+
+        @rt.FakeMt5RuntimeTests.event_callback_type
+        def collect(pointer, _):
+            event = pointer.contents
+            d = health(event.handle)
+            if d.history_lag_ms == -2:
+                for other in handles:
+                    if other.id != event.handle.id and health(other).history_lag_ms == -2:
+                        errors.append(("leaked clock notice", other.id))
+            events[event.handle.id].append((event.type, event.status, d.history_lag_ms == -2))
+            return 0
+
+        def wait(predicate, pump=False):
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                if pump:
+                    self.assertGreaterEqual(self.dll.mt5bridge_process_events(16, collect, None), 0)
+                if all(predicate(health(h)) for h in handles):
+                    return
+                time.sleep(.005)
+            self.fail((fault, events, errors))
+
+        def ready(d):
+            return d.status == 1 and not d.last_mt5_error and d.history_lag_ms >= 0
+
+        wait(ready, pump=True)
+        for fault in ("clock", "timeout"):
+            for log in events.values():
+                log.clear()
+            clock = fault == "clock"
+            wait(lambda d: d.history_lag_ms == -2 if clock else d.status == 2 and d.last_mt5_error == 4403)
+            fault = None
+            wait(ready)  # Neither this nor repeated diagnostics may spend the pending notification.
+            src = rt.Mt5TickSourceRequest(b"PAIR", 0, 0)
+            req = rt.Mt5SubscriptionRequest(c.pointer(src), 1, 25, 1, 16, 0, 0, (0, 0))
+            late = rt.Mt5SubscriptionHandle()
+            self.assertEqual(self.dll.mt5bridge_subscribe_ticks(c.byref(req), c.byref(late)), 0)
+            events[late.id] = []
+            self.assertEqual(self.dll.mt5bridge_process_events(1, collect, None), 1)
+            self.assertEqual(sum(map(len, events.values())), 1)
+            # A bounded pump may stop right at the warning. No additional pump
+            # should be needed to see the recovered source outside the callback.
+            self.assertTrue(all(ready(health(h)) for h in handles))
+            self.assertGreater(self.dll.mt5bridge_process_events(16, collect, None), 0)
+            self.assertEqual(events.pop(late.id), [(1, 1, False)])
+            self.assertEqual(self.dll.mt5bridge_unsubscribe(late), 0)
+            for h in handles:
+                expected = [(1, 1, True)] if clock else [(1, 2, False), (1, 1, False)]
+                self.assertEqual(events[h.id], expected)
+                d = health(h)
+                self.assertTrue(ready(d))
+                self.assertEqual((d.reconnects, d.history_rewrites, d.gap_reason), (0, 0, 0))
+            self.assertEqual(self.dll.mt5bridge_process_events(16, collect, None), 0)
+        self.assertFalse(errors)
+
     def check_disconnect(self, success):
         """A reset during a poll must reach both readers, even if initialize fails."""
         fake = rt.fake_module([])

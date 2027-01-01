@@ -367,9 +367,9 @@ and does not automatically retry uncertain operations. Session startup and
 broker submission require a pinned DEMO account. There is no live-account
 or general-purpose order entry point.
 The [supervised smoke example](docs/managed-trade-manager.md#gate-for-a-future-single-supervised-demo-cycle)
-requires an actual minimum of 0.01 lots, a newly confirmed quote and no GAP
-before each submission. Observation-only recovery remains available without
-those entry conditions.
+requires an actual minimum of 0.01 lots, a new unambiguous quote and no GAP,
+interruption or clock warning before either submission. Observation-only
+recovery remains available without those entry conditions.
 
 For a validated OPEN receipt with an order but no deal, V1 reports OPENING
 and observes that order across restarts. The order ticket is not a fill.

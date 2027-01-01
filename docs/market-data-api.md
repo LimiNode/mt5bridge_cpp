@@ -247,6 +247,17 @@ Event sequence numbers are monotonic within a source for TICK_BATCH and GAP
 events, including inconsistency GAPs; a GAP uses the next sequence that can be
 produced, never the oldest retained ring entry. STATUS events have
 `sequence == 0` and are outside the data sequence.
+
+Health reads do not consume events. A reader that missed a temporary
+incomplete traversal (e.g. 4403) receives RECONNECTING before READY even
+when the latest diagnostics are already clean. Clock uncertainty is **not**
+a transport reset: it can repeat the current STATUS. Read indexed diagnostics
+**inside that callback** for `MT5_HISTORY_CLOCK_UNCERTAIN` (-2). Outside the
+callback diagnostics describe the latest observation, even if the pump
+stopped at that event. A healthy sample alone cannot prove uninterrupted delivery.
+Notices coalesce per reader and do not manufacture a GAP, increase
+`reconnects` or replay resolved incidents to a new subscriber.
+
 A terminal reset affects every active symbol, even when another query
 triggered it. A reader that missed the interruption receives RECONNECTING
 before its old backlog and READY only after a clean poll and draining that

@@ -360,7 +360,7 @@ def demo_harness(dll, home):
     script = Path(__file__).resolve().parents[1] / "examples" / "managed_demo_smoke.py"
     confirm = "--confirm-one-demo-round-trip"
 
-    def run(root, *flags, scenario="ok", expect=0):
+    def run(root, *flags, scenario="ok", expect=0, fault=None, target=0):
         journal = Path(root, "journal")
         journal.mkdir(exist_ok=True)
         command = [sys.executable, script, "--dll", Path(dll).resolve(), "--journal", journal,
@@ -368,9 +368,18 @@ def demo_harness(dll, home):
                    "--wait", "2", *flags]
         env = environment(home, root, scenario)
         env["MT5BRIDGE_FAKE_DEMO"] = "1"
-        result = subprocess.run(command, env=env,
-                                capture_output=True, timeout=15, text=True, errors="replace")
-        print(flags, result.stdout, result.stderr, flush=True)
+        if fault is not None or not flags:
+            command[1:2] = ["-I", "-B", Path(__file__).resolve().with_name("demo_gate_test.py")]
+            env.pop("PYTHONPATH", None)
+            env.update(MT5BRIDGE_DLL=str(Path(dll).resolve()), MT5BRIDGE_GATE_FAULT=fault or "",
+                       MT5BRIDGE_GATE_DEAL=str(target), MT5BRIDGE_TRACE_EXECUTION="1")
+        try:
+            result = subprocess.run(command, env=env, cwd=root,
+                                    capture_output=True, timeout=15, text=True, errors="replace")
+        except subprocess.TimeoutExpired as exc:
+            print("timeout", scenario, fault, flags, exc.stdout, exc.stderr, flush=True)
+            raise
+        print(scenario, fault, flags, result.stdout, result.stderr, flush=True)
         if result.returncode != expect:
             raise AssertionError((scenario, flags, result.stdout, result.stderr))
         return result.stdout.count("submitted V1"), result.stderr, result.stdout
@@ -415,6 +424,34 @@ def demo_harness(dll, home):
             log = Path(root, "calls.txt")
             if (log.read_text().splitlines() if log.exists() else []) != ["1"] * expected:
                 raise AssertionError(("unsafe smoke", scenario))
+
+    faults = {"clock": "source time uncertain", "clock-recover": "source time uncertain",
+              "delay": "source interrupted", "delay-recover": "source interrupted",
+              "reset": "source interrupted", "shrink": "GAP", "within": "conflicting prices",
+              "between": "conflicting prices", "volume": "", "later": ""}
+    for target in (1, 2):
+        for fault, reason in faults.items():
+            with tempfile.TemporaryDirectory() as root:
+                options = dict(scenario="gate", fault=fault, target=target)
+                submitted, error, out = run(root, confirm, expect=int(bool(reason)), **options)
+                expected = target - 1 if reason else 2
+                if (reason not in error or submitted != expected or out.count("enter submit") != expected
+                        or error.count("fake order_send entered") != expected
+                        or f"inventory {target} {fault} positions {target - 1}" not in out):
+                    raise AssertionError((target, fault, error, out))
+                log = Path(root, "calls.txt")
+                calls = [str(n + 1) for n in range(expected)]
+                if (log.read_text().splitlines() if log.exists() else []) != calls:
+                    raise AssertionError(("order_send", target, fault))
+                replay, events, state = run(root, "--observe", **options)
+                resulting = ("status=1 ", "status=9 ", "status=11 ")[expected]
+                quantity = 10000000 if expected == 1 else 0
+                if (replay or "fake order_send entered" in events
+                        or resulting not in state or f"open={quantity} " not in state
+                        or (log.read_text().splitlines() if log.exists() else []) != calls):
+                    raise AssertionError(("unsafe restart", target, fault, state))
+                print("gate", target, fault, "submit", submitted, "order_send", len(calls),
+                      "observe", replay, resulting, flush=True)
 
 
 def aged_return(seed, exe, dll, home):

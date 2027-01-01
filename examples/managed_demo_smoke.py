@@ -7,6 +7,8 @@ and one reduction of that exact, proved trade in the same process.
 import argparse
 import ctypes as ct
 from decimal import Decimal
+from functools import cache
+import importlib.util
 import math
 import os
 from pathlib import Path
@@ -20,6 +22,19 @@ IDLE, RECONCILING, PARTIAL, FILLED, CLOSED = 1, 7, 8, 9, 11
 CONFIRMED = 1
 QUANTITY = 10_000_000  # 0.01 lots, never a caller-selected amount
 TRADE = 1
+
+
+@cache
+def market_helpers():
+    """Load only the adjacent helper, even when -I omits the script directory."""
+    path = Path(__file__).resolve().with_name("demo_market.py")
+    loaded = sys.modules.get("demo_market")
+    if getattr(loaded, "__file__", None) and Path(loaded.__file__).resolve() == path:
+        return loaded
+    spec = importlib.util.spec_from_file_location("demo_market", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def require(condition, reason):
@@ -75,8 +90,7 @@ def preflight(mt5, args):
     status = mt5.last_error()
     require(isinstance(status, tuple) and len(status) == 2 and type(status[0]) is int
             and status[0] == 1, "unconfirmed terminal head")
-    from demo_market import utc_ms
-    check_quote(quote, utc_ms())
+    check_quote(quote, market_helpers().utc_ms())
     print(f"DEMO {args.server} login={args.login} symbol={args.symbol} "
           f"execution={field(symbol, 'trade_exemode')} filling_mask={field(symbol, 'filling_mode')} "
           f"min={field(symbol, 'volume_min')} max={field(symbol, 'volume_max')} "
@@ -134,7 +148,8 @@ def run_session(bridge, args, filling):
                     "expected only the proved position")
         require(policy(args, *market.capabilities()) == filling, "execution policy changed")
         tick = market.sample()
-        check_quote(tick, utc_ms())
+        require(not market.conflicting_prices, "conflicting prices at the latest timestamp")
+        check_quote(tick, demo_market.utc_ms())
         require(tick.time_msc > since, "quote predates this command")
         submitted = api.submit(handle, ct.byref(request), ct.byref(command))
         print(f"submitted V1 action={action} result={submitted}", flush=True)
@@ -157,8 +172,8 @@ def run_session(bridge, args, filling):
         initial = snapshot()
         require(initial.status == IDLE and not initial.trade_id and not initial.needs_reconciliation,
                 "journal not empty; use --observe, never substitute a new journal")
-        from demo_market import DemoMarket, utc_ms
-        with DemoMarket(bridge, args.symbol) as market:
+        demo_market = market_helpers()
+        with demo_market.DemoMarket(bridge, args.symbol) as market:
             opened = deal(OPEN, 1)
             require(opened.status == FILLED and opened.open_nanolots == QUANTITY
                     and opened.position_identifier and opened.position_ticket and opened.order_ticket

@@ -111,6 +111,7 @@ class DemoMarket:
         self.symbol = symbol.encode()
         self.handle = Handle()
         self.latest = None
+        self.conflicting_prices = False
         self.blocked = None
 
     def __enter__(self):
@@ -142,6 +143,12 @@ class DemoMarket:
                      filling_mode=symbol.filling_mode, volume_min=symbol.volume_min,
                      volume_max=symbol.volume_max, volume_step=symbol.volume_step))
 
+    def _diagnostics(self):
+        state = Diagnostics()
+        self.bridge._check_error(self.lib.mt5bridge_subscription_source_diagnostics(
+            self.handle, 0, ct.byref(state)))
+        return state
+
     def _receive(self, pointer, _):
         # Do not let ctypes swallow callback exceptions and leave an old quote usable.
         try:
@@ -153,8 +160,20 @@ class DemoMarket:
             elif event.type == STATUS:
                 if event.status not in (STARTING, READY):
                     self.blocked = "source interrupted"
+                elif self._diagnostics().lag_ms == -2:
+                    # STATUS retains the clock warning for this reader's turn,
+                    # even if a later head is already good.
+                    self.blocked = "source time uncertain"
             elif event.type == TICKS and event.ticks and event.count:
-                self.latest = Tick.from_buffer_copy(event.ticks[event.count - 1])
+                for i in range(event.count):
+                    tick = event.ticks[i]
+                    if self.latest is None or tick.time_msc > self.latest.time_msc:
+                        self.conflicting_prices = False
+                    elif tick.time_msc < self.latest.time_msc:
+                        continue
+                    elif (tick.bid, tick.ask) != (self.latest.bid, self.latest.ask):
+                        self.conflicting_prices = True
+                    self.latest = Tick.from_buffer_copy(tick)
             else:
                 self.blocked = "invalid market event"
         except Exception:
@@ -163,19 +182,19 @@ class DemoMarket:
 
     def sample(self):
         """A missing head never certifies a previously delivered row."""
-        count = self.lib.mt5bridge_process_events(128, Callback(self._receive), None)
+        limit = 128
+        count = self.lib.mt5bridge_process_events(limit, Callback(self._receive), None)
         if count < 0 or self.blocked:
             raise RuntimeError(self.blocked or "market pump failed")
-        state = Diagnostics()
-        self.bridge._check_error(self.lib.mt5bridge_subscription_source_diagnostics(
-            self.handle, 0, ct.byref(state)))
+        state = self._diagnostics()
         if state.gap or state.rewrites:
             raise RuntimeError("source GAP")
         if state.lag_ms == -2:
             raise RuntimeError("source time uncertain")
         if state.error or state.failures or state.reconnects or state.status not in (STARTING, READY):
             raise RuntimeError("source interrupted")
-        if state.status == READY and 0 <= state.lag_ms <= 2_000:
+        if (count < limit and not self.conflicting_prices and
+                state.status == READY and 0 <= state.lag_ms <= 2_000):
             return self.latest
         return None
 

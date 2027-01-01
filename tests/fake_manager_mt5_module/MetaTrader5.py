@@ -150,9 +150,10 @@ if _demo:
             _status = (-1, "source lost")
             return None
         lower = round(when.timestamp() * 1000)
-        if not _tape:
+        # In gate tests only the driver advances the tape between inventory checks.
+        if not _tape and _scenario != "gate":
             _tape.append(lower)
-        else:
+        elif _scenario != "gate":
             if not _rewritten and (_scenario == "gap" or
                                    (_scenario == "gap-after" and _book["requests"])):
                 _tape.clear()  # withdraw once, then resume normally

@@ -23,6 +23,20 @@ namespace {
 using namespace mt5bridge::runtime;
 using namespace mt5bridge::market;
 
+/// \brief Expose a recovered clock warning only to its STATUS callback,
+/// including when a pump stops after one event or a callback pumps recursively.
+struct CallbackClockNotice {
+    static inline thread_local const Mt5SubscriptionEvent *current = nullptr;
+    const Mt5SubscriptionEvent *previous;
+
+    /// \brief Nest the borrowed event for the lifetime of the callback.
+    explicit CallbackClockNotice(const Mt5SubscriptionEvent *event)
+        : previous(std::exchange(current, event)) {}
+
+    /// \brief Restore the enclosing callback even on early return or exception.
+    ~CallbackClockNotice() { current = previous; }
+};
+
 /// \struct RealtimeBatch
 /// \brief Immutable tick batch retained by a physical source ring.
 struct RealtimeBatch {
@@ -48,6 +62,7 @@ struct RealtimeSource {
     mt5bridge::market::RealtimeLedger ledger;
     mt5bridge::market::QuoteClock clock;
     Mt5SubscriptionDiagnostics diagnostics{};
+    uint64_t interruption_epoch = 0;
     uint32_t consecutive_failures = 0;
     std::chrono::steady_clock::time_point retry_at{};
     Mt5SubscriptionStatus status = MT5_SUBSCRIPTION_STARTING;
@@ -75,6 +90,8 @@ struct RealtimeMember {
     uint64_t dropped_batches = 0;
     uint64_t delivered_inconsistency_epoch = 0;
     uint64_t delivered_epoch = terminal_epoch();
+    uint64_t delivered_interruption = 0;
+    uint64_t delivered_uncertainty = 0;
     std::optional<Mt5Tick> latest;
 
     /// \brief Preserve an interruption even if the poller recovered between pumps.
@@ -88,14 +105,18 @@ struct RealtimeMember {
     }
 
     /// \brief A shared head is not evidence that this reader received it.
-    Mt5SubscriptionDiagnostics health() const {
+    Mt5SubscriptionDiagnostics health(Mt5SubscriptionHandle handle, uint32_t index) const {
         auto result = source->diagnostics;
         const auto epoch = terminal_epoch();
         result.status = delivery_status(epoch);
         const bool rewrite_pending = delivered_inconsistency_epoch < source->inconsistency_epoch;
         result.gap_reason = rewrite_pending ? MT5_GAP_SOURCE_INCONSISTENCY : MT5_GAP_NONE;
         result.reconnects = terminal_reconnects() - source->initial_reconnects;
+        const auto *notice = CallbackClockNotice::current;
         result.history_lag_ms = source->clock.lag();
+        if (notice && notice->handle.generation == handle.generation &&
+            notice->handle.id == handle.id && notice->source_index == index)
+            result.history_lag_ms = MT5_HISTORY_CLOCK_UNCERTAIN;
         if (result.history_lag_ms >= 0) {
             if (!latest)
                 result.history_lag_ms = MT5_HISTORY_NO_TICK;
@@ -386,6 +407,8 @@ void realtime_poller() try {
                 continue;
             }
             if (partial) {
+                if (!source->consecutive_failures)
+                    ++source->interruption_epoch;
                 ++source->consecutive_failures;
                 source->diagnostics.consecutive_failures = source->consecutive_failures;
                 source->status = MT5_SUBSCRIPTION_RECONNECTING;
@@ -584,6 +607,10 @@ MT5BRIDGE_EXPORT int mt5bridge_subscribe_ticks(const Mt5SubscriptionRequest *req
                               static_cast<Mt5SubscriptionStatus>(-1),
                               interval, max_batch, capacity};
         member.delivered_inconsistency_epoch = source->inconsistency_epoch;
+        if (source->status != MT5_SUBSCRIPTION_RECONNECTING)
+            member.delivered_interruption = source->interruption_epoch;
+        if (source->clock.lag() != MT5_HISTORY_CLOCK_UNCERTAIN)
+            member.delivered_uncertainty = source->clock.uncertainty_epoch();
         subscription.members.push_back(std::move(member));
     }
     g_realtime_subscriptions.emplace(subscription.handle.id, std::move(subscription));
@@ -698,6 +725,7 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
         Mt5SubscriptionEvent event{};
         std::vector<Mt5Tick> tick_copy;
         bool found = false;
+        bool clock_notice = false;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             const std::size_t subscription_count = g_subscription_order.size();
@@ -714,9 +742,19 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
                     auto &member = subscription.members[member_index];
                     auto &source = member.source;
                     const auto epoch = terminal_epoch();
-                    const auto status = member.delivery_status(epoch);
+                    auto status = member.delivery_status(epoch);
                     member.delivered_epoch = epoch;
-                    if (member.delivered_status != status) {
+                    // A recovered partial poll owes each reader its transient
+                    // STATUS. Clock uncertainty instead repeats the actual
+                    // transport status with -2 available during the callback.
+                    if (status == MT5_SUBSCRIPTION_READY &&
+                        member.delivered_status != MT5_SUBSCRIPTION_RECONNECTING &&
+                        member.delivered_interruption != source->interruption_epoch)
+                        status = MT5_SUBSCRIPTION_RECONNECTING;
+                    member.delivered_interruption = source->interruption_epoch;
+                    clock_notice = member.delivered_uncertainty != source->clock.uncertainty_epoch();
+                    member.delivered_uncertainty = source->clock.uncertainty_epoch();
+                    if (member.delivered_status != status || clock_notice) {
                         member.delivered_status = status;
                         event.type = MT5_SUBSCRIPTION_STATUS;
                         event.status = status;
@@ -801,6 +839,7 @@ MT5BRIDGE_EXPORT int mt5bridge_process_events(size_t max_events,
             break;
         ++delivered;
         try {
+            CallbackClockNotice notice(clock_notice ? &event : nullptr);
             if (callback(&event, user_data) != 0)
                 break;
         } catch (...) {
@@ -834,7 +873,7 @@ MT5BRIDGE_EXPORT int mt5bridge_subscription_diagnostics(
         set_error("subscription has no sources");
         return -1;
     }
-    *diagnostics = it->second.members.front().health();
+    *diagnostics = it->second.members.front().health(handle, 0);
     return 0;
 } catch (...) {
     set_current_exception_error();
@@ -850,7 +889,7 @@ MT5BRIDGE_EXPORT int mt5bridge_subscription_source_diagnostics(
     const auto it = g_realtime_subscriptions.find(handle.id);
     if (it == g_realtime_subscriptions.end()) { set_error("unknown subscription handle"); return -1; }
     if (source_index >= it->second.members.size()) { set_error("source index out of range"); return -1; }
-    *diagnostics = it->second.members[source_index].health();
+    *diagnostics = it->second.members[source_index].health(handle, source_index);
     return 0;
 } catch (...) {
     set_current_exception_error();

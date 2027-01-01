@@ -194,11 +194,17 @@ passes share one `now_msc` snapshot captured at epoch start.
 A successful epoch publishes the **maximum**, not the sum, of the two counts
 for each complete payload, minus occurrences already published. The forward
 count includes the inclusive boundary already consumed by pagination for
-**publication only**. A page crossing that timestamp must account for the
-old payloads and their multiplicities even when the tail has moved on. A
-shortfall raises a source GAP for the affected readers, without erasing
-publication credit. A full page ending within a tie does not prove a loss;
-the next inclusive page can reorder the bucket. A tick
+**publication only**. On both traversals, crossing that timestamp **or a
+successful short page (even empty)** completes the inclusive bucket. It
+must account for the previous occurrences, even after the tail moves on.
+A full page ending inside a tie can still reorder on the next read. An
+empty first page with no previous observations is not a loss.
+
+A shortfall raises a source GAP, not proof of permanent deletion by the
+broker. Keeping the reduced count separate from publication credit avoids
+repeating the GAP for the same stable image or duplicating restored rows.
+Restoring and then losing an occurrence again is a new contradiction,
+even between forward and tail reads in one poll. A tick
 seen only in the tail is delivered immediately but cannot move the forward
 cursor. Credits survive deletion/reinsertion and are pruned only behind both
 the forward cursor and the widest possible tail (60 s, at most one million

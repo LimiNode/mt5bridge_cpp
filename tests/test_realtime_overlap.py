@@ -16,7 +16,7 @@ class OverlapTests(unittest.TestCase):
         cls.callback = rt.FakeMt5RuntimeTests.event_callback_type
 
     def observe(self, timestamps, reads, *, errors=None, capacities=(32,), slow_read=None,
-                batch=1, wait_for_gap=(), rewrites=None):
+                batch=1, wait_for_gap=(), rewrites=None, pages=None):
         """A letter is a whole payload; repeating one means identical occurrences."""
         fake = rt.fake_module([])
         polls = []
@@ -40,7 +40,10 @@ class OverlapTests(unittest.TestCase):
             rows["time"] = rows["time_msc"] // 1000
             rows = rows[pick]
             fake.last = ((errors or {}).get(n, 1), "fixture")
-            return rows[rows["time_msc"] >= lower][:count].copy()
+            result = rows[rows["time_msc"] >= lower][:count].copy()
+            if pages is not None:
+                pages.append((lower - polls[0], count, len(result), int((result["volume"] == 0).sum())))
+            return result
 
         fake.copy_ticks_from = fetch
         sys.modules["MetaTrader5"] = fake
@@ -147,6 +150,40 @@ class OverlapTests(unittest.TestCase):
     def test_forward_growth_and_rotation_after_tail_expired(self):
         self.check_stable([0, 0, 1], ("AAB", "AAB", "BAAAC"), [0, 0, 1, 0, 2], slow_read=4)
 
+    def test_short_inclusive_reply_after_tail_expired(self):
+        for short in ("A", ""):
+            with self.subTest(short=short):
+                pages = []
+                reads = ("AA", "AA") + (short,) * 6 + ("AAB",)
+                (seen, gaps), = self.observe([0, 1], reads, slow_read=4, pages=pages, rewrites=1)
+                self.assertEqual(pages[4:10:2], [(0, 1026, len(short), len(short))] * 3)
+                self.assertTrue(all(left > 0 for left, *_ in pages[5:10:2]))
+                self.assertEqual(pages[10], (0, 1026, 3, 2))
+                self.assertEqual(seen, [(0, 0), (0, 0), (1, 1)])
+                self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, 0, 0)])
+            self.doCleanups()
+
+    def test_restored_credit_can_disappear_again_outside_tail(self):
+        reads = ("AA", "AA", "A", "", "AA", "", "A", "", "AAB")
+        (seen, gaps), = self.observe([0, 1], reads, slow_read=4, rewrites=2, wait_for_gap=(7,))
+        self.assertEqual(seen, [(0, 0), (0, 0), (1, 1)])
+        self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, 0, 0)] * 2)
+
+    def test_tail_can_lose_a_restored_but_not_republished_row(self):
+        # A stable single A is not a second loss. Seeing both again on
+        # forward and only one in the same epoch's tail is a new contradiction.
+        reads = ("AA", "AA", "A", "A", "A", "A", "AA", "A", "AAB")
+        (seen, gaps), = self.observe([0, 1], reads, rewrites=2, wait_for_gap=(7,))
+        self.assertEqual(seen, [(0, 0), (0, 0), (1, 1)])
+        self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, 0, 0)] * 2)
+
+    def test_partial_restoration_behind_frontier_widens_repair(self):
+        # A was entirely absent in the first tail. Restoring one of the
+        # two credited A's must not hide that change behind the loss of B.
+        (seen, gaps), = self.observe([0, 1], ("AA", "B", "A", "A"), rewrites=2, wait_for_gap=(5,))
+        self.assertEqual(seen, [(0, 0), (0, 0), (1, 1)])
+        self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, to, 0) for to in (0, 1)])
+
     def test_expanding_tail_does_not_repeat_forward_loss(self):
         (seen, gaps), = self.observe([0, 1], ("AA", "AA", "AB"), slow_read=4)
         self.assertEqual(seen, [(0, 0), (0, 0), (1, 1)])
@@ -172,6 +209,37 @@ class OverlapTests(unittest.TestCase):
         image = "A" * 1025
         self.check_stable([0], ("", image), [0] * 1025, batch=128)
 
+    def test_full_reordered_tie_must_wait_for_the_whole_bucket(self):
+        first, rotated = "A" * 1024, "B" * 2048
+        self.check_stable([0, 0], (first, rotated, rotated + first),
+                          [0] * 1024 + [1] * 2048, batch=128, rewrites=0)
+
+    def test_short_final_page_at_the_same_dense_timestamp(self):
+        full = "A" * 1024
+        for tail in (False, True):
+            for short in (full[1:], ""):
+                with self.subTest(tail=tail, remaining=len(short)):
+                    pages = []
+                    # Initial full forward and tail reads each need two pages.
+                    index = 8 if tail else 6
+                    reads = (full,) * (index - 2) + (short, full, full + "B")
+                    (seen, gaps), = self.observe([0, 1], reads, batch=128, pages=pages, rewrites=1)
+                    self.assertEqual(pages[index], (0, 2048, len(short), len(short)))
+                    if tail:
+                        self.assertEqual(pages[index - 1], (0, 1024, 1024, 1024))
+                    self.assertEqual(seen, [(0, 0)] * 1024 + [(1, 1)])
+                    self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, 0, 0)])
+                self.doCleanups()
+
+    def test_shortfall_survives_partial_epoch_without_publishing_error_rows(self):
+        for code in (4403, -10004):
+            with self.subTest(code=code):
+                (seen, gaps), = self.observe([0, 1, 2], ("AA", "AA", "", "C", "AAB"),
+                                             errors={6: code}, rewrites=1)
+                self.assertEqual(seen, [(0, 0), (0, 0), (1, 1)])
+                self.assertEqual([gap[:2] for gap in gaps], [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0)])
+            self.doCleanups()
+
     def test_intra_pass_shrink_on_second_page(self):
         # A full first page alone proves no loss. The second page crosses
         # that bucket after returning one fewer A. Restoration in the same
@@ -194,6 +262,14 @@ class OverlapTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.check_stable([0, 1], ("A", "", "B", "B"), [1], errors={3: code})
             self.doCleanups()
+
+    def test_partial_retry_does_not_repeat_a_stable_shortfall(self):
+        # Only the forward response is clean. Neither failed tail may
+        # publish C or cause an unchanged single A to be reported twice.
+        reads = ("AA", "AA", "A", "C", "A", "C", "A", "A", "AAB")
+        (seen, gaps), = self.observe([0, 1, 2], reads, errors={6: 4403, 8: -10004}, rewrites=1)
+        self.assertEqual(seen, [(0, 0), (0, 0), (1, 1)])
+        self.assertEqual(gaps, [(rt.MT5_GAP_SOURCE_INCONSISTENCY, 0, 0, 0)])
 
     def test_partial_never_spends_credit(self):
         for code in (4403, -10005):

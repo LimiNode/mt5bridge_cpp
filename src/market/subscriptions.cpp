@@ -225,11 +225,6 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
             pass.fatal = read.fatal;
             break;
         }
-        if (read.values.empty()) {
-            pass.complete = true;
-            break;
-        }
-
         int64_t last = from - 1;
         for (const auto &tick : read.values) {
             pass.newest_seen = std::max(pass.newest_seen, tick.time_msc);
@@ -237,7 +232,7 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
                 last = std::max(last, tick.time_msc);
         }
         const bool beyond = pass.newest_seen > until;
-        if (last < from && !beyond)
+        if (!read.values.empty() && last < from && !beyond)
             break;
 
         TickBucket consumed;
@@ -260,11 +255,12 @@ RealtimePass read_pass(const std::string &symbol, uint32_t flags, int64_t from,
                 return pass;
             }
         }
-        // A full page may stop inside a reordered bucket. Only a later
-        // timestamp proves that the inclusive read crossed the whole bucket.
-        if (pass.newest_seen > from && from <= until)
+        // Even a successful empty reply closes the inclusive bucket. Check
+        // its remaining credits before terminating either traversal.
+        const bool short_page = read.values.size() < static_cast<std::size_t>(count);
+        if (from <= until && complete_tick_bucket(short_page, pass.newest_seen, from))
             pass.missing.merge(consumed);
-        if (beyond || pass.rows.size() == before || read.values.size() < static_cast<std::size_t>(count)) {
+        if (beyond || pass.rows.size() == before || short_page) {
             pass.complete = true;
             break;
         }
@@ -350,11 +346,13 @@ void realtime_poller() try {
             mt5bridge::market::RealtimeLedger::Update update;
             if (budget_exhausted) {
                 update.gap(cursor < 0 ? source->initial_from_msc : std::min(cursor, overlap_from), now_msc);
-            } else if (partial && (!forward.missing.empty() || !tail.missing.empty())) {
-                // A later failure withholds the epoch, not a contradiction
-                // already witnessed on a clean page. Recheck the whole pass.
-                update.gap(std::min(first, overlap_from), now_msc);
-            } else if (!partial) {
+            } else if (partial) {
+                if (!forward.missing.empty())
+                    source->ledger.note_interrupted_loss(update, boundary_snapshot, forward.rows,
+                                                        forward.missing, first, now_msc);
+                if (!tail.missing.empty())
+                    update.gap(overlap_from, now_msc);
+            } else {
                 update = source->ledger.merge(cursor, boundary_snapshot, forward.rows, tail.rows,
                     overlap_from, now_msc, std::max(source->initial_from_msc,
                     now_msc - kRealtimeMaxOverlapMs), kRealtimeEpochTickLimit,

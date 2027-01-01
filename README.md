@@ -414,7 +414,8 @@ embedded runtime cannot discover it automatically.
   managed sends use the journal barrier and one-shot internal backend.
 - Realtime consumers use `mt5bridge_subscribe_ticks()` and host-driven
   `mt5bridge_process_events()`. Overlap and forward reads share full-payload
-  occurrence counts; a history rewrite or subscriber overflow emits a GAP.
+  occurrence counts. Missing occurrences on a successful short or empty
+  inclusive reread, other history rewrites and subscriber overflow emit a GAP.
   READY is transport only. Require a **nonnegative**, bounded
   `history_lag_ms`; [negative reasons](docs/market-data-api.md#is-this-a-current-quote)
   include a reader behind the published head and incompatible source clocks.

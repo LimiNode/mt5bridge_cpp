@@ -583,10 +583,8 @@ bool visit_ticks_range(const Mt5TicksRequest *request, Mt5FetchDiagnostics *diag
             }
             deliver.push_back(tick);
         }
-        // A full page cut inside a tie can still rotate. On a short
-        // page or a crossing, absence contradicts the prior observation.
         const bool short_page = page.size() < static_cast<std::size_t>(page_size);
-        if (!remaining_consumed.empty() && (short_page || last_timestamp > cursor_msc)) {
+        if (!remaining_consumed.empty() && complete_tick_bucket(short_page, last_timestamp, cursor_msc)) {
             mark_fetch_fatal();
             set_error("MetaTrader inclusive tick boundary lost a previously observed occurrence");
             return false;
